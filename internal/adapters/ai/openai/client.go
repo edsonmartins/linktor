@@ -290,31 +290,46 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
 	if c.apiKey != "" {
-		// Only check values that are propagated to callers; JSON field names are not returned.
-		var propagated struct {
-			Model   string `json:"model"`
-			Choices []struct {
-				Message struct {
-					Content string `json:"content"`
-				} `json:"message"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal(respBody, &propagated); err != nil {
+		// Check every string value of the response (any shape: chat, embeddings,
+		// custom fields); field names are never returned to callers, so keys are
+		// not checked — a token in a field named "id" cannot match its own name.
+		dec := json.NewDecoder(bytes.NewReader(respBody))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
 			return fmt.Errorf("invalid custom OpenAI response")
 		}
-		if strings.Contains(propagated.Model, c.apiKey) {
+		if responseLeaksCredential(decoded, c.apiKey) {
 			return fmt.Errorf("custom OpenAI response contains a credential")
-		}
-		for _, choice := range propagated.Choices {
-			if strings.Contains(choice.Message.Content, c.apiKey) {
-				return fmt.Errorf("custom OpenAI response contains a credential")
-			}
 		}
 	}
 	if err := json.Unmarshal(respBody, result); err != nil {
 		return fmt.Errorf("invalid custom OpenAI response")
 	}
 	return nil
+}
+
+// responseLeaksCredential reports whether any string value inside a decoded
+// JSON response contains the credential. It walks objects and arrays checking
+// values only, so it works for any response shape without a chat/embedding schema.
+func responseLeaksCredential(value any, apiKey string) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.Contains(v, apiKey)
+	case []any:
+		for _, item := range v {
+			if responseLeaksCredential(item, apiKey) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if responseLeaksCredential(item, apiKey) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // setHeaders sets the required headers for API requests
