@@ -415,3 +415,50 @@ func TestBotService_AddEscalationRule_DoesNotWriteStaleCredential(t *testing.T) 
 		})
 	}
 }
+
+func TestBotRepository_LegacyAliasKeyIgnoredAndDroppedOnRewrite(t *testing.T) {
+	ctx := context.Background()
+	db, err := NewPostgresDB(testDBConfig(t))
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.RunMigrations(ctx))
+
+	enc := newBotSecretsIntegrationEncryptor(t)
+	repo := NewBotRepository(db, enc)
+	tenantID := seedTenant(t, ctx, db)
+
+	bot := newCustomBotForIntegration(tenantID, "sk-legacy")
+	require.NoError(t, repo.Create(ctx, bot))
+
+	// Linha legada: o build anterior à remoção gravou a chave no JSONB.
+	_, err = db.Pool.Exec(ctx,
+		`UPDATE bots SET config = jsonb_set(config, '{custom_model_alias}', to_jsonb('meu endpoint'::text), true) WHERE id = $1`,
+		bot.ID)
+	require.NoError(t, err)
+
+	// Confirma que a chave está presente no JSONB antes de testar a remoção.
+	var hasSeededAlias bool
+	var seededAlias string
+	require.NoError(t, db.Pool.QueryRow(ctx,
+		`SELECT config ? 'custom_model_alias', COALESCE(config->>'custom_model_alias', '') FROM bots WHERE id = $1`,
+		bot.ID).Scan(&hasSeededAlias, &seededAlias))
+	require.True(t, hasSeededAlias, "legacy key must exist in JSONB before rewrite")
+	require.Equal(t, "meu endpoint", seededAlias)
+
+	// O decoder ignora a chave desconhecida; o bot carrega com o token.
+	loaded, err := repo.FindByID(ctx, bot.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-legacy", loaded.Config.CustomAPIKey)
+	assert.Equal(t, "https://api.exemplo.com/v1", loaded.Config.CustomBaseURL)
+
+	// Update bem-sucedido reserializa o config: a chave deixa de existir.
+	loaded.Config.SystemPrompt = "renomeado"
+	require.NoError(t, repo.Update(ctx, loaded))
+	reloaded, err := repo.FindByID(ctx, bot.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "renomeado", reloaded.Config.SystemPrompt)
+	var hasAlias bool
+	require.NoError(t, db.Pool.QueryRow(ctx,
+		`SELECT config ? 'custom_model_alias' FROM bots WHERE id = $1`, bot.ID).Scan(&hasAlias))
+	assert.False(t, hasAlias)
+}
