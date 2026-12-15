@@ -1,6 +1,8 @@
 package egress
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,6 +49,31 @@ func TestBuildEndpointJoinsPath(t *testing.T) {
 	got, err = BuildEndpoint("https://api.exemplo.com/", "chat/completions")
 	require.NoError(t, err)
 	assert.Equal(t, "https://api.exemplo.com/chat/completions", got)
+
+	// %2F in the base must survive the join and the suffix must be escaped.
+	got, err = BuildEndpoint("https://api.exemplo.com/a%2Fb", "/model name")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.exemplo.com/a%2Fb/model%20name", got)
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	local := []string{"127.0.0.1", "::1", "10.1.2.3", "172.16.0.9", "192.168.0.50"}
+	alwaysBlocked := []string{"169.254.169.254", "fe80::1", "224.0.0.251", "239.255.255.250", "0.0.0.0", "::"}
+
+	for _, addr := range local {
+		ip := net.ParseIP(addr)
+		require.NotNil(t, ip, addr)
+		assert.True(t, isBlockedIP(ip, false), "default policy must block %s", addr)
+		assert.False(t, isBlockedIP(ip, true), "AllowLocal must release %s", addr)
+	}
+	for _, addr := range alwaysBlocked {
+		ip := net.ParseIP(addr)
+		require.NotNil(t, ip, addr)
+		assert.True(t, isBlockedIP(ip, true), "%s must stay blocked with AllowLocal", addr)
+		assert.True(t, isBlockedIP(ip, false), "%s must stay blocked without AllowLocal", addr)
+	}
+	assert.True(t, isBlockedIP(nil, true), "nil IP must be blocked")
+	assert.True(t, isBlockedIP(nil, false), "nil IP must be blocked")
 }
 
 func TestNewHTTPClient_BlocksLoopbackByDefault(t *testing.T) {
@@ -147,11 +174,25 @@ func TestNewHTTPClient_ValidatesRedirects(t *testing.T) {
 	})
 }
 
+type countingReader struct {
+	reader io.Reader
+	read   int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.read += n
+	return n, err
+}
+
 func TestReadLimited(t *testing.T) {
 	data, err := ReadLimited(strings.NewReader("12345"), 5)
 	require.NoError(t, err)
 	assert.Equal(t, "12345", string(data))
 
-	_, err = ReadLimited(strings.NewReader("123456"), 5)
+	// A bounded read must stop at limit+1 bytes, not drain the whole body.
+	r := &countingReader{reader: strings.NewReader(strings.Repeat("x", 100))}
+	_, err = ReadLimited(r, 5)
 	assert.Error(t, err)
+	assert.LessOrEqual(t, r.read, 6, "must consume at most limit+1 bytes")
 }
