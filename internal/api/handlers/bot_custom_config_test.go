@@ -296,3 +296,36 @@ func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T)
 	assert.NotContains(t, w.Body.String(), "sk-converted")
 	assert.Contains(t, w.Body.String(), entity.RedactedSecret)
 }
+
+func TestBotHandler_Update_LegacyAliasKeyTreatedAsUnknownField(t *testing.T) {
+	const prompt = "novo prompt"
+	cases := []struct {
+		name         string
+		value        any
+		absentMarker string
+	}{
+		{name: "string", value: "meu endpoint", absentMarker: "meu endpoint"},
+		{name: "object", value: map[string]int{"x": 1}, absentMarker: `"x"`},
+	}
+	keys := []string{"custom_model_alias", "campo_desconhecido"}
+	for _, tc := range cases {
+		for _, key := range keys {
+			t.Run(tc.name+"/"+key, func(t *testing.T) {
+				handler, repo := setupPreservingBotHandler(t)
+				seedCustomBotForHandler(repo)
+				body := map[string]any{"system_prompt": prompt, key: tc.value}
+				w, c := newTestContext(http.MethodPut, "/bots/bot-1", body)
+				c.Set("tenant_id", "tenant-1")
+				c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+				handler.Update(c)
+
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, prompt, repo.Bots["bot-1"].Config.SystemPrompt)
+				for _, absentKey := range keys {
+					assert.NotContains(t, w.Body.String(), absentKey)
+				}
+				assert.NotContains(t, w.Body.String(), tc.absentMarker)
+			})
+		}
+	}
+}
