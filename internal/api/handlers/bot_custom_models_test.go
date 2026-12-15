@@ -82,7 +82,9 @@ func TestBotHandler_CustomModels_NoTokenSendsNoAuthHeader(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "/v1/models", gotPath)
 	assert.Empty(t, gotAuth)
-	assert.Empty(t, decodeCustomModels(t, w.Body.Bytes()))
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.NotNil(t, models)
+	assert.Empty(t, models)
 }
 
 func TestBotHandler_CustomModels_UpstreamErrorDoesNotReflectToken(t *testing.T) {
@@ -104,9 +106,16 @@ func TestBotHandler_CustomModels_UpstreamErrorDoesNotReflectToken(t *testing.T) 
 	handler.CustomModels(c)
 
 	assert.Equal(t, http.StatusBadGateway, w.Code)
+	var resp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "custom endpoint returned an unexpected response", resp.Error.Message)
 	assert.NotContains(t, w.Body.String(), secret)
 	assert.NotContains(t, w.Body.String(), "401")
-	assert.Contains(t, w.Body.String(), "custom endpoint returned an unexpected response")
+	assert.NotContains(t, w.Body.String(), "bad key")
 }
 
 func TestBotHandler_CustomModels_FiltersTokenFromModelIDs(t *testing.T) {
@@ -153,9 +162,7 @@ func TestBotHandler_CustomModels_InvalidURL(t *testing.T) {
 
 func TestBotHandler_CustomModels_BotIDUsesStoredTokenOnlyForSameDestination(t *testing.T) {
 	var gotAuth string
-	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
@@ -184,17 +191,22 @@ func TestBotHandler_CustomModels_BotIDUsesStoredTokenOnlyForSameDestination(t *t
 	assert.Equal(t, "Bearer sk-stored", gotAuth)
 
 	// A different destination without new credential is rejected without any call.
-	gotAuth = ""
-	hits = 0
+	var altHits int
+	alt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		altHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer alt.Close()
 	w, c = newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
-		BaseURL: "https://outro.exemplo.com/v1",
+		BaseURL: alt.URL + "/v1",
 		BotID:   "bot-1",
 	})
 	c.Set("tenant_id", "tenant-1")
 	handler.CustomModels(c)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.NotContains(t, w.Body.String(), "sk-stored")
-	assert.Zero(t, hits)
+	assert.Zero(t, altHits)
 
 	// Explicit tokenless on another destination sends no Authorization header.
 	var otherAuth string
