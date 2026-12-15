@@ -205,11 +205,12 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			channels = $9,
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
-			AND (NOT $7::boolean OR
-				lower(split_part(btrim(rtrim(COALESCE(b.config ->> 'custom_base_url', ''), '/')), '://', 1)) =
-				lower(split_part(btrim(rtrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), '/')), '://', 1))
-				AND split_part(btrim(rtrim(COALESCE(b.config ->> 'custom_base_url', ''), '/')), '://', 2) =
-				split_part(btrim(rtrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), '/')), '://', 2))
+			AND (NOT $7::boolean OR (
+				SELECT lower(split_part(u, '://', 1)) = lower(split_part(v, '://', 1))
+					AND substr(u, strpos(u, '://') + 3) = substr(v, strpos(v, '://') + 3)
+				FROM (SELECT rtrim(btrim(COALESCE(b.config ->> 'custom_base_url', ''), E' \t\r\n'), '/') AS u,
+				            rtrim(btrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), E' \t\r\n'), '/') AS v) d
+			))
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
@@ -221,11 +222,12 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
 	// A new token or explicit tokenless state writes the entire pair together.
 	//
-	// The destination check mirrors egress.NormalizeBaseURL: it trims spaces and
-	// trailing slashes and compares the scheme case-insensitively (the only part
-	// NormalizeBaseURL lowercases), while host and path stay case-sensitive, so
-	// a stored "HTTPS://host/v1/" matches an incoming "https://host/v1" and a
-	// real destination swap keeps failing here into the conflict below.
+	// The destination check mirrors egress.NormalizeBaseURL: each side is trimmed
+	// of spaces/tabs/CR/LF and trailing slashes, then the scheme is compared
+	// case-insensitively (the only part NormalizeBaseURL lowercases) and everything
+	// after the first "://" case-sensitively. A stored "HTTPS://host/v1/ " matches
+	// an incoming "https://host/v1"; a real destination swap keeps failing here
+	// into the conflict below.
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
