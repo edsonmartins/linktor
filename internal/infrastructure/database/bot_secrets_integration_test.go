@@ -125,6 +125,8 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	tx, err := conn.Begin(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback(ctx)
+	var rotationPID int
+	require.NoError(t, tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&rotationPID))
 	_, err = tx.Exec(ctx,
 		`UPDATE bots SET config = jsonb_set(config, '{custom_api_key}', to_jsonb($1::text), true) WHERE id = $2`,
 		rotatedCipher, bot.ID)
@@ -132,31 +134,51 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 
 	// Blank edit (PUT /config): incoming key empty must preserve the ciphertext
 	// present in the row at write time, not the stale value read earlier.
+	// O update tem deadline próprio: o cancelamento derruba a query bloqueada
+	// no servidor antes do db.Close, sem deadlock na limpeza.
+	updateCtx, cancelUpdate := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelUpdate()
 	updateErr := make(chan error, 1)
 	go func() {
 		stale.Name = "renamed"
 		stale.Config.CustomAPIKey = ""
-		updateErr <- repo.Update(ctx, stale)
+		updateErr <- repo.Update(updateCtx, stale)
 	}()
 
+	// Localiza o backend do repo.Update pela query característica e exige que
+	// ele esteja bloqueado especificamente pela transação de rotação
+	// (pg_blocking_pids) antes de commitar. Cada consulta de observação tem
+	// deadline próprio para não ultrapassar o prazo do teste.
 	blocked := false
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		var waiting int
-		require.NoError(t, db.Pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_stat_activity
-			  WHERE wait_event_type = 'Lock' AND datname = current_database()
-			    AND pid <> pg_backend_pid()`).Scan(&waiting))
-		if waiting > 0 {
-			blocked = true
+		obsCtx, obsCancel := context.WithTimeout(ctx, 2*time.Second)
+		var pid int
+		if err := db.Pool.QueryRow(obsCtx,
+			`SELECT pid FROM pg_stat_activity
+			  WHERE datname = current_database() AND query LIKE '%UPDATE bots AS b SET%'`).Scan(&pid); err == nil {
+			var blockers []int
+			if err := db.Pool.QueryRow(obsCtx,
+				`SELECT pg_blocking_pids($1::int)`, pid).Scan(&blockers); err == nil {
+				for _, blocker := range blockers {
+					if blocker == rotationPID {
+						blocked = true
+						break
+					}
+				}
+			}
+		}
+		obsCancel()
+		if blocked {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !blocked {
-		// Diagnóstico: capturar estado de locks/atividade antes do rollback.
+		// Diagnóstico: capturar estado de locks/atividade antes de cancelar o update.
 		var diag strings.Builder
-		if rows, rerr := db.Pool.Query(ctx,
+		diagCtx, diagCancel := context.WithTimeout(ctx, 5*time.Second)
+		if rows, rerr := db.Pool.Query(diagCtx,
 			`SELECT locktype, COALESCE(relation::regclass::text, '-'), mode, granted FROM pg_locks WHERE NOT granted`); rerr == nil {
 			for rows.Next() {
 				var lt, rel, mode string
@@ -166,7 +188,7 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 			}
 			rows.Close()
 		}
-		if rows, rerr := db.Pool.Query(ctx,
+		if rows, rerr := db.Pool.Query(diagCtx,
 			`SELECT state, COALESCE(wait_event_type, '-'), COALESCE(wait_event, '-'), left(query, 70) FROM pg_stat_activity WHERE datname = current_database()`); rerr == nil {
 			for rows.Next() {
 				var st, wet, we, q string
@@ -175,12 +197,18 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 			}
 			rows.Close()
 		}
-		_ = tx.Rollback(ctx)
+		diagCancel()
+		// Cancela o update e aguarda a limpeza para o db.Close não travar.
+		cancelUpdate()
 		select {
 		case err := <-updateErr:
-			t.Fatalf("repo.Update não bloqueou no lock (update terminou antes do commit: %v); diag: %s", err, diag.String())
+			t.Fatalf("repo.Update não bloqueou no lock da transação de rotação (update terminou antes do commit: %v); diag: %s", err, diag.String())
 		default:
-			t.Fatalf("repo.Update não ficou bloqueado aguardando o lock da linha durante a rotação; diag: %s", diag.String())
+			select {
+			case <-updateErr:
+			case <-time.After(5 * time.Second):
+			}
+			t.Fatalf("repo.Update não ficou bloqueado pela transação de rotação; diag: %s", diag.String())
 		}
 	}
 
@@ -188,7 +216,7 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	select {
 	case err := <-updateErr:
 		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
+	case <-time.After(35 * time.Second):
 		t.Fatal("repo.Update não terminou após o commit da rotação")
 	}
 
