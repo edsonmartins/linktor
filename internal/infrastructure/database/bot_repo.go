@@ -206,8 +206,10 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
 			AND (NOT $7::boolean OR
-				rtrim(btrim(COALESCE(b.config ->> 'custom_base_url', '')), '/') =
-				rtrim(btrim(COALESCE($5::jsonb ->> 'custom_base_url', '')), '/'))
+				lower(split_part(btrim(rtrim(COALESCE(b.config ->> 'custom_base_url', ''), '/')), '://', 1)) =
+				lower(split_part(btrim(rtrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), '/')), '://', 1))
+				AND split_part(btrim(rtrim(COALESCE(b.config ->> 'custom_base_url', ''), '/')), '://', 2) =
+				split_part(btrim(rtrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), '/')), '://', 2))
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
@@ -215,15 +217,15 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// means a future caller that skips that check still cannot write across
 	// tenants. bot.TenantID is the loaded (validated) owner.
 	//
-	// $7 preserves the current ciphertext only if the URL still matches.
+	// $7 preserves the current ciphertext only if the destination still matches.
 	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
 	// A new token or explicit tokenless state writes the entire pair together.
 	//
-	// The destination check trims surrounding spaces and trailing slashes on
-	// both sides because egress.NormalizeBaseURL canonicalizes exactly those,
-	// so a stored ".../v1/" against an incoming ".../v1" is the same destination
-	// and must not report a conflict. A different host or path still fails
-	// here and surfaces as the conflict below.
+	// The destination check mirrors egress.NormalizeBaseURL: it trims spaces and
+	// trailing slashes and compares the scheme case-insensitively (the only part
+	// NormalizeBaseURL lowercases), while host and path stay case-sensitive, so
+	// a stored "HTTPS://host/v1/" matches an incoming "https://host/v1" and a
+	// real destination swap keeps failing here into the conflict below.
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
