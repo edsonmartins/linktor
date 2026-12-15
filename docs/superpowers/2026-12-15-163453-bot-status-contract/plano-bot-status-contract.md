@@ -335,6 +335,8 @@ func TestBotHandler_List_InvalidStatus(t *testing.T) {
 
 ### Task 8: Teste de integração do repositório
 
+> O teste commitado em `internal/infrastructure/database/bot_repo_integration_test.go` é autoritativo (asserts panic-safe: checam `len` antes de indexar); o snippet abaixo é referência das asserções.
+
 **Depends on:** [6]
 
 **Files:**
