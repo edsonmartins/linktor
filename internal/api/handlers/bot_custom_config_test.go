@@ -91,7 +91,6 @@ func setupPreservingBotHandler(t *testing.T) (*BotHandler, *preservingBotReposit
 func seedCustomBotForHandler(repo *preservingBotRepository) *entity.Bot {
 	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = "bot-1"
-	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-stored"
 	bot.Config.SystemPrompt = ""
@@ -276,15 +275,13 @@ func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T)
 
 	provider := "custom"
 	model := "modelo-1"
-	alias := "meu endpoint"
 	baseURL := "https://api.exemplo.com/v1/"
 	key := "sk-converted"
 	w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{
-		Provider:         &provider,
-		Model:            &model,
-		CustomModelAlias: &alias,
-		CustomBaseURL:    &baseURL,
-		CustomAPIKey:     &key,
+		Provider:      &provider,
+		Model:         &model,
+		CustomBaseURL: &baseURL,
+		CustomAPIKey:  &key,
 	})
 	c.Set("tenant_id", "tenant-1")
 	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
@@ -295,7 +292,6 @@ func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T)
 	assert.Equal(t, entity.AIProviderCustom, stored.Provider)
 	assert.Equal(t, "modelo-1", stored.Model)
 	assert.Equal(t, "https://api.exemplo.com/v1", stored.Config.CustomBaseURL)
-	assert.Equal(t, "meu endpoint", stored.Config.CustomModelAlias)
 	assert.Equal(t, "sk-converted", stored.Config.CustomAPIKey)
 	assert.NotContains(t, w.Body.String(), "sk-converted")
 	assert.Contains(t, w.Body.String(), entity.RedactedSecret)
