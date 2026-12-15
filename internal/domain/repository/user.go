@@ -42,6 +42,7 @@ type ListParams struct {
 	PageSize int
 	SortBy   string
 	SortDir  string
+	Status   string
 	Filters  map[string]interface{}
 }
 
