@@ -136,11 +136,13 @@ const normalizeBaseUrl = (value: string): string => {
     return ''
   }
   if (!url.hostname) return ''
-  // Build from the raw authority: WHATWG URL lowercases the host and removes
-  // default ports (:443/:80), while the backend preserves both. Sending or
-  // comparing the transformed URL would look like a destination change.
+  // Build from the raw authority and raw path: WHATWG URL lowercases the host,
+  // removes default ports (:443/:80) and rewrites dot segments (`.`) that the
+  // backend preserves, while the backend preserves host case, port and dots.
+  // Sending or comparing the transformed URL would look like a destination
+  // change or hide one.
   const schemeName = scheme[0].slice(0, -3).toLowerCase()
-  return schemeName + '://' + authority + url.pathname.replace(/\/+$/, '')
+  return schemeName + '://' + authority + rawPath.replace(/\/+$/, '')
 }
 
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {

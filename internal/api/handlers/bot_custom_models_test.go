@@ -458,3 +458,58 @@ func TestBotHandler_ModelOverColumnLimitRejectedWith400(t *testing.T) {
 		assert.Equal(t, "gpt-4", botRepo.Bots["bot-1"].Model)
 	})
 }
+
+func TestBotHandler_CustomModels_RejectsBlankAPIKey(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer srv.Close()
+
+	handler, botRepo := setupCustomModelsTest(t)
+	botRepo.Bots["bot-1"] = &entity.Bot{
+		ID:       "bot-1",
+		TenantID: "tenant-1",
+		Provider: entity.AIProviderCustom,
+		Config: entity.BotConfig{
+			CustomBaseURL:           srv.URL + "/v1",
+			CustomAPIKeyUnavailable: true,
+		},
+	}
+
+	cases := []struct {
+		name string
+		req  CustomModelsRequest
+	}{
+		{name: "direct", req: CustomModelsRequest{BaseURL: srv.URL + "/v1", APIKey: " \t"}},
+		{name: "bot unavailable", req: CustomModelsRequest{BaseURL: srv.URL + "/v1", BotID: "bot-1", APIKey: "\t"}},
+		{name: "bot unavailable destination change", req: CustomModelsRequest{BaseURL: srv.URL + "/v2", BotID: "bot-1", APIKey: " "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, c := newTestContext(http.MethodPost, "/ai/custom-models", tc.req)
+			c.Set("tenant_id", "tenant-1")
+			handler.CustomModels(c)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Zero(t, hits.Load(), "blank api_key must not trigger an HTTP call")
+		})
+	}
+
+	t.Run("legacy stored whitespace key rejected", func(t *testing.T) {
+		legacy := *botRepo.Bots["bot-1"]
+		legacy.Config.CustomAPIKey = " \t"
+		legacy.Config.CustomAPIKeyUnavailable = false
+		botRepo.Bots["bot-1"] = &legacy
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+			BaseURL: srv.URL + "/v1",
+			BotID:   "bot-1",
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Zero(t, hits.Load(), "blank stored key must not trigger an unauthenticated call")
+	})
+}

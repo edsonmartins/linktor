@@ -91,6 +91,9 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	if err := validateModel(input.Model); err != nil {
 		return nil, err
 	}
+	if err := validateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
+		return nil, err
+	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
 	bot.ID = uuid.New().String()
 
@@ -186,8 +189,13 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	}
 
 	newKey := ""
-	if input.CustomAPIKey != nil && *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret {
-		newKey = *input.CustomAPIKey
+	if input.CustomAPIKey != nil {
+		if err := validateCustomAPIKeyInput(*input.CustomAPIKey); err != nil {
+			return nil, err
+		}
+		if *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret {
+			newKey = *input.CustomAPIKey
+		}
 	}
 
 	if err := validateModel(bot.Model); err != nil {
@@ -635,6 +643,9 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
 
+	if err := validateCustomAPIKeyInput(config.CustomAPIKey); err != nil {
+		return err
+	}
 	newKey := ""
 	if config.CustomAPIKey != "" && config.CustomAPIKey != entity.RedactedSecret {
 		newKey = config.CustomAPIKey
@@ -850,6 +861,16 @@ func formatEscalationReason(rule *entity.EscalationRule) string {
 }
 
 // Note: ExtractKeywords is defined in intent.go
+
+// validateCustomAPIKeyInput rejects a non-empty key that egress.NormalizeAPIKey
+// turns into an empty credential (only spaces/tabs). Allowing it would count
+// as a new key while the request carries no Authorization header.
+func validateCustomAPIKeyInput(raw string) error {
+	if raw != "" && egress.NormalizeAPIKey(raw) == "" {
+		return errors.New(errors.ErrCodeBadRequest, "custom_api_key must not be blank")
+	}
+	return nil
+}
 
 func normalizedBaseURLOrEmpty(raw string) string {
 	normalized, err := egress.NormalizeBaseURL(raw)
