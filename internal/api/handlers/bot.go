@@ -520,7 +520,9 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	// Carry the loaded URL so the service/repository can reject the write when
 	// the destination rotated before it (a tokenless clear must not hit a new
 	// endpoint). The service and repository enforce this atomically.
+	// The Set flag distinguishes a loaded empty URL from an absent snapshot.
 	config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
+	config.OriginalCustomBaseURLSet = true
 	var model *string
 	if req.SystemPrompt != nil {
 		config.SystemPrompt = *req.SystemPrompt
