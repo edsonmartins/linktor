@@ -31,7 +31,6 @@ func newBotSecretsIntegrationEncryptor(t *testing.T) *crypto.Encryptor {
 func newCustomBotForIntegration(tenantID, token string) *entity.Bot {
 	bot := entity.NewBot(tenantID, "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = uuid.New().String()
-	bot.Config.CustomModelAlias = "meu endpoint"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = token
 	return bot
@@ -249,13 +248,13 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	assert.Equal(t, "renamed", got.Name)
 	assert.Equal(t, "sk-rotated", got.Config.CustomAPIKey)
 
-	// Redacted edit also preserves.
+	// Redacted edit also preserves; a non-secret field change persists with it.
 	got.Config.CustomAPIKey = entity.RedactedSecret
-	got.Config.CustomModelAlias = "outro"
+	got.Config.SystemPrompt = "prompt apos token redigido"
 	require.NoError(t, repo.Update(ctx, got))
 	got2, err := repo.FindByID(ctx, bot.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "outro", got2.Config.CustomModelAlias)
+	assert.Equal(t, "prompt apos token redigido", got2.Config.SystemPrompt)
 	assert.Equal(t, "sk-rotated", got2.Config.CustomAPIKey)
 
 	// Explicit tokenless removes the key.
@@ -339,12 +338,12 @@ func TestBotService_UpdateConfig_PreservesTokenOnEmptyAndRedacted(t *testing.T) 
 	// Redacted token also preserves; a non-secret field change persists with it.
 	cfg = loaded.Config
 	cfg.CustomAPIKey = entity.RedactedSecret
-	cfg.CustomModelAlias = "alias-redigido"
+	cfg.SystemPrompt = "prompt apos token redigido"
 	require.NoError(t, svc.UpdateConfigForTenant(ctx, tenantID, bot.ID, cfg, nil))
 	loaded, err = repo.FindByID(ctx, bot.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "sk-config-stored", loaded.Config.CustomAPIKey)
-	assert.Equal(t, "alias-redigido", loaded.Config.CustomModelAlias)
+	assert.Equal(t, "prompt apos token redigido", loaded.Config.SystemPrompt)
 
 	// Tokenless clears the persisted key.
 	cfg = loaded.Config
