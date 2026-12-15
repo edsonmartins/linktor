@@ -164,6 +164,7 @@ function ConversationItem({ conversation }: { conversation: Conversation }) {
  */
 export default function DashboardPage() {
   const t = useTranslations('dashboard')
+  const tBots = useTranslations('bots')
 
   // Fetch analytics overview
   const { data: analytics, isLoading: analyticsLoading } = useQuery({
@@ -189,8 +190,8 @@ export default function DashboardPage() {
 
   // Fetch active bots
   const { data: botsData } = useQuery({
-    queryKey: queryKeys.bots.list({ is_active: true }),
-    queryFn: () => api.get<PaginatedResponse<BotType>>('/bots', { is_active: 'true' }),
+    queryKey: queryKeys.bots.list({ status: 'active' }),
+    queryFn: () => api.get<PaginatedResponse<BotType>>('/bots', { status: 'active' }),
   })
 
   // Fetch contacts count
@@ -212,10 +213,10 @@ export default function DashboardPage() {
       <ScrollArea className="flex-1">
         <div className="p-6 space-y-6">
           {/* Stats Grid */}
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-5">
             {statsLoading ? (
               <>
-                {[1, 2, 3, 4].map((i) => (
+                {[1, 2, 3, 4, 5].map((i) => (
                   <Card key={i}>
                     <CardHeader className="pb-2">
                       <Skeleton className="h-4 w-24" />
@@ -257,6 +258,12 @@ export default function DashboardPage() {
                   description={t('inDatabase')}
                   icon={<Users className="h-[17px] w-[17px]" />}
                   accent="violet"
+                />
+                <StatCard
+                  title={tBots('activeBots')}
+                  value={activeBots.toLocaleString()}
+                  icon={<Bot className="h-[17px] w-[17px]" />}
+                  accent="teal"
                 />
                 <StatCard
                   title={t('avgResponseTime')}
