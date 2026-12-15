@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -29,16 +30,16 @@ type CreateBotInput struct {
 
 // UpdateBotInput represents input for updating a bot
 type UpdateBotInput struct {
-	Name            *string
-	Model           *string
-	SystemPrompt    *string
-	Temperature     *float64
-	MaxTokens       *int
-	WelcomeMessage  *string
-	FallbackMessage *string
-	Provider        *entity.AIProviderType
+	Name             *string
+	Model            *string
+	SystemPrompt     *string
+	Temperature      *float64
+	MaxTokens        *int
+	WelcomeMessage   *string
+	FallbackMessage  *string
+	Provider         *entity.AIProviderType
 	CustomModelAlias *string
-	CustomBaseURL   *string
+	CustomBaseURL    *string
 	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
 	// any other value replaces it.
 	CustomAPIKey *string
@@ -85,6 +86,9 @@ func (s *BotServiceImpl) SetVREService(vreService *VREService) {
 // Create creates a new bot
 func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*entity.Bot, error) {
 	if err := validateProvider(input.Provider); err != nil {
+		return nil, err
+	}
+	if err := validateModel(input.Model); err != nil {
 		return nil, err
 	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
@@ -186,6 +190,9 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		newKey = *input.CustomAPIKey
 	}
 
+	if err := validateModel(bot.Model); err != nil {
+		return nil, err
+	}
 	if err := normalizeCustomConfig(&bot, input.CustomBaseURL != nil); err != nil {
 		return nil, err
 	}
@@ -646,6 +653,9 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	// URL so the repository verifies the destination atomically, even when empty.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
 	bot.Config.OriginalCustomBaseURLSet = true
+	if err := validateModel(bot.Model); err != nil {
+		return err
+	}
 	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
@@ -891,9 +901,11 @@ func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, token
 	case tokenless:
 		bot.Config.CustomAPIKey = ""
 		bot.Config.ClearCustomAPIKey = true
+		bot.Config.CustomAPIKeyUnavailable = false
 	case newKey != "":
 		bot.Config.CustomAPIKey = newKey
 		bot.Config.ClearCustomAPIKey = false
+		bot.Config.CustomAPIKeyUnavailable = false
 	default:
 		// Preserve the stored token. The URL written is this edit's own result
 		// (canonical when it changed, empty when cleared, untouched otherwise);
@@ -901,10 +913,20 @@ func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, token
 		// repository's atomic check, so no legacy form is resent here.
 		bot.Config.ClearCustomAPIKey = false
 		if oldToken == "" {
+			// Keep CustomAPIKeyUnavailable: a tokenless bot stays tokenless,
+			// while an undecryptable credential stays blocked until replaced.
 			bot.Config.CustomAPIKey = ""
 		} else {
 			bot.Config.CustomAPIKey = entity.RedactedSecret
+			bot.Config.CustomAPIKeyUnavailable = false
 		}
+	}
+	return nil
+}
+
+func validateModel(model string) error {
+	if utf8.RuneCountInString(model) > entity.MaxBotModelLength {
+		return errors.New(errors.ErrCodeBadRequest, "model must be at most 100 characters")
 	}
 	return nil
 }

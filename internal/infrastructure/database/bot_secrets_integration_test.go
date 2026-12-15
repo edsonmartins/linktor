@@ -295,13 +295,17 @@ func TestBotRepository_FindByTenantSurvivesUndecryptableToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, total)
 	tokens := map[string]string{}
+	unavailable := map[string]bool{}
 	for _, b := range bots {
 		tokens[b.ID] = b.Config.CustomAPIKey
+		unavailable[b.ID] = b.Config.CustomAPIKeyUnavailable
 	}
 	assert.Equal(t, "sk-ok", tokens[valid.ID])
+	assert.False(t, unavailable[valid.ID])
 	_, okBroken := tokens[broken.ID]
 	assert.True(t, okBroken, "bot corrompido deve permanecer na listagem com token vazio")
 	assert.Empty(t, tokens[broken.ID])
+	assert.True(t, unavailable[broken.ID], "credencial ilegível deve ser marcada como indisponível")
 }
 
 func TestBotService_UpdateConfig_PreservesTokenOnEmptyAndRedacted(t *testing.T) {

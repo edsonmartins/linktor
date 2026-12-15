@@ -238,8 +238,8 @@ func main() {
 
 	// Outbound egress policy shared by custom discovery and per-bot inference.
 	// Local/private endpoints stay blocked unless the deployment explicitly
-	// opts in via LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true; YAML config alone
-	// does not release them.
+	// opts in via the env var LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true. This is the
+	// only opt-in (env-only, it is not read from YAML config).
 	aiAllowLocalEndpoints := strings.EqualFold(strings.TrimSpace(os.Getenv("LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS")), "true")
 	aiEgressPolicy := egress.Policy{AllowLocal: aiAllowLocalEndpoints}
 

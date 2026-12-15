@@ -25,10 +25,46 @@ type Policy struct {
 	AllowLocal bool
 }
 
+// nonPublicPrefixes lists reserved/non-public ranges that net.IP.IsPrivate
+// does not cover. They stay blocked by default like loopback/private and are
+// released only by the explicit AllowLocal deployment opt-in.
+var nonPublicPrefixes = []*net.IPNet{
+	mustParseCIDR("0.0.0.0/8"),       // "this network" RFC 1122
+	mustParseCIDR("100.64.0.0/10"),   // shared address space (CGNAT) RFC 6598
+	mustParseCIDR("192.0.0.0/24"),    // IETF protocol assignments RFC 6890
+	mustParseCIDR("192.0.2.0/24"),    // TEST-NET-1 RFC 5737
+	mustParseCIDR("192.88.99.0/24"),  // 6to4 relay anycast (deprecated RFC 7526)
+	mustParseCIDR("198.18.0.0/15"),   // benchmarking RFC 2544
+	mustParseCIDR("198.51.100.0/24"), // TEST-NET-2 RFC 5737
+	mustParseCIDR("203.0.113.0/24"),  // TEST-NET-3 RFC 5737
+	mustParseCIDR("240.0.0.0/4"),     // reserved for future use and limited broadcast
+	mustParseCIDR("100::/64"),        // discard-only RFC 6666
+	mustParseCIDR("2001:db8::/32"),   // documentation RFC 3849
+	mustParseCIDR("fec0::/10"),       // deprecated site-local RFC 3879
+	mustParseCIDR("64:ff9b:1::/48"),  // local-use NAT64 RFC 8215
+}
+
+func mustParseCIDR(cidr string) *net.IPNet {
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	return network
+}
+
+func isNonPublicIP(ip net.IP) bool {
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // isBlockedIP reports whether ip must not be dialed. Link-local (cloud
-// metadata), multicast and unspecified addresses are always blocked; loopback
-// and private ranges are blocked unless the deployment authorized local
-// endpoints.
+// metadata), multicast and unspecified addresses are always blocked; loopback,
+// private and reserved non-public ranges are blocked unless the deployment
+// authorized local endpoints.
 func isBlockedIP(ip net.IP, allowLocal bool) bool {
 	if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() {
@@ -37,7 +73,15 @@ func isBlockedIP(ip net.IP, allowLocal bool) bool {
 	if allowLocal {
 		return false
 	}
-	return ip.IsLoopback() || ip.IsPrivate()
+	return ip.IsLoopback() || ip.IsPrivate() || isNonPublicIP(ip)
+}
+
+// NormalizeAPIKey trims trailing HTTP whitespace (spaces and tabs). net/http
+// strips that whitespace from header values when writing the request, so the
+// same effective value must be used to build the Authorization header and to
+// filter reflected credentials from responses.
+func NormalizeAPIKey(raw string) string {
+	return strings.TrimRight(raw, " \t")
 }
 
 // NewHTTPClient validates each dialed IP and confines redirects to the

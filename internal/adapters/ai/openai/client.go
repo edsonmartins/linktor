@@ -34,12 +34,12 @@ type Client struct {
 
 // ClientConfig holds configuration for the OpenAI client
 type ClientConfig struct {
-	APIKey     string
-	OrgID      string
-	BaseURL    string
-	Timeout    time.Duration
-	MaxRetries int
-	RateLimit  int // requests per minute
+	APIKey              string
+	OrgID               string
+	BaseURL             string
+	Timeout             time.Duration
+	MaxRetries          int
+	RateLimit           int // requests per minute
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
 }
@@ -61,15 +61,20 @@ func NewClient(config *ClientConfig) *Client {
 	}
 
 	httpClient := &http.Client{Timeout: timeout}
+	apiKey := config.APIKey
 	if config.CustomEndpoint {
+		// net/http trims trailing spaces/tabs from header values; use the same
+		// effective credential for the Authorization header and response
+		// filtering. Built-in providers keep the raw key unchanged.
 		httpClient = egress.NewHTTPClient(egress.Policy{AllowLocal: config.AllowLocalEndpoints}, timeout)
+		apiKey = egress.NormalizeAPIKey(apiKey)
 	}
 	return &Client{
 		httpClient:     httpClient,
-		baseURL:         baseURL,
-		apiKey:          config.APIKey,
-		orgID:           config.OrgID,
-		rateLimiter:     rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		baseURL:        baseURL,
+		apiKey:         apiKey,
+		orgID:          config.OrgID,
+		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
 		customEndpoint: config.CustomEndpoint,
 	}
 }

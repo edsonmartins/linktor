@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/api/middleware"
@@ -752,6 +753,10 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 			return
 		}
 		if sameDestination && !req.Tokenless {
+			if bot.Config.CustomAPIKeyUnavailable {
+				RespondValidationError(c, "stored custom_api_key is unavailable; provide a new api_key or set tokenless", nil)
+				return
+			}
 			apiKey = bot.Config.CustomAPIKey
 		}
 	}
@@ -773,6 +778,10 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url")
 	}
+	// Use the effective credential that the HTTP transport actually sends:
+	// trailing spaces/tabs are stripped from header values on the wire, so
+	// filtering must match the trimmed key or a reflected key could leak.
+	apiKey = egress.NormalizeAPIKey(apiKey)
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -814,7 +823,7 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 
 	models := make([]customModel, 0, len(*payload.Data))
 	for _, m := range *payload.Data {
-		if m.ID == "" {
+		if m.ID == "" || utf8.RuneCountInString(m.ID) > entity.MaxBotModelLength {
 			continue
 		}
 		if apiKey != "" && strings.Contains(m.ID, apiKey) {

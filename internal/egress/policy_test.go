@@ -58,6 +58,13 @@ func TestBuildEndpointJoinsPath(t *testing.T) {
 
 func TestIsBlockedIP(t *testing.T) {
 	local := []string{"127.0.0.1", "::1", "10.1.2.3", "172.16.0.9", "192.168.0.50"}
+	nonPublic := []string{
+		"100.64.0.1", "100.127.255.254", // RFC 6598 shared address space
+		"192.0.0.1", "192.0.2.10", "192.88.99.1",
+		"198.18.0.1", "198.51.100.7", "203.0.113.5",
+		"240.0.0.1", "255.255.255.255",
+		"100::1", "2001:db8::1", "fec0::1", "64:ff9b:1::1",
+	}
 	alwaysBlocked := []string{"169.254.169.254", "fe80::1", "224.0.0.251", "239.255.255.250", "0.0.0.0", "::"}
 
 	for _, addr := range local {
@@ -65,6 +72,11 @@ func TestIsBlockedIP(t *testing.T) {
 		require.NotNil(t, ip, addr)
 		assert.True(t, isBlockedIP(ip, false), "default policy must block %s", addr)
 		assert.False(t, isBlockedIP(ip, true), "AllowLocal must release %s", addr)
+	}
+	for _, addr := range nonPublic {
+		ip := net.ParseIP(addr)
+		require.NotNil(t, ip, addr)
+		assert.True(t, isBlockedIP(ip, false), "default policy must block non-public %s", addr)
 	}
 	for _, addr := range alwaysBlocked {
 		ip := net.ParseIP(addr)

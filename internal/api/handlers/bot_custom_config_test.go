@@ -238,6 +238,26 @@ func TestBotHandler_UpdateConfig_CustomTokenlessClearsAndDestinationChangeRequir
 	})
 }
 
+func TestBotHandler_UpdateConfig_ReplacesUnavailableCredential(t *testing.T) {
+	handler, repo := setupPreservingBotHandler(t)
+	bot := seedCustomBotForHandler(repo)
+	// Simulate a persisted ciphertext that failed to decrypt: token empty but
+	// flagged unavailable, while the stored ciphertext must be replaceable.
+	bot.Config.CustomAPIKey = ""
+	bot.Config.CustomAPIKeyUnavailable = true
+
+	newKey := "sk-fixed"
+	w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{CustomAPIKey: &newKey})
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+	handler.UpdateConfig(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "sk-fixed", repo.Bots["bot-1"].Config.CustomAPIKey)
+	assert.False(t, repo.Bots["bot-1"].Config.CustomAPIKeyUnavailable)
+	assert.NotContains(t, w.Body.String(), "sk-fixed")
+}
+
 func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T) {
 	handler, repo := setupPreservingBotHandler(t)
 	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")

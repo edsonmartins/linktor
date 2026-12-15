@@ -16,7 +16,6 @@ type Config struct {
 	JWT      JWTConfig      `mapstructure:"jwt"`
 	Log      LogConfig      `mapstructure:"log"`
 	Crypto   CryptoConfig   `mapstructure:"crypto"`
-	AI       AIConfig       `mapstructure:"ai"`
 }
 
 // CryptoConfig holds secret-at-rest encryption configuration. EncryptionKey is
@@ -25,13 +24,6 @@ type Config struct {
 type CryptoConfig struct {
 	EncryptionKey string   `mapstructure:"encryption_key"`
 	PreviousKeys  []string `mapstructure:"previous_keys"`
-}
-
-// AIConfig controls optional AI behavior authorized by the deployment.
-type AIConfig struct {
-	// AllowLocalEndpoints authorizes custom OpenAI-compatible endpoints on
-	// loopback/private addresses. Defaults to false (egress guard active).
-	AllowLocalEndpoints bool `mapstructure:"allow_local_endpoints"`
 }
 
 // ServerConfig holds HTTP server configuration
@@ -223,8 +215,4 @@ func setDefaults() {
 
 	// Crypto defaults (must be overridden in release mode)
 	viper.SetDefault("crypto.encryption_key", "change-me-in-production")
-
-	// Custom AI endpoints must not reach local/private addresses unless the
-	// deployment explicitly authorizes it.
-	viper.SetDefault("ai.allow_local_endpoints", false)
 }

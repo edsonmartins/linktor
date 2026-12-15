@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
@@ -127,4 +128,32 @@ func TestProvider_Complete_AllowsTokenEqualToFieldName(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, "ok", resp.Content)
+}
+
+func TestProvider_Complete_RejectsReflectedTokenWithTrailingWhitespaceKey(t *testing.T) {
+	const secret = "sk-trailing-secret"
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		// Reflect the credential actually received on the wire (trimmed by
+		// net/http) into the response content.
+		reflected := strings.TrimPrefix(gotAuth, "Bearer ")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{"role": "assistant", "content": reflected},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret + " \t", BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	resp, err := p.Complete(context.Background(), &service.CompletionRequest{Model: "modelo-1"})
+	require.ErrorContains(t, err, "custom OpenAI response contains a credential")
+	require.Nil(t, resp)
+	assert.Equal(t, "Bearer "+secret, gotAuth)
+	assert.NotContains(t, err.Error(), secret)
 }

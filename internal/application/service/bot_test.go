@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -907,7 +908,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			name: "missing model",
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
-				Provider: entity.AIProviderCustom,
+				Provider:         entity.AIProviderCustom,
 				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1",
 			},
 		},
@@ -971,6 +972,66 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 	}
 	if bot.Config.CustomModelAlias != "meu endpoint" || bot.Config.CustomAPIKey != "sk-1" {
 		t.Fatalf("custom config not stored: %+v", bot.Config)
+	}
+}
+
+func TestBotService_RejectsModelOverColumnLimit(t *testing.T) {
+	ctx := context.Background()
+	longModel := strings.Repeat("m", entity.MaxBotModelLength+1)
+
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, nil)
+	if _, err := svc.Create(ctx, &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI, Model: longModel,
+	}); !apperrors.IsValidation(err) {
+		t.Fatalf("create: expected validation error, got %v", err)
+	}
+	if len(botRepo.Bots) != 0 {
+		t.Fatal("create: bot must not be persisted")
+	}
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{Model: &longModel}); !apperrors.IsValidation(err) {
+		t.Fatalf("update: expected validation error, got %v", err)
+	}
+	if botRepo.Bots["bot-1"].Model != "gpt-4" {
+		t.Fatalf("update: model must not change, got %q", botRepo.Bots["bot-1"].Model)
+	}
+
+	cfg := botRepo.Bots["bot-1"].Config
+	if err := svc.UpdateConfig(ctx, "bot-1", cfg, &longModel); !apperrors.IsValidation(err) {
+		t.Fatalf("update config: expected validation error, got %v", err)
+	}
+	if botRepo.Bots["bot-1"].Model != "gpt-4" {
+		t.Fatalf("update config: model must not change, got %q", botRepo.Bots["bot-1"].Model)
+	}
+}
+
+func TestBotService_Update_ReplacingUnavailableCredentialClearsFlag(t *testing.T) {
+	ctx := context.Background()
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, nil)
+	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+	bot.ID = "bot-1"
+	bot.Config.CustomModelAlias = "meu"
+	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+	bot.Config.CustomAPIKeyUnavailable = true
+	botRepo.Bots["bot-1"] = bot
+
+	newKey := "sk-replacement"
+	updated, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &newKey})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if updated.Config.CustomAPIKey != newKey || updated.Config.CustomAPIKeyUnavailable {
+		t.Fatalf("replacement key should clear unavailable flag: %+v", updated.Config)
+	}
+	if botRepo.Bots["bot-1"].Config.CustomAPIKey != newKey || botRepo.Bots["bot-1"].Config.CustomAPIKeyUnavailable {
+		t.Fatalf("stored replacement key should clear unavailable flag: %+v", botRepo.Bots["bot-1"].Config)
 	}
 }
 
