@@ -89,18 +89,28 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
   },
 }
 
-// Client-side mirror of the backend NormalizeBaseURL; '' means the backend would reject.
+// Mirror of the backend NormalizeBaseURL. The RAW input is validated before
+// parsing because the URL parser resolves `..` segments the backend rejects.
+// Returns the normalized URL (lowercase scheme/host, no trailing slash) or ''
+// when the backend would reject it.
 const normalizeBaseUrl = (value: string): string => {
+  const raw = value.trim()
+  const scheme = /^https?:\/\//i.exec(raw)
+  if (!scheme) return ''
+  const rest = raw.slice(scheme[0].length)
+  if (rest.includes('#') || rest.includes('?')) return ''
+  const slash = rest.indexOf('/')
+  const authority = slash === -1 ? rest : rest.slice(0, slash)
+  if (!authority || authority.includes('@')) return ''
+  const rawPath = slash === -1 ? '' : rest.slice(slash)
+  if (rawPath.split('/').includes('..')) return ''
   let url: URL
   try {
-    url = new URL(value)
+    url = new URL(raw)
   } catch {
     return ''
   }
-  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) return ''
-  if (url.username || url.password || url.search || url.hash) return ''
-  const path = url.pathname.replace(/\/+$/, '')
-  return url.protocol + '//' + url.host + path
+  return url.protocol + '//' + url.host + url.pathname.replace(/\/+$/, '')
 }
 
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
@@ -323,7 +333,8 @@ export default function BotDetailPage() {
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
       const alias = (custom_model_alias ?? '').trim()
-      const baseUrl = (custom_base_url ?? '').trim()
+      // Mesma URL validada/normalizada da descoberta; o backend rejeita a forma bruta.
+      const baseUrl = normalizeBaseUrl(custom_base_url ?? '')
       if (alias && alias !== bot.config?.custom_model_alias) {
         botPayload.custom_model_alias = alias
       }
