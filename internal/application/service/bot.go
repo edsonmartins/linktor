@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/pkg/errors"
 )
 
@@ -20,6 +21,10 @@ type CreateBotInput struct {
 	SystemPrompt string
 	Temperature  float64
 	MaxTokens    int
+	// Custom provider (provider "custom")
+	CustomModelAlias string // user-given alias
+	CustomBaseURL    string // OpenAI-compatible base URL
+	CustomAPIKey     string // optional bearer token
 }
 
 // UpdateBotInput represents input for updating a bot
@@ -31,6 +36,15 @@ type UpdateBotInput struct {
 	MaxTokens       *int
 	WelcomeMessage  *string
 	FallbackMessage *string
+	Provider        *entity.AIProviderType
+	CustomModelAlias *string
+	CustomBaseURL   *string
+	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
+	// any other value replaces it.
+	CustomAPIKey *string
+	// Tokenless explicitly configures the custom endpoint without a token,
+	// removing any stored token. Mutually exclusive with a new CustomAPIKey.
+	Tokenless bool
 }
 
 // BotServiceImpl implements BotService interface
@@ -70,6 +84,9 @@ func (s *BotServiceImpl) SetVREService(vreService *VREService) {
 
 // Create creates a new bot
 func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*entity.Bot, error) {
+	if err := validateProvider(input.Provider); err != nil {
+		return nil, err
+	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
 	bot.ID = uuid.New().String()
 
@@ -82,6 +99,18 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	}
 	if input.MaxTokens > 0 {
 		bot.Config.MaxTokens = input.MaxTokens
+	}
+
+	// Custom (OpenAI-compatible) provider config
+	bot.Config.CustomModelAlias = input.CustomModelAlias
+	bot.Config.CustomBaseURL = input.CustomBaseURL
+	bot.Config.CustomAPIKey = input.CustomAPIKey
+
+	if err := normalizeCustomConfig(bot); err != nil {
+		return nil, err
+	}
+	if err := validateCustomBotConfig(bot); err != nil {
+		return nil, err
 	}
 
 	if err := s.botRepo.Create(ctx, bot); err != nil {
@@ -103,10 +132,15 @@ func (s *BotServiceImpl) List(ctx context.Context, tenantID string, params *repo
 
 // Update updates a bot
 func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBotInput) (*entity.Bot, error) {
-	bot, err := s.botRepo.FindByID(ctx, id)
+	loaded, err := s.botRepo.FindByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	// Copy so the repository can atomically preserve the stored token while
+	// the previously loaded value stays available for comparison/redaction.
+	bot := *loaded
+	oldBaseURL := normalizedBaseURLOrEmpty(bot.Config.CustomBaseURL)
+	oldToken := bot.Config.CustomAPIKey
 
 	if input.Name != nil {
 		bot.Name = *input.Name
@@ -129,14 +163,41 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	if input.FallbackMessage != nil {
 		bot.Config.FallbackMessage = *input.FallbackMessage
 	}
+	if input.Provider != nil {
+		if err := validateProvider(*input.Provider); err != nil {
+			return nil, err
+		}
+		bot.Provider = *input.Provider
+	}
+	if input.CustomModelAlias != nil {
+		bot.Config.CustomModelAlias = *input.CustomModelAlias
+	}
+	if input.CustomBaseURL != nil {
+		bot.Config.CustomBaseURL = *input.CustomBaseURL
+	}
+
+	newKey := ""
+	if input.CustomAPIKey != nil && *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret {
+		newKey = *input.CustomAPIKey
+	}
+
+	if err := normalizeCustomConfig(&bot); err != nil {
+		return nil, err
+	}
+	if err := applyCustomToken(&bot, oldBaseURL, oldToken, newKey, input.Tokenless); err != nil {
+		return nil, err
+	}
+	if err := validateCustomBotConfig(&bot); err != nil {
+		return nil, err
+	}
 
 	bot.UpdatedAt = time.Now()
 
-	if err := s.botRepo.Update(ctx, bot); err != nil {
-		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to update bot")
+	if err := s.botRepo.Update(ctx, &bot); err != nil {
+		return nil, err
 	}
 
-	return bot, nil
+	return &bot, nil
 }
 
 // Delete deletes a bot (tenant-scoped at the repo layer, INV-001)
@@ -325,8 +386,8 @@ func (s *BotServiceImpl) startFlow(ctx context.Context, flow *entity.Flow, messa
 
 // processAIMessage processes a message through the AI
 func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.Message, conversation *entity.Conversation, bot *entity.Bot, convContext *entity.ConversationContext) (*BotResponse, error) {
-	// Get AI provider
-	provider, err := s.aiFactory.Get(bot.Provider)
+	// Get AI provider (custom bots resolve to their own endpoint)
+	provider, err := s.aiFactory.GetForBot(bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}
@@ -358,11 +419,15 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	})
 	if err != nil {
 		// Use fallback message
+		reason := "AI generation failed"
+		if bot.Provider != entity.AIProviderCustom {
+			reason += ": " + err.Error()
+		}
 		return &BotResponse{
 			Content:        bot.Config.FallbackMessage,
 			Confidence:     0,
 			ShouldEscalate: true,
-			EscalateReason: "AI generation failed: " + err.Error(),
+			EscalateReason: reason,
 		}, nil
 	}
 
@@ -526,20 +591,46 @@ func (s *BotServiceImpl) AddEscalationRule(ctx context.Context, botID string, ru
 		return err
 	}
 
-	bot.AddEscalationRule(rule)
-	return s.botRepo.Update(ctx, bot)
+	updated := *bot
+	updated.Config.CustomAPIKey = ""
+	updated.AddEscalationRule(rule)
+	return s.botRepo.Update(ctx, &updated)
 }
 
-// UpdateConfig updates bot configuration
-func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config entity.BotConfig) error {
-	bot, err := s.botRepo.FindByID(ctx, botID)
+// UpdateConfig updates bot configuration. model, when non-nil, replaces the
+// bot's model. The incoming config must not carry the stored token on a blank
+// edit: empty/redacted keeps the stored value atomically in the repository.
+func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config entity.BotConfig, model *string) error {
+	loaded, err := s.botRepo.FindByID(ctx, botID)
 	if err != nil {
 		return err
 	}
+	bot := *loaded
+	oldBaseURL := normalizedBaseURLOrEmpty(bot.Config.CustomBaseURL)
+	oldToken := bot.Config.CustomAPIKey
+
+	newKey := ""
+	if config.CustomAPIKey != "" && config.CustomAPIKey != entity.RedactedSecret {
+		newKey = config.CustomAPIKey
+	}
+	tokenless := config.ClearCustomAPIKey
+	config.ClearCustomAPIKey = false
 
 	bot.Config = config
+	if model != nil {
+		bot.Model = *model
+	}
+	if err := normalizeCustomConfig(&bot); err != nil {
+		return err
+	}
+	if err := applyCustomToken(&bot, oldBaseURL, oldToken, newKey, tokenless); err != nil {
+		return err
+	}
+	if err := validateCustomBotConfig(&bot); err != nil {
+		return err
+	}
 	bot.UpdatedAt = time.Now()
-	return s.botRepo.Update(ctx, bot)
+	return s.botRepo.Update(ctx, &bot)
 }
 
 // TestBot tests a bot with a message
@@ -549,8 +640,8 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 		return nil, err
 	}
 
-	// Get AI provider
-	provider, err := s.aiFactory.Get(bot.Provider)
+	// Get AI provider (custom bots resolve to their own endpoint)
+	provider, err := s.aiFactory.GetForBot(bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}
@@ -653,11 +744,11 @@ func (s *BotServiceImpl) UnassignChannelForTenant(ctx context.Context, tenantID,
 }
 
 // UpdateConfigForTenant updates a bot's config only if it belongs to the tenant.
-func (s *BotServiceImpl) UpdateConfigForTenant(ctx context.Context, tenantID, botID string, config entity.BotConfig) error {
+func (s *BotServiceImpl) UpdateConfigForTenant(ctx context.Context, tenantID, botID string, config entity.BotConfig, model *string) error {
 	if _, err := s.GetByTenantAndID(ctx, tenantID, botID); err != nil {
 		return err
 	}
-	return s.UpdateConfig(ctx, botID, config)
+	return s.UpdateConfig(ctx, botID, config, model)
 }
 
 // AddEscalationRuleForTenant adds an escalation rule only if the bot belongs to
@@ -723,3 +814,90 @@ func formatEscalationReason(rule *entity.EscalationRule) string {
 }
 
 // Note: ExtractKeywords is defined in intent.go
+
+func normalizedBaseURLOrEmpty(raw string) string {
+	normalized, err := egress.NormalizeBaseURL(raw)
+	if err != nil {
+		return ""
+	}
+	return normalized
+}
+
+// normalizeCustomConfig validates and canonicalizes the custom base URL so
+// stored URLs and destination comparisons always use the same form.
+func normalizeCustomConfig(bot *entity.Bot) error {
+	if bot.Provider != entity.AIProviderCustom || bot.Config.CustomBaseURL == "" {
+		return nil
+	}
+	normalized, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid custom_base_url: "+err.Error())
+	}
+	bot.Config.CustomBaseURL = normalized
+	return nil
+}
+
+// applyCustomToken enforces the token/destination binding. A changed endpoint
+// cannot reuse a stored credential: the caller must provide a new key or
+// explicitly configure a tokenless endpoint. Blank/redacted edits on the same
+// destination preserve the stored token atomically in the repository; when the
+// stored token was non-empty the in-memory marker is set to RedactedSecret so
+// responses remain redacted.
+func applyCustomToken(bot *entity.Bot, oldBaseURL, oldToken, newKey string, tokenless bool) error {
+	newBaseURL := normalizedBaseURLOrEmpty(bot.Config.CustomBaseURL)
+	destinationChanged := oldBaseURL != newBaseURL
+
+	if tokenless && newKey != "" {
+		return errors.New(errors.ErrCodeBadRequest, "custom_api_key and tokenless are mutually exclusive")
+	}
+	if destinationChanged && newKey == "" && !tokenless {
+		return errors.New(errors.ErrCodeBadRequest, "custom_base_url changed: provide a new custom_api_key or set tokenless")
+	}
+
+	switch {
+	case tokenless:
+		bot.Config.CustomAPIKey = ""
+		bot.Config.ClearCustomAPIKey = true
+	case newKey != "":
+		bot.Config.CustomAPIKey = newKey
+		bot.Config.ClearCustomAPIKey = false
+	default:
+		bot.Config.ClearCustomAPIKey = false
+		if oldToken == "" {
+			bot.Config.CustomAPIKey = ""
+		} else {
+			bot.Config.CustomAPIKey = entity.RedactedSecret
+		}
+	}
+	return nil
+}
+
+func validateProvider(provider entity.AIProviderType) error {
+	switch provider {
+	case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllama, entity.AIProviderCustom:
+		return nil
+	default:
+		return errors.New(errors.ErrCodeBadRequest, "unsupported provider: "+string(provider))
+	}
+}
+
+// validateCustomBotConfig enforces the custom-provider requirements: valid
+// base URL, non-empty alias and non-empty model. The token stays optional.
+func validateCustomBotConfig(bot *entity.Bot) error {
+	if bot.Provider != entity.AIProviderCustom {
+		return nil
+	}
+	if bot.Config.CustomModelAlias == "" {
+		return errors.New(errors.ErrCodeBadRequest, "custom_model_alias is required when provider is custom")
+	}
+	if bot.Config.CustomBaseURL == "" {
+		return errors.New(errors.ErrCodeBadRequest, "custom_base_url is required when provider is custom")
+	}
+	if _, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL); err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid custom_base_url: "+err.Error())
+	}
+	if bot.Model == "" {
+		return errors.New(errors.ErrCodeBadRequest, "model is required when provider is custom")
+	}
+	return nil
+}
