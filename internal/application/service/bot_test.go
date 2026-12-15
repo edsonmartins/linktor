@@ -99,7 +99,19 @@ func (m *MockBotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	if m.ReturnError != nil {
 		return m.ReturnError
 	}
-	m.Bots[bot.ID] = bot
+	out := *bot
+	if existing, ok := m.Bots[bot.ID]; ok && !out.Config.ClearCustomAPIKey &&
+		(out.Config.CustomAPIKey == "" || out.Config.CustomAPIKey == entity.RedactedSecret) {
+		if out.Config.CustomBaseURL != existing.Config.CustomBaseURL {
+			if out.Config.CustomBaseURL == "" {
+				return apperrors.New(apperrors.ErrCodeNotFound, "bot not found")
+			}
+			return apperrors.New(apperrors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+		}
+		out.Config.CustomAPIKey = existing.Config.CustomAPIKey
+	}
+	out.Config.ClearCustomAPIKey = false
+	m.Bots[bot.ID] = &out
 	return nil
 }
 
@@ -854,7 +866,7 @@ func TestBotForTenantWrappers_DenyCrossTenantAccess(t *testing.T) {
 		t.Errorf("UnassignChannelForTenant: expected not-found, got %v", err)
 	}
 	// UpdateConfig
-	if err := svc.UpdateConfigForTenant(ctx, "tenant-a", "bot-b", entity.BotConfig{}); !apperrors.IsNotFound(err) {
+	if err := svc.UpdateConfigForTenant(ctx, "tenant-a", "bot-b", entity.BotConfig{}, nil); !apperrors.IsNotFound(err) {
 		t.Errorf("UpdateConfigForTenant: expected not-found, got %v", err)
 	}
 	// AddEscalationRule
@@ -870,4 +882,318 @@ func TestBotForTenantWrappers_DenyCrossTenantAccess(t *testing.T) {
 	if _, err := svc.UpdateForTenant(ctx, "tenant-b", "bot-b", &UpdateBotInput{}); err != nil {
 		t.Errorf("owning tenant should be allowed, got %v", err)
 	}
+}
+
+// ============================================================================
+// Tests: Custom provider (OpenAI-compatible)
+// ============================================================================
+
+func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		input *CreateBotInput
+	}{
+		{
+			name: "missing alias",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomBaseURL: "https://api.exemplo.com/v1",
+			},
+		},
+		{
+			name: "invalid base URL",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "ftp://invalid",
+			},
+		},
+		{
+			name: "base URL with query",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1?x=1",
+			},
+		},
+		{
+			name: "base URL with fragment",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1#frag",
+			},
+		},
+		{
+			name: "base URL with embedded credentials",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://user:pass@api.exemplo.com/v1",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, nil)
+			if _, err := svc.Create(ctx, tc.input); !apperrors.IsValidation(err) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+		})
+	}
+
+	// Complete custom bot: URL normalized (trailing slash stripped) and token stored.
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, nil)
+	bot, err := svc.Create(ctx, &CreateBotInput{
+		TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderCustom, Model: "modelo-1",
+		CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1/",
+		CustomAPIKey: "sk-1",
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if bot.Config.CustomBaseURL != "https://api.exemplo.com/v1" {
+		t.Fatalf("base URL not normalized: %q", bot.Config.CustomBaseURL)
+	}
+	if bot.Config.CustomModelAlias != "meu endpoint" || bot.Config.CustomAPIKey != "sk-1" {
+		t.Fatalf("custom config not stored: %+v", bot.Config)
+	}
+}
+
+func TestBotService_Create_RejectsUnsupportedProvider(t *testing.T) {
+	ctx := context.Background()
+	for _, provider := range []entity.AIProviderType{"", "garbage"} {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		_, err := svc.Create(ctx, &CreateBotInput{
+			TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+			Provider: provider, Model: "gpt-4",
+		})
+		if !apperrors.IsValidation(err) {
+			t.Fatalf("provider %q: expected validation error, got %v", provider, err)
+		}
+		if len(botRepo.Bots) != 0 {
+			t.Fatalf("provider %q: bot must not be persisted", provider)
+		}
+	}
+}
+
+func TestBotService_Update_UnsupportedProviderRejected(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+	svc := newTestBotService(botRepo, nil, nil)
+
+	for _, provider := range []entity.AIProviderType{"", "unknown"} {
+		p := provider
+		if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{Provider: &p}); !apperrors.IsValidation(err) {
+			t.Fatalf("provider %q: expected validation error, got %v", provider, err)
+		}
+		if botRepo.Bots["bot-1"].Provider != entity.AIProviderOpenAI {
+			t.Fatalf("provider %q must not persist", provider)
+		}
+	}
+}
+
+func TestBotService_Update_CustomTokenBinding(t *testing.T) {
+	ctx := context.Background()
+	newCustomBot := func() (*MockBotRepository, *BotServiceImpl) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomModelAlias = "meu"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		bot.Config.CustomAPIKey = "sk-stored"
+		botRepo.Bots["bot-1"] = bot
+		return botRepo, svc
+	}
+
+	t.Run("same destination empty token preserves", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		empty := ""
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &empty}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatalf("empty token should preserve stored value, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("same destination redacted preserves", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		redacted := entity.RedactedSecret
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &redacted}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatalf("redacted token should preserve stored value, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("new token replaces", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		newKey := "sk-new"
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &newKey}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-new" {
+			t.Fatalf("new token should replace stored value, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("destination change with blank token rejected", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		newURL := "https://outro.exemplo.com/v1"
+		_, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomBaseURL: &newURL})
+		if !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for changed destination without credential, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomBaseURL != "https://api.exemplo.com/v1" {
+			t.Fatal("rejected update must not change stored base URL")
+		}
+	})
+
+	t.Run("destination change with new token succeeds", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		newURL := "https://outro.exemplo.com/v1/"
+		newKey := "sk-dest"
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomBaseURL: &newURL, CustomAPIKey: &newKey}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomBaseURL != "https://outro.exemplo.com/v1" {
+			t.Fatalf("new URL not normalized: %q", botRepo.Bots["bot-1"].Config.CustomBaseURL)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-dest" {
+			t.Fatalf("new token not stored: %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("destination change with tokenless clears token", func(t *testing.T) {
+		botRepo, svc := newCustomBot()
+		newURL := "https://outro.exemplo.com/v1"
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomBaseURL: &newURL, Tokenless: true}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "" {
+			t.Fatalf("tokenless should clear stored token, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("tokenless with new key rejected", func(t *testing.T) {
+		_, svc := newCustomBot()
+		newKey := "sk-both"
+		_, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &newKey, Tokenless: true})
+		if !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for conflicting token/tokenless, got %v", err)
+		}
+	})
+}
+
+func TestBotService_Update_ProviderSwitchToCustomValidated(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, nil)
+	ctx := context.Background()
+
+	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	custom := entity.AIProviderCustom
+	if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{Provider: &custom}); !apperrors.IsValidation(err) {
+		t.Fatalf("expected validation error when switching to custom without custom config, got %v", err)
+	}
+
+	baseURL := "https://api.exemplo.com/v1/"
+	alias := "meu endpoint"
+	updated, err := svc.Update(ctx, "bot-1", &UpdateBotInput{
+		Provider:         &custom,
+		CustomBaseURL:    &baseURL,
+		CustomModelAlias: &alias,
+		Tokenless:        true,
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if updated.Provider != entity.AIProviderCustom {
+		t.Fatalf("provider not switched: %q", updated.Provider)
+	}
+	if updated.Config.CustomBaseURL != "https://api.exemplo.com/v1" {
+		t.Fatalf("base URL not normalized: %q", updated.Config.CustomBaseURL)
+	}
+}
+
+func TestBotService_UpdateConfig_CustomValidationAndModel(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, nil)
+	ctx := context.Background()
+
+	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+	bot.ID = "bot-1"
+	bot.Config.CustomModelAlias = "meu"
+	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+	bot.Config.CustomAPIKey = "sk-stored"
+	botRepo.Bots["bot-1"] = bot
+
+	t.Run("model updates and empty token preserves", func(t *testing.T) {
+		newModel := "modelo-2"
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomAPIKey = ""
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, &newModel); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Model != "modelo-2" {
+			t.Fatalf("model not updated, got %q", botRepo.Bots["bot-1"].Model)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatalf("empty token should preserve stored token, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("redacted token preserves", func(t *testing.T) {
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomAPIKey = entity.RedactedSecret
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatalf("redacted token should preserve stored token, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
+
+	t.Run("destination change with blank token rejected", func(t *testing.T) {
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomAPIKey = ""
+		cfg.CustomBaseURL = "https://outro.exemplo.com/v1"
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for changed destination, got %v", err)
+		}
+	})
+
+	t.Run("clearing base URL rejected", func(t *testing.T) {
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomBaseURL = ""
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for empty base URL, got %v", err)
+		}
+	})
+
+	t.Run("tokenless clears stored token", func(t *testing.T) {
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomAPIKey = ""
+		cfg.ClearCustomAPIKey = true
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "" {
+			t.Fatalf("tokenless should clear token, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
+		}
+	})
 }
