@@ -107,47 +107,69 @@ const decodePathBytes = (path: string): string | null => {
   return decoded
 }
 
-// Characters Go's url.URL.EscapedPath leaves unescaped in the path:
+// Characters Go's url.validEncoded leaves literal in a valid RawPath:
 // unreserved (A-Za-z0-9 - . _ ~), reserved path set ($ & + , / : ; = @) and
-// the sub-delims/brackets validEncoded keeps literal (! ' ( ) * [ ]); `?` is
-// escaped.
-const PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@!'()*\[\]]$/
+// the sub-delims/brackets it keeps (! ' ( ) * [ ]); non-ASCII, `?`, space,
+// `{}`, `^`, `|`, `"`, `` ` `` and `\` invalidate RawPath.
+const RAW_PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@!'()*\[\]]$/
+// Characters Go's escape() leaves literal when escaping a decoded path
+// (encodePath mode): unreserved + reserved path set; `!` and the other
+// sub-delims/brackets are percent-encoded in that branch.
+const DECODED_PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@]$/
 const textEncoder = new TextEncoder()
 
-// Escape the raw path like Go's url.URL.EscapedPath (encodePath mode), so
-// `/café` and `/caf%C3%A9` compare equal and the payload matches what the
-// backend sends: valid %XX escapes are kept as-is, allowed characters stay
-// literal, and every other UTF-8 byte is percent-encoded uppercase. Invalid
-// escapes return null (Go url.Parse rejects them).
-const escapePath = (rawPath: string): string | null => {
-  let escaped = ''
-  for (let i = 0; i < rawPath.length; ) {
+// Go's URL.EscapedPath uses RawPath only when it is validEncoded (all bytes
+// allowed, every `%` a valid escape); otherwise it re-escapes the decoded path.
+const isRawPathValidEscaped = (rawPath: string): boolean => {
+  for (let i = 0; i < rawPath.length; i += 1) {
     const ch = rawPath[i]
     if (ch === '%') {
+      if (!/^[0-9A-Fa-f]{2}$/.test(rawPath.slice(i + 1, i + 3))) return false
+      i += 2
+      continue
+    }
+    if (!RAW_PATH_SAFE.test(ch)) return false
+  }
+  return true
+}
+
+// Go url.PathUnescape + escape(encodePath) at byte level: raw non-`%` chars
+// contribute their UTF-8 bytes and each `%XX` its byte; allowed ASCII bytes
+// stay literal and every other byte is percent-encoded uppercase. Invalid
+// escapes return null (Go url.Parse rejects them).
+const escapeDecodedPath = (rawPath: string): string | null => {
+  let escaped = ''
+  const appendByte = (byte: number) => {
+    const ch = byte < 0x80 ? String.fromCharCode(byte) : ''
+    escaped += ch && DECODED_PATH_SAFE.test(ch)
+      ? ch
+      : '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+  }
+  for (let i = 0; i < rawPath.length; ) {
+    if (rawPath[i] === '%') {
       const hex = rawPath.slice(i + 1, i + 3)
       if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null
-      escaped += '%' + hex
+      appendByte(parseInt(hex, 16))
       i += 3
       continue
     }
     const char = String.fromCodePoint(rawPath.codePointAt(i) as number)
     i += char.length
-    if (PATH_SAFE.test(char)) {
-      escaped += char
-      continue
-    }
-    for (const byte of textEncoder.encode(char)) {
-      escaped += '%' + byte.toString(16).toUpperCase().padStart(2, '0')
-    }
+    for (const byte of textEncoder.encode(char)) appendByte(byte)
   }
   return escaped
 }
 
+// Mirror Go's url.URL.EscapedPath: keep a valid RawPath verbatim (preserving
+// `%XX`, `!`, `'()*[]`), otherwise escape the decoded path bytes.
+const escapePath = (rawPath: string): string | null =>
+  isRawPathValidEscaped(rawPath) ? rawPath : escapeDecodedPath(rawPath)
+
 // Mirror of the backend egress.NormalizeBaseURL. The RAW input is validated
 // before parsing because the URL parser resolves `..` segments the backend
 // rejects. Returns the normalized URL (lowercase scheme, no trailing slash,
-// host case and explicit port preserved, path escaped like Go's EscapedPath)
-// or '' when the backend would reject it.
+// host case and explicit port preserved, path handled by escapePath like Go's
+// URL.EscapedPath) or '' when the backend would reject it.
 const normalizeBaseUrl = (value: string): string => {
   const raw = value.trim()
   const scheme = /^https?:\/\//i.exec(raw)
