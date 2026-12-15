@@ -17,9 +17,10 @@ import (
 // preservingBotRepository mirrors BotRepository.Update semantics without a DB:
 // blank/redacted incoming token keeps the stored value unless ClearCustomAPIKey
 // explicitly removes it, and only while the row still sits at the URL the
-// handler snapshotted — a row that moved returns ErrCodeConflict and writes
-// nothing. FindByID returns a copy so the stored row is not mutated before
-// Update.
+// handler snapshotted — a row that moved rejects preserve/clear with
+// ErrCodeConflict and writes nothing. A brand new token is written together
+// with the new destination, guard excluded. FindByID returns a copy so the
+// stored row is not mutated before Update.
 type preservingBotRepository struct {
 	*mockBotRepository
 	// rotateStoredURL simulates a concurrent writer committing a new
@@ -49,8 +50,21 @@ func (r *preservingBotRepository) Update(ctx context.Context, bot *entity.Bot) e
 		}
 	}
 	stored := r.mockBotRepository.Bots[bot.ID]
-	if stored != nil && bot.Config.OriginalCustomBaseURL != stored.Config.CustomBaseURL {
-		return errors.New(errors.ErrCodeConflict, "bot destination changed after the read")
+	// The snapshot guard only protects the stored token: preserving or removing
+	// it is rejected when the row moved, while an informed new token is written
+	// together with the new destination.
+	touchesStoredToken := bot.Config.ClearCustomAPIKey ||
+		bot.Config.CustomAPIKey == "" || bot.Config.CustomAPIKey == entity.RedactedSecret
+	if stored != nil && touchesStoredToken {
+		// Expected URL: the captured snapshot when present, otherwise the
+		// incoming one — the selection BotRepository.Update makes.
+		expectedURL := bot.Config.CustomBaseURL
+		if bot.Config.OriginalCustomBaseURLSet {
+			expectedURL = bot.Config.OriginalCustomBaseURL
+		}
+		if expectedURL != stored.Config.CustomBaseURL {
+			return errors.New(errors.ErrCodeConflict, "bot destination changed after the read")
+		}
 	}
 	out := *bot
 	if stored != nil && !out.Config.ClearCustomAPIKey &&
