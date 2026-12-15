@@ -205,12 +205,8 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			channels = $9,
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
-			AND (NOT $7::boolean OR (
-				SELECT lower(split_part(u, '://', 1)) = lower(split_part(v, '://', 1))
-					AND substr(u, strpos(u, '://') + 3) = substr(v, strpos(v, '://') + 3)
-				FROM (SELECT rtrim(btrim(COALESCE(b.config ->> 'custom_base_url', ''), E' \t\r\n'), '/') AS u,
-				            rtrim(btrim(COALESCE($5::jsonb ->> 'custom_base_url', ''), E' \t\r\n'), '/') AS v) d
-			))
+			AND (NOT $7::boolean OR
+				COALESCE(b.config ->> 'custom_base_url', '') = $13)
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
@@ -222,12 +218,11 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
 	// A new token or explicit tokenless state writes the entire pair together.
 	//
-	// The destination check mirrors egress.NormalizeBaseURL: each side is trimmed
-	// of spaces/tabs/CR/LF and trailing slashes, then the scheme is compared
-	// case-insensitively (the only part NormalizeBaseURL lowercases) and everything
-	// after the first "://" case-sensitively. A stored "HTTPS://host/v1/ " matches
-	// an incoming "https://host/v1"; a real destination swap keeps failing here
-	// into the conflict below.
+	// $13 is the custom_base_url the caller loaded before editing
+	// (entity.BotConfig.OriginalCustomBaseURL). The stored row is compared to it
+	// exactly, so any difference (including a cosmetic one) counts as a
+	// destination change and a concurrent rotation matches nothing, surfacing the
+	// conflict below. $5 still carries the URL the caller wants to store.
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
@@ -241,6 +236,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		bot.UpdatedAt,
 		bot.ID,
 		bot.TenantID,
+		bot.Config.OriginalCustomBaseURL,
 	)
 
 	if err != nil {
