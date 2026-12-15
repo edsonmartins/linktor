@@ -290,17 +290,8 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
 	if c.apiKey != "" {
-		// Check every string value of the response (any shape: chat, embeddings,
-		// custom fields); field names are never returned to callers, so keys are
-		// not checked — a token in a field named "id" cannot match its own name.
-		dec := json.NewDecoder(bytes.NewReader(respBody))
-		dec.UseNumber()
-		var decoded any
-		if err := dec.Decode(&decoded); err != nil {
-			return fmt.Errorf("invalid custom OpenAI response")
-		}
-		if responseLeaksCredential(decoded, c.apiKey) {
-			return fmt.Errorf("custom OpenAI response contains a credential")
+		if err := checkCustomResponse(respBody, c.apiKey); err != nil {
+			return err
 		}
 	}
 	if err := json.Unmarshal(respBody, result); err != nil {
@@ -309,27 +300,69 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	return nil
 }
 
-// responseLeaksCredential reports whether any string value inside a decoded
-// JSON response contains the credential. It walks objects and arrays checking
-// values only, so it works for any response shape without a chat/embedding schema.
-func responseLeaksCredential(value any, apiKey string) bool {
-	switch v := value.(type) {
-	case string:
-		return strings.Contains(v, apiKey)
-	case []any:
-		for _, item := range v {
-			if responseLeaksCredential(item, apiKey) {
-				return true
-			}
+// checkCustomResponse scans the raw JSON token stream of a custom response:
+// every string value is checked against the credential and duplicate keys in
+// the same object are rejected, so duplicate keys cannot hide a credential
+// from the final struct decode. Field names are keys, never values, so they
+// are never checked; any response shape works (chat, embeddings, custom).
+func checkCustomResponse(respBody []byte, apiKey string) error {
+	type frame struct {
+		object    bool
+		keys      map[string]bool
+		expectKey bool
+	}
+	var stack []frame
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
 		}
-	case map[string]any:
-		for _, item := range v {
-			if responseLeaksCredential(item, apiKey) {
-				return true
+		if err != nil {
+			return fmt.Errorf("invalid custom OpenAI response")
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				stack = append(stack, frame{object: true, keys: map[string]bool{}, expectKey: true})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+			case ',':
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectKey {
+				// Key position: track duplicates; names are never values.
+				if stack[len(stack)-1].keys[t] {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack[len(stack)-1].keys[t] = true
+				stack[len(stack)-1].expectKey = false
+			} else {
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+				if strings.Contains(t, apiKey) {
+					return fmt.Errorf("custom OpenAI response contains a credential")
+				}
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
 			}
 		}
 	}
-	return false
 }
 
 // setHeaders sets the required headers for API requests
