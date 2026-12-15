@@ -1,0 +1,157 @@
+package egress
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNormalizeBaseURL(t *testing.T) {
+	valid := map[string]string{
+		"https://api.exemplo.com/v1":    "https://api.exemplo.com/v1",
+		"https://api.exemplo.com/v1/":   "https://api.exemplo.com/v1",
+		"https://api.exemplo.com/v1///": "https://api.exemplo.com/v1",
+		"http://localhost:11434/api/":   "http://localhost:11434/api",
+	}
+	for in, want := range valid {
+		got, err := NormalizeBaseURL(in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, got)
+	}
+
+	invalid := []string{
+		"",
+		"not-a-url",
+		"ftp://api.exemplo.com/v1",
+		"https://user:pass@api.exemplo.com/v1",
+		"https://api.exemplo.com/v1?trace=1",
+		"https://api.exemplo.com/v1#frag",
+		"https://api.exemplo.com/v1/../v2",
+	}
+	for _, in := range invalid {
+		_, err := NormalizeBaseURL(in)
+		assert.Error(t, err, "base_url %q should be rejected", in)
+	}
+}
+
+func TestBuildEndpointJoinsPath(t *testing.T) {
+	got, err := BuildEndpoint("https://api.exemplo.com/v1/", "/models")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.exemplo.com/v1/models", got)
+
+	got, err = BuildEndpoint("https://api.exemplo.com/", "chat/completions")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.exemplo.com/chat/completions", got)
+}
+
+func TestNewHTTPClient_BlocksLoopbackByDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(Policy{}, 2*time.Second)
+	_, err := client.Get(srv.URL)
+	require.Error(t, err)
+}
+
+func TestNewHTTPClient_AllowsLocalWhenAuthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.True(t, resp.Close, "disposable clients must not leave idle connections")
+}
+
+func TestNewHTTPClient_ValidatesRedirects(t *testing.T) {
+	t.Run("rejects non-http redirect", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+		_, err := client.Get(srv.URL)
+		require.Error(t, err)
+	})
+
+	t.Run("blocks link-local redirect", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+		_, err := client.Get(srv.URL)
+		require.Error(t, err)
+	})
+
+	t.Run("blocks POST replay outside the origin", func(t *testing.T) {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("cross-origin target received the replayed request")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
+				http.Redirect(w, r, target.URL, status)
+			}))
+			client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+			req, err := http.NewRequest(http.MethodPost, source.URL, strings.NewReader(`{"prompt":"private"}`))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer secret")
+			_, err = client.Do(req)
+			source.Close()
+			require.ErrorContains(t, err, "redirect outside the original origin")
+		}
+	})
+
+	t.Run("blocks HTTPS downgrade on the same authority", func(t *testing.T) {
+		source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://"+r.Host+"/downgrade", http.StatusTemporaryRedirect)
+		}))
+		defer source.Close()
+		client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+		client.Transport.(*http.Transport).TLSClientConfig = source.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		_, err := client.Post(source.URL, "application/json", strings.NewReader(`{"prompt":"private"}`))
+		require.ErrorContains(t, err, "redirect outside the original origin")
+	})
+
+	t.Run("allows same-origin relative redirect", func(t *testing.T) {
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/models", http.StatusFound)
+				return
+			}
+			assert.Equal(t, "/models", r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer source.Close()
+		client := NewHTTPClient(Policy{AllowLocal: true}, 2*time.Second)
+		resp, err := client.Get(source.URL)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+}
+
+func TestReadLimited(t *testing.T) {
+	data, err := ReadLimited(strings.NewReader("12345"), 5)
+	require.NoError(t, err)
+	assert.Equal(t, "12345", string(data))
+
+	_, err = ReadLimited(strings.NewReader("123456"), 5)
+	assert.Error(t, err)
+}
