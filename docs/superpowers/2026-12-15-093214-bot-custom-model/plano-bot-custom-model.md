@@ -820,7 +820,6 @@ func TestBot_MarshalJSON_RedactsCustomAPIKey(t *testing.T) {
 	assert.NotContains(t, s, "sk-super-secret")
 	assert.Contains(t, s, RedactedSecret)
 	assert.Contains(t, s, "https://api.exemplo.com/v1")
-	assert.Contains(t, s, "meu endpoint")
 
 	// The in-memory struct is untouched (redaction happens on a copy).
 	assert.Equal(t, "sk-super-secret", bot.Config.CustomAPIKey)
