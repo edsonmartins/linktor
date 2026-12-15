@@ -23,6 +23,12 @@
 - `npm ci` em `web/admin` (node_modules é pré-requisito gitignored; NÃO é passo de task).
 - Toda verificação de tipos usa `npx tsc --noEmit --incremental false` (o tsconfig habilita incremental; `--noEmit` sozinho ainda escreveria `.tsbuildinfo` no worktree compartilhado).
 
+## Status de implementação (atualizado em 2026-12-15)
+
+- Commitado: Tasks 1, 2, 4, 6, 7, 8, 9 (commits 198f799, d430f27, d20f8a5, d9ee078, b7e4644, 94b128b).
+- Em tree (uncommitted, aguarda `tsc` pós-`npm ci`): Tasks 3 e 5 (leitura de `status`, invalidação de listas, StatCard do Dashboard, grid/skeleton 5 colunas).
+- Verificação final pendente: `tsc`/`next build`, curl autenticado, agent-browser.
+
 ---
 
 ## Phase 1: Base do contrato
@@ -67,13 +73,13 @@ type ListParams struct {
 **Files:**
 - Modify: `web/admin/src/types/index.ts` (interface `Bot`)
 
-**Verify:** (após o `npm ci` do setup) `npx tsc --noEmit --incremental false`: erros devem se limitar aos pontos de leitura de `is_active` (`bots/page.tsx:185,207` e `bots/[id]/page.tsx:299,332,333`); registrar a lista.
+**Verify:** em `web/admin`: `npx tsc --noEmit --incremental false`: erros devem se limitar aos pontos de leitura de `is_active` (`bots/page.tsx:185,207` e `bots/[id]/page.tsx:299,332,333`); registrar a lista.
 
 **Commit (controller only):** apenas `web/admin/src/types/index.ts`.
 
 **Interfaces:**
 - Consumes: nada.
-- Produces: `BotStatus = 'active' | 'inactive' | 'training'` e `Bot.status: BotStatus` — usado pelos Tasks 3, 4 e 5.
+- Produces: `BotStatus = 'active' | 'inactive' | 'training'` e `Bot.status: BotStatus` — usado pelos Tasks 4 e 5.
 
 - [ ] **Step 1: Substituir no `Bot`** a linha `is_active: boolean` por:
 
@@ -87,22 +93,22 @@ export type BotStatus = 'active' | 'inactive' | 'training'
   status: BotStatus
 ```
 
-- [ ] **Step 2: `npx tsc --noEmit`** e registrar que os únicos erros são os pontos listados em Verify.
+- [ ] **Step 2: `npx tsc --noEmit --incremental false`** e registrar que os únicos erros são os pontos listados em Verify.
 
-### Task 5: Dashboard filtra por status e renderiza o contador
+### Task 3: Dashboard filtra por status e renderiza o contador
 
 **Depends on:** []
 
 **Files:**
-- Modify: `web/admin/src/app/(dashboard)/dashboard/page.tsx:190-194` (query) e bloco de `StatCard` após o card de `totalContacts` (renderização)
+- Modify: `web/admin/src/app/(dashboard)/dashboard/page.tsx:190-204` (query + `activeBots`), grade de stats em :215-270 (renderização) e grade de skeletons em :215-229
 
-**Verify:** `npx tsc --noEmit --incremental false` sem erros neste arquivo; `grep -n "tBots('activeBots')" "web/admin/src/app/(dashboard)/dashboard/page.tsx"` com um resultado. Verificação é frontend-only; o contrato ao vivo (filtro aplicado no servidor) fica na verificação final.
+**Verify:** em `web/admin`: `npx tsc --noEmit --incremental false` sem erros neste arquivo; `grep -n "activeBots" "web/admin/src/app/(dashboard)/dashboard/page.tsx"` deve mostrar a computação (`botsData?.pagination?.total || botsData?.data?.length`), o label renderizado (`title={tBots('activeBots')}`) e o valor renderizado (`value={activeBots.toLocaleString()}`) — não apenas os parâmetros da query. Verificação é frontend-only; o contrato ao vivo (filtro aplicado no servidor) fica na verificação final.
 
 **Commit (controller only):** apenas este arquivo.
 
 **Interfaces:**
-- Consumes: nada (queryKeys.bots.list aceita `Record<string, unknown>`).
-- Produces: query `GET /bots?status=active` no widget de bots ativos.
+- Consumes: nada (não depende do Task 2; `queryKeys.bots.list` aceita `Record<string, unknown>`).
+- Produces: query `GET /bots?status=active` e `StatCard` "Active Bots" renderizando `activeBots` no Dashboard.
 
 - [ ] **Step 1:** substituir o bloco:
 
@@ -124,7 +130,7 @@ por:
   })
 ```
 
-- [ ] **Step 2:** `activeBots` (linha 203) não é renderizado em lugar nenhum. No componente do Dashboard (`const t = useTranslations('dashboard')`), adicionar o alias `const tBots = useTranslations('bots')` e um `StatCard` após o card de `totalContacts`, reaproveitando a chave i18n existente `bots.activeBots` (não criar chave nova):
+- [ ] **Step 2:** `activeBots` (linha 203, `botsData?.pagination?.total || botsData?.data?.length || 0`) não é renderizado em lugar nenhum. No componente do Dashboard (`const t = useTranslations('dashboard')`), adicionar o alias `const tBots = useTranslations('bots')`, ajustar a grade de stats para 5 cards (`lg:grid-cols-4` → `lg:grid-cols-5`) e o skeleton map de `[1, 2, 3, 4]` para `[1, 2, 3, 4, 5]`, e inserir um `StatCard` após o card de `totalContacts`, reaproveitando a chave i18n existente `bots.activeBots` (não criar chave nova):
 
 ```tsx
                 <StatCard
@@ -139,7 +145,7 @@ por:
 
 > **Execution:** non-blocking — level 2 of the dependency graph. 4 tasks, one subagent each, dispatched as soon as `Depends on:` are approved and committed.
 
-### Task 3: Lista de bots derivada de status
+### Task 4: Lista de bots derivada de status
 
 **Depends on:** [2]
 
@@ -156,32 +162,54 @@ por:
 
 - [ ] **Step 1:** linha 185 (`{bot.is_active ? (` do menu) e linha 207 (`<StatusBadge isActive={bot.is_active} tCommon={tCommon} />`): trocar cada `bot.is_active` por `bot.status === 'active'`.
 
-### Task 4: Detalhe do bot derivado de status
+### Task 5: Detalhe do bot derivado de status
 
 **Depends on:** [2]
 
 **Files:**
-- Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx:299,332,333`
+- Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx:299,332,333` (leituras de status) e `:160-181` (callbacks `onSuccess` das mutations)
 
-**Verify:** `grep -n "is_active" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` sem resultados; `npx tsc --noEmit --incremental false` sem erros neste arquivo.
+**Verify:** `grep -n "is_active" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` sem resultados; `npx tsc --noEmit --incremental false` sem erros neste arquivo; `grep -n "queryKeys.bots.lists()" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` com três resultados.
 
 **Commit (controller only):** apenas este arquivo.
 
 **Interfaces:**
-- Consumes: `Bot.status` (Task 2).
-- Produces: nada (somente leitura).
+- Consumes: `Bot.status` (Task 2); `queryKeys.bots.lists()` (`web/admin/src/lib/query.tsx`).
+- Produces: invalidação das queries de lista de bots (lista `/bots` e Dashboard) nos `onSuccess` de update config/activate/deactivate.
 
 - [ ] **Step 1:** nas três linhas, trocar cada `bot.is_active` por `bot.status === 'active'` (botão de ação linha 299; badge linhas 332-333).
-- [ ] **Step 2:** invalidar também a lista de bots nos `onSuccess` de `activateMutation` e `deactivateMutation` (as queries de lista ficam até 60 s stale; sem isso, badge/contador da lista e do Dashboard ficam desatualizados após a mutação):
+- [ ] **Step 2:** invalidar também as queries de lista de bots nos `onSuccess` de `updateConfigMutation` (linhas 160-166), `activateMutation` (linhas 169-174) e `deactivateMutation` (linhas 176-181) — as queries de lista ficam até 60 s stale; sem isso, badge/contador da lista e do Dashboard ficam desatualizados após a mutação. `queryKeys.bots.lists()` = `['bots', 'list']` casa por prefixo com `queryKeys.bots.list({ search })` (página `/bots`) e `queryKeys.bots.list({ status: 'active' })` (Dashboard). Substituir os três callbacks por:
 
-```ts
+```tsx
+  // Update config mutation
+  const updateConfigMutation = useMutation({
+    mutationFn: (data: Partial<BotConfig>) => api.put(`/bots/${botId}/config`, data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
+      setHasChanges(false)
+    },
+  })
+
+  // Activate/Deactivate mutations
+  const activateMutation = useMutation({
+    mutationFn: () => api.post(`/bots/${botId}/activate`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
     },
+  })
+
+  const deactivateMutation = useMutation({
+    mutationFn: () => api.post(`/bots/${botId}/deactivate`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
+    },
+  })
 ```
 
-- [ ] **Step 3:** verificar: `grep -n "is_active" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` sem resultados; `npx tsc --noEmit --incremental false` sem erros neste arquivo; `grep -n "bots.lists()" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` com dois resultados.
+- [ ] **Step 3:** verificar: `grep -n "is_active" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` sem resultados; `npx tsc --noEmit --incremental false` sem erros neste arquivo; `grep -n "queryKeys.bots.lists()" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"` com três resultados (um em cada mutation).
 
 ### Task 6: Filtro status no repositório
 
@@ -317,10 +345,10 @@ func TestBotHandler_List_InvalidStatus(t *testing.T) {
 **Commit (controller only):** apenas o novo arquivo.
 
 **Interfaces:**
-- Consumes: filtro do Task 6; helpers do package (`NewPostgresDB`, `testDBConfig`, `seedTenant`, `RunMigrations`).
+- Consumes: filtro do Task 6; helpers do package (`NewPostgresDB`, `testDBConfig`, `seedTenant`, `RunMigrations`) e `entity.NewBot`.
 - Produces: nada.
 
-- [ ] **Step 1:** escrever o teste no padrão de `channel_repo_integration_test.go`:
+- [ ] **Step 1:** escrever o teste no padrão de `channel_repo_integration_test.go`; nomes determinísticos (`a-active-<suffix>`, `b-active-<suffix>`, `c-inactive-<suffix>`, `d-training-<suffix>`) para ordenar por `name asc` com `sort_by`/`sort_dir`:
 
 ```go
 //go:build integration
@@ -329,6 +357,7 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
@@ -350,85 +379,91 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	repo := NewBotRepository(db)
 	tenantID := seedTenant(t, ctx, db)
 
-	newBot := func(status entity.BotStatus) *entity.Bot {
-		b := &entity.Bot{
-			ID:       uuid.New().String(),
-			TenantID: tenantID,
-			Name:     "bot-" + uuid.New().String()[:8],
-			Type:     entity.BotTypeAI,
-			Provider: entity.AIProviderOpenAI,
-			Model:    "gpt-4",
-			Status:   status,
-		}
+	newBot := func(name string, status entity.BotStatus) *entity.Bot {
+		b := entity.NewBot(tenantID, name, entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		b.ID = uuid.New().String()
+		b.Status = status
 		if err := repo.Create(ctx, b); err != nil {
-			t.Fatalf("create: %v", err)
+			t.Fatalf("create %s: %v", name, err)
 		}
 		return b
 	}
-	newBot(entity.BotStatusActive)
-	newBot(entity.BotStatusActive)
-	newBot(entity.BotStatusInactive)
+	suffix := uuid.New().String()[:8]
+	activeA := newBot("a-active-"+suffix, entity.BotStatusActive)
+	activeB := newBot("b-active-"+suffix, entity.BotStatusActive)
+	inactive := newBot("c-inactive-"+suffix, entity.BotStatusInactive)
+	newBot("d-training-"+suffix, entity.BotStatusTraining)
 
+	// status=active: só ativos (inactive e training ficam de fora).
 	bots, total, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "active",
 	})
 	if err != nil {
-		t.Fatalf("list: %v", err)
+		t.Fatalf("list active: %v", err)
 	}
 	if total != 2 || len(bots) != 2 {
 		t.Fatalf("active list = %d bots, total %d; want 2", len(bots), total)
 	}
+	for _, b := range bots {
+		if b.Status != entity.BotStatusActive {
+			t.Fatalf("active filter returned %q (%s), want active", b.Status, b.Name)
+		}
+	}
 
-	_, totalInactive, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+	// status=inactive: só o inativo.
+	bots, total, err = repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "inactive",
 	})
 	if err != nil {
 		t.Fatalf("list inactive: %v", err)
 	}
-	if totalInactive != 1 {
-		t.Fatalf("inactive total = %d, want 1", totalInactive)
+	if total != 1 || len(bots) != 1 || bots[0].ID != inactive.ID || bots[0].Status != entity.BotStatusInactive {
+		t.Fatalf("inactive list = %+v, total %d; want only %s", bots, total, inactive.ID)
 	}
 
+	// Sem filtro: total conta todos (2 active + inactive + training).
 	_, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc",
 	})
 	if err != nil {
 		t.Fatalf("list all: %v", err)
 	}
-	if totalAll != 3 {
-		t.Fatalf("unfiltered total = %d, want 3", totalAll)
+	if totalAll != 4 {
+		t.Fatalf("unfiltered total = %d, want 4", totalAll)
 	}
 
-	// Paginação do filtro: page_size=1 mantém o total e recorta as linhas.
-	first, _, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
-		Page: 1, PageSize: 1, SortBy: "created_at", SortDir: "asc", Status: "active",
+	// Paginação do filtro: page_size=1, offset não-zero (Page=2), ordenação
+	// determinística name asc e total filtrado inalterado entre as páginas.
+	page1, total1, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",
 	})
 	if err != nil {
-		t.Fatalf("list page 1: %v", err)
+		t.Fatalf("active page 1: %v", err)
 	}
-	if len(first) != 1 {
-		t.Fatalf("page 1 len = %d, want 1", len(first))
+	if total1 != 2 || len(page1) != 1 || page1[0].ID != activeA.ID {
+		t.Fatalf("active page 1 = %+v, total %d; want %s, total 2", page1, total1, activeA.ID)
 	}
-	second, totalPaged, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
-		Page: 2, PageSize: 1, SortBy: "created_at", SortDir: "asc", Status: "active",
+
+	page2, total2, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 2, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",
 	})
 	if err != nil {
-		t.Fatalf("list page 2: %v", err)
+		t.Fatalf("active page 2: %v", err)
 	}
-	if len(second) != 1 || totalPaged != 2 {
-		t.Fatalf("page 2 len = %d, total = %d; want 1 e 2", len(second), totalPaged)
+	if total2 != total1 || len(page2) != 1 || page2[0].ID != activeB.ID || page2[0].ID == page1[0].ID {
+		t.Fatalf("active page 2 = %+v, total %d; want %s, total unchanged %d", page2, total2, activeB.ID, total1)
 	}
 }
 ```
 
-(assinatura confirmada: `NewBotRepository(db *PostgresDB) *BotRepository`).
+(assinatura confirmada: `NewBotRepository(db *PostgresDB) *BotRepository`; `entity.NewBot` preenche `CreatedAt`/`UpdatedAt`/`Config`/`Channels`.)
 
 ### Task 9: Handler valida e repassa status
 
 **Depends on:** [1, 7]
 
 **Files:**
-- Modify: `internal/api/handlers/bot.go:93-117` (`BotHandler.List`; bloco `params` em 99-108)
+- Modify: `internal/api/handlers/bot.go:93-117` (`BotHandler.List`, baseada na main neste worktree; inicializador `params` existente em :103-108)
 
 **Verify:** `go test ./internal/api/handlers/ -run 'TestBotHandler_List' -v` — todos PASS (red do Task 7 agora verde); `go test ./internal/api/handlers/` do package inteiro.
 
@@ -438,9 +473,13 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 - Consumes: `ListParams.Status` (Task 1); testes do Task 7.
 - Produces: `GET /bots?status=` validado (`400` para valor inválido) e repassado ao repositório.
 
-- [ ] **Step 1:** em `List`, após o parse da paginação:
+- [ ] **Step 1:** em `List` (linhas 93-117), **substituir** o inicializador existente `params := &repository.ListParams{...}` (linhas 103-108) — não adicionar um segundo `params :=`. Inserir o parse/validação de `status` antes dele e adicionar `Status: status` no mesmo literal; o bloco das linhas 99-108 fica:
 
 ```go
+	// Parse pagination
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+
 	status := c.Query("status")
 	if status != "" && !validBotStatus(status) {
 		RespondValidationError(c, "invalid status filter", nil)
@@ -456,7 +495,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	}
 ```
 
-e no package do handler:
+e no package do handler (mesmo arquivo `bot.go`; `entity` já está importado):
 
 ```go
 func validBotStatus(s string) bool {
@@ -475,9 +514,27 @@ func validBotStatus(s string) bool {
 ## Verificação final (controller, após todos os tasks commitados)
 
 1. `go test ./internal/api/handlers/ ./internal/domain/repository/ ./internal/infrastructure/database/` — unit sem tag passam.
-2. `go test -tags integration ./internal/infrastructure/database/ -run TestBotRepository_FindByTenant_StatusFilter` — PASS.
-3. Em `web/admin`: `npx tsc --noEmit` limpo e `npm run build` limpo.
-4. `curl` autenticado no stack real (a rota é protegida: `POST /api/v1/auth/login` → `access_token`): `GET /api/v1/bots?status=abc` com Bearer → 400; `?status=active` → somente bots ativos nas linhas E em `pagination.total`; `?status=inactive` → somente inativos.
-5. agent-browser no stack: na lista e no detalhe, badge/ações seguem o status (bot `training` exibe "Inativo" e ação "Ativar"); Ativar → "Ativo"/"Desativar" na lista e no detalhe após refetch; Desativar reverte; widget "Bots Ativos" do Dashboard mostra somente ativos (critérios de aceite 1-4 da spec).
+2. `go test -tags integration ./internal/infrastructure/database/ -run TestBotRepository_FindByTenant_StatusFilter -v` — PASS.
+3. Em `web/admin`: `npx tsc --noEmit --incremental false` limpo e `npm run build` limpo.
+4. **API live autenticada** (stack do compose; API em `http://localhost:8081`, login demo `admin@demo.com`/`admin123`; `/bots` fica sob `protected`, então sem token responde `401`):
+   - Login primeiro e capturar o token do envelope `{success, data:{access_token}}`:
+
+```bash
+API=http://localhost:8081/api/v1
+curl -s -o /dev/null -w '%{http_code}\n' "$API/bots"    # 401 sem token
+TOKEN=$(curl -s -X POST "$API/auth/login" -H 'Content-Type: application/json' \
+  -d '{"email":"admin@demo.com","password":"admin123"}' | jq -r '.data.access_token')
+AUTH="Authorization: Bearer $TOKEN"
+```
+
+   - Status inválido: `curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/bots?status=abc"` → `400`; corpo com `.success == false` e `.error.code == "VALIDATION_ERROR"`.
+   - `GET "$API/bots?status=active&page=1&page_size=20"` com `-H "$AUTH"` → `200`; assert nas linhas E na paginação: `jq -e '.data | all(.status == "active")'`, `jq -e '.pagination | has("total") and has("page") and has("page_size") and has("pages")'`, `.pagination.page == 1`, `.pagination.page_size == 20`, `.pagination.total == (.data | length)` (quando total ≤ 20).
+   - `GET "$API/bots?status=inactive&page=1&page_size=20"` → `jq -e '.data | all(.status == "inactive")'` e os quatro campos de `.pagination` presentes; total sem filtro (`GET "$API/bots"`) `>=` total filtrado de `active` e de `inactive`.
+   - Paginação filtrada: `GET "$API/bots?status=active&sort_by=name&sort_dir=asc&page=1&page_size=1"` e `page=2` → mesmo `.pagination.total` (`pages == total` com `page_size=1`), cada página com `(.data | length) <= 1`; se `total > 1`, a página 2 traz id diferente da página 1. Fixtures: garantir no stack pelo menos 2 bots `active`, 1 `inactive` e 1 `training` (criar via UI/API; ajustar o training com `UPDATE bots SET status='training' WHERE id='<bot-id>'` no Postgres do compose); confirmar que `training`/`inactive` nunca aparecem em `?status=active` e contam no total sem filtro.
+5. **agent-browser no stack real** — login em `http://localhost:3000` com `admin@demo.com`/`admin123`; critérios de aceite 1-4 da spec:
+   - Lista `/bots`: bot `active` → badge "Active"/"Ativo" e menu "Deactivate"/"Desativar"; bot `inactive` e bot `training` → badge "Inactive"/"Inativo" (secundário) e menu "Activate"/"Ativar" — `training` conta como não-ativo em todos os pontos da UI.
+   - Detalhe `/bots/<id>`: bot `active` → badge "Active" e botão "Deactivate"; bot `inactive` ou `training` → badge "Inactive" e botão "Activate".
+   - Ativar no detalhe (bot `inactive`/`training`): após o refetch, badge vira "Active" e botão vira "Deactivate"; voltar a `/bots` sem reload manual mostra o card atualizado (invalidação de `queryKeys.bots.lists()` do Task 5). Desativar reverte para "Inactive"/"Activate" no detalhe e na lista.
+   - Dashboard `/dashboard`: o `StatCard` "Active Bots"/"Bots Ativos" exibe a contagem do filtro `GET /bots?status=active`; bot `inactive` e bot `training` não entram na contagem; ativar/desativar no detalhe reflete no Dashboard ao voltar para ele.
 
 **Plan complete and saved to `docs/superpowers/2026-12-15-163453-bot-status-contract/plano-bot-status-contract.md`. Execution will be Subagent-Driven: one fresh subagent per task, each dispatched the moment its `Depends on:` tasks are approved and committed and its files are free — no phase barriers, maximum parallelism, review after every task.**
