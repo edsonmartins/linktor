@@ -89,6 +89,16 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
   },
 }
 
+// Client-side gate for click handlers; the backend NormalizeBaseURL is authoritative.
+const isValidHttpUrl = (value: string): boolean => {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
   return [
     { value: 'low_confidence', label: t('escalationTypes.low_confidence'), description: t('escalationTypes.low_confidenceDesc') },
@@ -167,20 +177,29 @@ export default function BotDetailPage() {
 
   const activeProvider: AIProvider = selectedProvider ?? bot?.provider ?? 'openai'
   const activeModel = selectedModel ?? (bot && activeProvider === bot.provider ? bot.model : '')
-  const activeCustomModel = activeProvider === 'custom' ? activeModel : ''
-  const customModelOptions =
-    activeCustomModel && !customModels.includes(activeCustomModel)
-      ? [activeCustomModel, ...customModels]
-      : customModels
-  const canSaveModel = activeProvider === 'custom'
-    ? Boolean(activeCustomModel)
-    : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
+  // Sem consulta vigente o modelo salvo vale; com consulta, só modelo listado.
+  const activeCustomModel =
+    activeProvider === 'custom' && (customModels.length === 0 || customModels.includes(activeModel))
+      ? activeModel
+      : ''
+  const customModelOptions = customModels.length > 0 ? customModels : activeCustomModel ? [activeCustomModel] : []
 
   // Local state for editing
   const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [selectedChannels, setSelectedChannels] = useState<string[]>([])
   const [draftRules, setEscalationRules] = useState<EscalationRule[] | null>(null)
   const escalationRules = draftRules ?? bot?.config?.escalation_rules ?? []
+
+  const savedCustomBaseUrl = (bot?.config?.custom_base_url ?? '').trim()
+  const effectiveCustomBaseUrl = (config.custom_base_url ?? savedCustomBaseUrl).trim()
+  const effectiveCustomAlias = (config.custom_model_alias ?? bot?.config?.custom_model_alias ?? '').trim()
+  const customUrlValid = isValidHttpUrl(effectiveCustomBaseUrl)
+  const customDiscoveryReady =
+    customUrlValid &&
+    (customTokenless || customToken.trim() !== '' || effectiveCustomBaseUrl === savedCustomBaseUrl)
+  const canSaveModel = activeProvider === 'custom'
+    ? Boolean(activeCustomModel.trim()) && Boolean(effectiveCustomAlias) && customUrlValid
+    : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 
   // Initialize state when bot loads
   useState(() => {
@@ -297,11 +316,13 @@ export default function BotDetailPage() {
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
-      if (custom_model_alias !== undefined && custom_model_alias !== bot.config?.custom_model_alias) {
-        botPayload.custom_model_alias = custom_model_alias
+      const alias = (custom_model_alias ?? '').trim()
+      const baseUrl = (custom_base_url ?? '').trim()
+      if (alias && alias !== bot.config?.custom_model_alias) {
+        botPayload.custom_model_alias = alias
       }
-      if (custom_base_url !== undefined && custom_base_url.trim() !== bot.config?.custom_base_url) {
-        botPayload.custom_base_url = custom_base_url.trim()
+      if (baseUrl && baseUrl !== bot.config?.custom_base_url) {
+        botPayload.custom_base_url = baseUrl
       }
       if (customTokenless) {
         botPayload.tokenless = true
@@ -325,7 +346,7 @@ export default function BotDetailPage() {
   const handleViewModels = async () => {
     if (!bot) return
     const baseUrl = (config.custom_base_url ?? bot.config?.custom_base_url ?? '').trim()
-    if (!baseUrl) return
+    if (!isValidHttpUrl(baseUrl)) return
     const requestId = ++modelsRequestRef.current
     setModelsLoading(true)
     try {
@@ -334,8 +355,12 @@ export default function BotDetailPage() {
         body.tokenless = true
       } else if (customToken.trim()) {
         body.api_key = customToken.trim()
-      } else {
+      } else if (baseUrl === savedCustomBaseUrl) {
+        // URL salva: o backend só envia o token salvo quando a URL confere.
         body.bot_id = botId
+      } else {
+        // URL nova exige token novo ou modo explícito sem autenticação.
+        return
       }
       const data = await api.post<{ models: { id: string }[] }>('/ai/custom-models', body)
       if (requestId !== modelsRequestRef.current) return
@@ -680,7 +705,7 @@ export default function BotDetailPage() {
                           type="button"
                           variant="outline"
                           onClick={handleViewModels}
-                          disabled={modelsLoading}
+                          disabled={modelsLoading || !customDiscoveryReady}
                         >
                           {t('customViewModels')}
                         </Button>
