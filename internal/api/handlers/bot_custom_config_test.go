@@ -57,9 +57,9 @@ func (r *preservingBotRepository) Update(ctx context.Context, bot *entity.Bot) e
 		bot.Config.CustomAPIKey == "" || bot.Config.CustomAPIKey == entity.RedactedSecret
 	if stored != nil && touchesStoredToken {
 		// Expected URL: the captured snapshot when present, otherwise the
-		// incoming one — the selection BotRepository.Update makes.
+		// incoming one — the same selection BotRepository.Update makes.
 		expectedURL := bot.Config.CustomBaseURL
-		if bot.Config.OriginalCustomBaseURLSet {
+		if bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != "" {
 			expectedURL = bot.Config.OriginalCustomBaseURL
 		}
 		if expectedURL != stored.Config.CustomBaseURL {
