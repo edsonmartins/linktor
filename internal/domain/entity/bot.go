@@ -98,9 +98,8 @@ type BotConfig struct {
 	// Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured
 	// per bot. CustomAPIKey is encrypted at rest by BotRepository (when an
 	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
-	CustomModelAlias string `json:"custom_model_alias,omitempty"`
-	CustomBaseURL    string `json:"custom_base_url,omitempty"`
-	CustomAPIKey     string `json:"custom_api_key,omitempty"`
+	CustomBaseURL string `json:"custom_base_url,omitempty"`
+	CustomAPIKey  string `json:"custom_api_key,omitempty"`
 	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
