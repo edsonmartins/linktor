@@ -1,0 +1,131 @@
+package database
+
+import (
+	"testing"
+
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/crypto"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newBotSecretsEncryptor(t *testing.T) *crypto.Encryptor {
+	t.Helper()
+	enc, err := crypto.NewEncryptor("unit-test-encryption-key-0123456789")
+	require.NoError(t, err)
+	return enc
+}
+
+func TestBotSecrets_prepareForCreate_EncryptsPlaintext(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+
+	cfg := entity.BotConfig{
+		CustomModelAlias: "meu endpoint",
+		CustomBaseURL:    "https://api.exemplo.com/v1",
+		CustomAPIKey:     "sk-super-secret",
+	}
+
+	saved, err := prepareBotSecretsForCreate(enc, cfg)
+	require.NoError(t, err)
+
+	assert.True(t, crypto.IsEncrypted(saved.CustomAPIKey))
+	assert.NotContains(t, saved.CustomAPIKey, "sk-super-secret")
+	assert.Equal(t, "meu endpoint", saved.CustomModelAlias)
+	assert.Equal(t, "https://api.exemplo.com/v1", saved.CustomBaseURL)
+	assert.Equal(t, "sk-super-secret", cfg.CustomAPIKey)
+}
+
+func TestBotSecrets_prepareForCreate_EncryptsPrefixedPlaintext(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+	plaintext := "enc:v1:not-really-ciphertext"
+
+	saved, err := prepareBotSecretsForCreate(enc, entity.BotConfig{CustomAPIKey: plaintext})
+	require.NoError(t, err)
+
+	assert.True(t, crypto.IsEncrypted(saved.CustomAPIKey))
+	assert.NotEqual(t, plaintext, saved.CustomAPIKey)
+
+	cfg := entity.BotConfig{CustomAPIKey: saved.CustomAPIKey}
+	require.NoError(t, restoreBotSecrets(enc, &cfg))
+	assert.Equal(t, plaintext, cfg.CustomAPIKey)
+}
+
+func TestBotSecrets_prepareForUpdate_PreservesOnEmptyAndRedacted(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+
+	for _, incoming := range []string{"", entity.RedactedSecret} {
+		out, preserve, clear, err := prepareBotSecretsForUpdate(enc, entity.BotConfig{CustomAPIKey: incoming})
+		require.NoError(t, err)
+		assert.True(t, preserve, "incoming %q should preserve", incoming)
+		assert.False(t, clear)
+		assert.Empty(t, out.CustomAPIKey)
+	}
+}
+
+func TestBotSecrets_prepareForUpdate_ClearRemovesKey(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+
+	out, preserve, clear, err := prepareBotSecretsForUpdate(enc, entity.BotConfig{
+		CustomAPIKey:      "sk-ignored",
+		ClearCustomAPIKey: true,
+	})
+	require.NoError(t, err)
+	assert.False(t, preserve)
+	assert.True(t, clear)
+	assert.Empty(t, out.CustomAPIKey)
+	assert.False(t, out.ClearCustomAPIKey)
+}
+
+func TestBotSecrets_prepareForUpdate_EncryptsNewKeyUnconditionally(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+	plaintext := "enc:v1:caller-secret"
+
+	out, preserve, clear, err := prepareBotSecretsForUpdate(enc, entity.BotConfig{CustomAPIKey: plaintext})
+	require.NoError(t, err)
+	assert.False(t, preserve)
+	assert.False(t, clear)
+	assert.True(t, crypto.IsEncrypted(out.CustomAPIKey))
+	assert.NotEqual(t, plaintext, out.CustomAPIKey)
+
+	cfg := entity.BotConfig{CustomAPIKey: out.CustomAPIKey}
+	require.NoError(t, restoreBotSecrets(enc, &cfg))
+	assert.Equal(t, plaintext, cfg.CustomAPIKey)
+}
+
+func TestBotSecrets_restore_RoundTripAndLegacy(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+
+	saved, err := prepareBotSecretsForCreate(enc, entity.BotConfig{CustomAPIKey: "sk-round-trip"})
+	require.NoError(t, err)
+	require.NoError(t, restoreBotSecrets(enc, &saved))
+	assert.Equal(t, "sk-round-trip", saved.CustomAPIKey)
+
+	legacy := entity.BotConfig{CustomAPIKey: "legacy-plaintext"}
+	require.NoError(t, restoreBotSecrets(enc, &legacy))
+	assert.Equal(t, "legacy-plaintext", legacy.CustomAPIKey)
+}
+
+func TestBotSecrets_restore_CorruptCiphertextClearsWithoutError(t *testing.T) {
+	enc := newBotSecretsEncryptor(t)
+
+	cfg := entity.BotConfig{CustomAPIKey: "enc:v1:not-a-valid-ciphertext"}
+	require.NoError(t, restoreBotSecrets(enc, &cfg))
+	assert.Empty(t, cfg.CustomAPIKey, "undecryptable ciphertext must not be served as a token or abort a listing")
+}
+
+func TestBotSecrets_NilEncryptorIsNoOp(t *testing.T) {
+	cfg := entity.BotConfig{CustomAPIKey: "sk-plaintext"}
+
+	saved, err := prepareBotSecretsForCreate(nil, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-plaintext", saved.CustomAPIKey)
+
+	updated, preserve, clear, err := prepareBotSecretsForUpdate(nil, entity.BotConfig{CustomAPIKey: "sk-new"})
+	require.NoError(t, err)
+	assert.False(t, preserve)
+	assert.False(t, clear)
+	assert.Equal(t, "sk-new", updated.CustomAPIKey)
+
+	require.NoError(t, restoreBotSecrets(nil, &saved))
+	assert.Equal(t, "sk-plaintext", saved.CustomAPIKey)
+}
