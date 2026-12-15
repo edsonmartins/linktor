@@ -108,13 +108,14 @@ func NormalizeBaseURL(raw string) (string, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("base URL must use http or https")
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return "", fmt.Errorf("base URL must include a host")
 	}
 	if u.User != nil {
 		return "", fmt.Errorf("base URL must not include credentials")
 	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	// url.Parse drops an empty fragment, so reject a literal '#' delimiter too.
+	if strings.Contains(raw, "#") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("base URL must not include query or fragment")
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
@@ -123,7 +124,8 @@ func NormalizeBaseURL(raw string) (string, error) {
 		}
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
+	// Keep RawPath in sync: clearing it would turn %2F into a real separator.
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
 	return u.String(), nil
 }
 
@@ -142,6 +144,8 @@ func BuildEndpoint(baseURL, endpoint string) (string, error) {
 		endpoint = "/" + endpoint
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + endpoint
+	// Mirror the escaped base path so %2F survives the join.
+	u.RawPath = strings.TrimRight(u.RawPath, "/") + endpoint
 	return u.String(), nil
 }
 
