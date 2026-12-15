@@ -263,11 +263,13 @@ function CreateBotDialog({
     setModelsLoading(false)
   }
 
-  // Only http(s) endpoints are accepted, as the backend normalizes the URL.
+  // Only absolute http(s) endpoints are accepted, as the backend normalizes the
+  // URL: `https:example.com` parses as a valid URL but is not a destination.
   const isCustomUrl = (value: string) => {
+    const raw = value.trim()
+    if (!/^https?:\/\//i.test(raw)) return false
     try {
-      const url = new URL(value.trim())
-      return url.protocol === 'http:' || url.protocol === 'https:'
+      return new URL(raw).hostname !== ''
     } catch {
       return false
     }
@@ -338,7 +340,7 @@ function CreateBotDialog({
       name: formData.name,
       type: formData.type,
       provider: formData.provider,
-      model: formData.model.trim(),
+      model: formData.model,
     }
     if (formData.provider !== 'custom') return payload
     return {
@@ -353,11 +355,12 @@ function CreateBotDialog({
     e.preventDefault()
     if (formData.provider === 'custom') {
       const alias = (formData.custom_model_alias ?? '').trim()
-      const model = formData.model.trim()
+      const model = formData.model
+      // trim() only detects blank; the ID is compared and sent verbatim.
       if (
         !alias ||
         !isCustomUrl((formData.custom_base_url ?? '').trim()) ||
-        !model ||
+        !model.trim() ||
         !customModels.includes(model)
       ) {
         showValidationError()
