@@ -219,16 +219,19 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// predicate after waiting for a concurrent writer. A freshly supplied token
 	// writes the whole pair together and carries no destination guard.
 	//
-	// $13 is the custom_base_url the caller expects to find in the row. The
-	// service sends the pre-edit URL in entity.BotConfig.OriginalCustomBaseURL;
-	// callers that load and write directly leave it empty, so fall back to the
-	// intended URL in bot.Config.CustomBaseURL. Either way the stored row is
-	// compared exactly, so any difference (including a cosmetic one) counts as a
-	// destination change and a concurrent rotation matches nothing, surfacing the
-	// conflict below. $5 still carries the URL the caller wants to store.
-	expectedURL := bot.Config.OriginalCustomBaseURL
-	if expectedURL == "" {
-		expectedURL = bot.Config.CustomBaseURL
+	// $13 is the custom_base_url the caller expects to find in the row. Loaded
+	// bots carry the pre-edit URL snapshot in entity.BotConfig:
+	// OriginalCustomBaseURLSet tells "snapshot present, stored URL was empty"
+	// apart from "no snapshot", so a present snapshot is authoritative even when
+	// empty. Without it, a non-empty OriginalCustomBaseURL still wins and
+	// callers that load and write directly fall back to the intended URL in
+	// bot.Config.CustomBaseURL. Either way the stored row is compared exactly, so
+	// any difference (including a cosmetic one) counts as a destination change
+	// and a concurrent rotation matches nothing, surfacing the conflict below.
+	// $5 still carries the URL the caller wants to store.
+	expectedURL := bot.Config.CustomBaseURL
+	if bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != "" {
+		expectedURL = bot.Config.OriginalCustomBaseURL
 	}
 
 	result, err := r.db.Pool.Exec(ctx, query,
@@ -252,7 +255,13 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	}
 
 	if result.RowsAffected() == 0 {
-		if (preserveToken || clearToken) && bot.Config.CustomBaseURL != "" {
+		// A guard ran (preserve/clear) and the caller knew the destination: an
+		// OriginalCustomBaseURLSet snapshot (even when empty) means the bot was
+		// loaded, so a miss can only be the guard rejecting a concurrent
+		// destination change; a non-empty CustomBaseURL is the no-snapshot
+		// caller's intended destination. A caller with neither only ever missed
+		// a nonexistent bot, so it stays not-found.
+		if (preserveToken || clearToken) && (bot.Config.OriginalCustomBaseURLSet || bot.Config.CustomBaseURL != "") {
 			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 		}
 		return errors.New(errors.ErrCodeNotFound, "bot not found")
