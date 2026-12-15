@@ -15,9 +15,12 @@ import (
 func TestProvider_Complete_CustomEndpointWithAndWithoutToken(t *testing.T) {
 	const model = "modelo-1"
 	var gotPath, gotAuth string
+	var gotAuthKeyPresent bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
+		// Get cannot tell an absent header from a present-but-empty one.
+		_, gotAuthKeyPresent = r.Header["Authorization"]
 		requireRequestModel(t, r, model)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
@@ -58,6 +61,7 @@ func TestProvider_Complete_CustomEndpointWithAndWithoutToken(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "/v1/chat/completions", gotPath)
+	assert.False(t, gotAuthKeyPresent, "a tokenless custom endpoint must not send Authorization")
 	assert.Empty(t, gotAuth)
 }
 
@@ -80,9 +84,9 @@ func TestProvider_Complete_UpstreamErrorNeverReflectsToken(t *testing.T) {
 		Model:    "modelo-1",
 		Messages: []service.Message{{Role: "user", Content: "hi"}},
 	})
-	require.Error(t, err)
+	// Exact text: the custom adapter must not surface the upstream body, only the status.
+	require.EqualError(t, err, "OpenAI completion failed: API error (401)")
 	assert.NotContains(t, err.Error(), secret)
-	assert.Contains(t, err.Error(), "API error (401)")
 }
 
 func TestProvider_Complete_RejectsReflectedTokenOnSuccess(t *testing.T) {
