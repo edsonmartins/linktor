@@ -106,6 +106,10 @@ type BotConfig struct {
 	// BotRepository.Update so the UPDATE can verify the destination atomically
 	// without duplicating NormalizeBaseURL in SQL.
 	OriginalCustomBaseURL string `json:"-"`
+	// OriginalCustomBaseURLSet tells whether OriginalCustomBaseURL carries a
+	// snapshot loaded by the caller. It distinguishes "no snapshot supplied"
+	// (false) from "previous custom_base_url was empty" (true, empty value).
+	OriginalCustomBaseURLSet bool `json:"-"`
 }
 
 // Bot represents an AI chatbot configuration
