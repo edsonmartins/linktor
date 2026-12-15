@@ -962,13 +962,10 @@ func validateProvider(provider entity.AIProviderType) error {
 }
 
 // validateCustomBotConfig enforces the custom-provider requirements: valid
-// base URL, non-empty alias and non-empty model. The token stays optional.
+// base URL and non-empty model. The token stays optional.
 func validateCustomBotConfig(bot *entity.Bot) error {
 	if bot.Provider != entity.AIProviderCustom {
 		return nil
-	}
-	if bot.Config.CustomModelAlias == "" {
-		return errors.New(errors.ErrCodeBadRequest, "custom_model_alias is required when provider is custom")
 	}
 	if bot.Config.CustomBaseURL == "" {
 		return errors.New(errors.ErrCodeBadRequest, "custom_base_url is required when provider is custom")
