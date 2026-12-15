@@ -10,22 +10,30 @@ import (
 	"github.com/lib/pq"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/pkg/crypto"
 	"github.com/msgfy/linktor/pkg/errors"
 )
 
 // BotRepository implements repository.BotRepository with PostgreSQL
 type BotRepository struct {
-	db *PostgresDB
+	db  *PostgresDB
+	enc *crypto.Encryptor // optional; encrypts CustomAPIKey at rest
 }
 
-// NewBotRepository creates a new PostgreSQL bot repository
-func NewBotRepository(db *PostgresDB) *BotRepository {
-	return &BotRepository{db: db}
+// NewBotRepository creates a new PostgreSQL bot repository.
+// enc may be nil, in which case secrets are stored as-is (no encryption).
+func NewBotRepository(db *PostgresDB, enc *crypto.Encryptor) *BotRepository {
+	return &BotRepository{db: db, enc: enc}
 }
 
 // Create creates a new bot
 func (r *BotRepository) Create(ctx context.Context, bot *entity.Bot) error {
-	config, err := json.Marshal(bot.Config)
+	configToSave, err := prepareBotSecretsForCreate(r.enc, bot.Config)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to encrypt bot secrets")
+	}
+
+	config, err := json.Marshal(configToSave)
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to marshal config")
 	}
@@ -168,34 +176,56 @@ func (r *BotRepository) FindActiveByTenant(ctx context.Context, tenantID string)
 func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	bot.UpdatedAt = time.Now()
 
-	config, err := json.Marshal(bot.Config)
+	configToSave, preserveToken, clearToken, err := prepareBotSecretsForUpdate(r.enc, bot.Config)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to encrypt bot secrets")
+	}
+
+	config, err := json.Marshal(configToSave)
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to marshal config")
 	}
 
 	query := `
-		UPDATE bots SET
+		UPDATE bots AS b SET
 			name = $1,
 			type = $2,
 			provider = $3,
 			model = $4,
-			config = $5,
-			status = $6,
-			channels = $7,
-			updated_at = $8
-		WHERE id = $9 AND tenant_id = $10
+			config = CASE
+				WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
+				WHEN $7::boolean THEN CASE
+					WHEN COALESCE(b.config, '{}'::jsonb) ? 'custom_api_key'
+					THEN ($5::jsonb - 'custom_api_key') || jsonb_build_object('custom_api_key', COALESCE(b.config, '{}'::jsonb) -> 'custom_api_key')
+					ELSE ($5::jsonb - 'custom_api_key')
+				END
+				ELSE $5::jsonb
+			END,
+			status = $8,
+			channels = $9,
+			updated_at = $10
+		WHERE id = $11 AND tenant_id = $12
+			AND (NOT $7::boolean OR
+				COALESCE(b.config ->> 'custom_base_url', '') =
+				COALESCE($5::jsonb ->> 'custom_base_url', ''))
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
 	// validates ownership via GetByTenantAndID, but scoping the mutation in SQL
 	// means a future caller that skips that check still cannot write across
 	// tenants. bot.TenantID is the loaded (validated) owner.
+	//
+	// $7 preserves the current ciphertext only if the URL still matches.
+	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
+	// A new token or explicit tokenless state writes the entire pair together.
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
 		string(bot.Provider),
 		bot.Model,
 		config,
+		clearToken,
+		preserveToken,
 		string(bot.Status),
 		pq.Array(bot.Channels),
 		bot.UpdatedAt,
@@ -208,6 +238,9 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	}
 
 	if result.RowsAffected() == 0 {
+		if preserveToken && bot.Config.CustomBaseURL != "" {
+			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+		}
 		return errors.New(errors.ErrCodeNotFound, "bot not found")
 	}
 
@@ -320,6 +353,10 @@ func (r *BotRepository) scanBot(row pgx.Row) (*entity.Bot, error) {
 		b.Config = entity.BotConfig{}
 	}
 
+	if err := restoreBotSecrets(r.enc, &b.Config); err != nil {
+		return nil, err
+	}
+
 	return &b, nil
 }
 
@@ -344,6 +381,10 @@ func (r *BotRepository) scanBotFromRows(rows pgx.Rows) (*entity.Bot, error) {
 
 	if err := json.Unmarshal(config, &b.Config); err != nil {
 		b.Config = entity.BotConfig{}
+	}
+
+	if err := restoreBotSecrets(r.enc, &b.Config); err != nil {
+		return nil, err
 	}
 
 	return &b, nil
