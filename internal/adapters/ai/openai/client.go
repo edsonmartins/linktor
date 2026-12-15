@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
 )
 
@@ -21,12 +23,13 @@ const (
 
 // Client is an OpenAI API client
 type Client struct {
-	httpClient  *http.Client
-	baseURL     string
-	apiKey      string
-	orgID       string
-	rateLimiter *rate.Limiter
-	mu          sync.RWMutex
+	httpClient     *http.Client
+	baseURL        string
+	apiKey         string
+	orgID          string
+	rateLimiter    *rate.Limiter
+	customEndpoint bool
+	mu             sync.RWMutex
 }
 
 // ClientConfig holds configuration for the OpenAI client
@@ -37,15 +40,16 @@ type ClientConfig struct {
 	Timeout    time.Duration
 	MaxRetries int
 	RateLimit  int // requests per minute
+	CustomEndpoint      bool
+	AllowLocalEndpoints bool
 }
 
 // NewClient creates a new OpenAI client
 func NewClient(config *ClientConfig) *Client {
 	baseURL := config.BaseURL
-	if baseURL == "" {
+	if baseURL == "" && !config.CustomEndpoint {
 		baseURL = defaultBaseURL
 	}
-
 	timeout := config.Timeout
 	if timeout == 0 {
 		timeout = defaultTimeout
@@ -56,14 +60,17 @@ func NewClient(config *ClientConfig) *Client {
 		rateLimit = 60 // Default 60 requests per minute
 	}
 
+	httpClient := &http.Client{Timeout: timeout}
+	if config.CustomEndpoint {
+		httpClient = egress.NewHTTPClient(egress.Policy{AllowLocal: config.AllowLocalEndpoints}, timeout)
+	}
 	return &Client{
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
-		baseURL:     baseURL,
-		apiKey:      config.APIKey,
-		orgID:       config.OrgID,
-		rateLimiter: rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		httpClient:     httpClient,
+		baseURL:         baseURL,
+		apiKey:          config.APIKey,
+		orgID:           config.OrgID,
+		rateLimiter:     rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		customEndpoint: config.CustomEndpoint,
 	}
 }
 
@@ -164,6 +171,14 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
+	if c.customEndpoint {
+		var result ChatCompletionResponse
+		if err := c.postCustom(ctx, "/chat/completions", body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -210,6 +225,14 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
+	if c.customEndpoint {
+		var result EmbeddingResponse
+		if err := c.postCustom(ctx, "/embeddings", body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -244,10 +267,62 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 	return &result, nil
 }
 
+func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
+	endpoint, err := egress.BuildEndpoint(c.baseURL, path)
+	if err != nil {
+		return fmt.Errorf("invalid custom OpenAI endpoint")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("could not create custom OpenAI request")
+	}
+	c.setHeaders(httpReq)
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("custom OpenAI request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("API error (%d)", resp.StatusCode)
+	}
+	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	if err != nil {
+		return fmt.Errorf("could not read custom OpenAI response")
+	}
+	if c.apiKey != "" {
+		// Only check values that are propagated to callers; JSON field names are not returned.
+		var propagated struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(respBody, &propagated); err != nil {
+			return fmt.Errorf("invalid custom OpenAI response")
+		}
+		if strings.Contains(propagated.Model, c.apiKey) {
+			return fmt.Errorf("custom OpenAI response contains a credential")
+		}
+		for _, choice := range propagated.Choices {
+			if strings.Contains(choice.Message.Content, c.apiKey) {
+				return fmt.Errorf("custom OpenAI response contains a credential")
+			}
+		}
+	}
+	if err := json.Unmarshal(respBody, result); err != nil {
+		return fmt.Errorf("invalid custom OpenAI response")
+	}
+	return nil
+}
+
 // setHeaders sets the required headers for API requests
 func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if !c.customEndpoint || c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	if c.orgID != "" {
 		req.Header.Set("OpenAI-Organization", c.orgID)
 	}
