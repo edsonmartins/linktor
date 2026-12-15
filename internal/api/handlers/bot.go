@@ -733,6 +733,11 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 		}
 	}
 
+	if req.APIKey != "" && egress.NormalizeAPIKey(req.APIKey) == "" {
+		RespondValidationError(c, "api_key must not be blank", nil)
+		return
+	}
+
 	apiKey := ""
 	switch {
 	case req.APIKey != "" && req.Tokenless:
@@ -781,7 +786,11 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	// Use the effective credential that the HTTP transport actually sends:
 	// trailing spaces/tabs are stripped from header values on the wire, so
 	// filtering must match the trimmed key or a reflected key could leak.
-	apiKey = egress.NormalizeAPIKey(apiKey)
+	normalizedKey := egress.NormalizeAPIKey(apiKey)
+	if apiKey != "" && normalizedKey == "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "api_key must not be blank")
+	}
+	apiKey = normalizedKey
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

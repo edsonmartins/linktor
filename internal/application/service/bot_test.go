@@ -1269,3 +1269,110 @@ func TestBotService_UpdateConfig_CustomValidationAndModel(t *testing.T) {
 		}
 	})
 }
+
+func TestBotService_RejectsBlankCustomAPIKey(t *testing.T) {
+	ctx := context.Background()
+	blankKeys := []string{" ", "\t", " \t "}
+
+	for _, key := range blankKeys {
+		t.Run(fmt.Sprintf("create %q", key), func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, nil)
+			_, err := svc.Create(ctx, &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom, Model: "modelo-1",
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1",
+				CustomAPIKey: key,
+			})
+			if !apperrors.IsValidation(err) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+			if len(botRepo.Bots) != 0 {
+				t.Fatal("bot must not be persisted")
+			}
+		})
+	}
+
+	t.Run("update whitespace key rejected without replacing stored credential", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomModelAlias = "meu"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		bot.Config.CustomAPIKey = "sk-stored"
+		botRepo.Bots["bot-1"] = bot
+
+		for _, key := range blankKeys {
+			k := key
+			if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &k}); !apperrors.IsValidation(err) {
+				t.Fatalf("key %q: expected validation error, got %v", key, err)
+			}
+			if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+				t.Fatalf("key %q: stored credential must be preserved", key)
+			}
+		}
+
+		newURL := "https://outro.exemplo.com/v1"
+		blank := " \t"
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomBaseURL: &newURL, CustomAPIKey: &blank}); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for destination change with blank key, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomBaseURL != "https://api.exemplo.com/v1" ||
+			botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatal("rejected update must not change stored config")
+		}
+	})
+
+	t.Run("update unavailable credential cannot be cleared with whitespace key", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomModelAlias = "meu"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		bot.Config.CustomAPIKeyUnavailable = true
+		botRepo.Bots["bot-1"] = bot
+
+		blank := " \t"
+		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomAPIKey: &blank}); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		if !botRepo.Bots["bot-1"].Config.CustomAPIKeyUnavailable {
+			t.Fatal("unavailable credential flag must stay set")
+		}
+	})
+
+	t.Run("update config whitespace key rejected", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomModelAlias = "meu"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		bot.Config.CustomAPIKey = "sk-stored"
+		botRepo.Bots["bot-1"] = bot
+
+		for _, key := range blankKeys {
+			cfg := botRepo.Bots["bot-1"].Config
+			cfg.CustomAPIKey = key
+			if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+				t.Fatalf("key %q: expected validation error, got %v", key, err)
+			}
+			if botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+				t.Fatalf("key %q: stored credential must be preserved", key)
+			}
+		}
+
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.CustomAPIKey = " \t"
+		cfg.CustomBaseURL = "https://outro.exemplo.com/v1"
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error for destination change with blank key, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomBaseURL != "https://api.exemplo.com/v1" ||
+			botRepo.Bots["bot-1"].Config.CustomAPIKey != "sk-stored" {
+			t.Fatal("rejected update config must not change stored config")
+		}
+	})
+}
