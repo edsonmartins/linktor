@@ -156,6 +156,9 @@ func SetCustomProviderBuilder(builder func(bot *entity.Bot) AIProvider) {
 // config); every other provider keeps the type lookup.
 func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
 	if bot.Provider == entity.AIProviderCustom {
+		if bot.Config.CustomAPIKeyUnavailable {
+			return nil, fmt.Errorf("custom AI provider credential is unavailable; re-enter the API key")
+		}
 		if customProviderBuilder == nil {
 			return nil, fmt.Errorf("custom AI provider builder not configured")
 		}

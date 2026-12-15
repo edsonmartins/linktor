@@ -109,8 +109,9 @@ const decodePathBytes = (path: string): string | null => {
 
 // Mirror of the backend NormalizeBaseURL. The RAW input is validated before
 // parsing because the URL parser resolves `..` segments the backend rejects.
-// Returns the normalized URL (lowercase scheme/host, no trailing slash) or ''
-// when the backend would reject it.
+// Returns the normalized URL (lowercase scheme, no trailing slash, host case
+// and explicit port preserved like the backend) or '' when the backend would
+// reject it.
 const normalizeBaseUrl = (value: string): string => {
   const raw = value.trim()
   const scheme = /^https?:\/\//i.exec(raw)
@@ -134,7 +135,12 @@ const normalizeBaseUrl = (value: string): string => {
   } catch {
     return ''
   }
-  return url.protocol + '//' + url.host + url.pathname.replace(/\/+$/, '')
+  if (!url.hostname) return ''
+  // Build from the raw authority: WHATWG URL lowercases the host and removes
+  // default ports (:443/:80), while the backend preserves both. Sending or
+  // comparing the transformed URL would look like a destination change.
+  const schemeName = scheme[0].slice(0, -3).toLowerCase()
+  return schemeName + '://' + authority + url.pathname.replace(/\/+$/, '')
 }
 
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
@@ -230,13 +236,20 @@ export default function BotDetailPage() {
   const [draftRules, setEscalationRules] = useState<EscalationRule[] | null>(null)
   const escalationRules = draftRules ?? bot?.config?.escalation_rules ?? []
 
-  const savedCustomBaseUrl = normalizeBaseUrl(bot?.config?.custom_base_url ?? '')
-  const effectiveCustomBaseUrl = normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrl)
+  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
+  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  const effectiveCustomBaseUrl = normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrlRaw)
+  const sameCustomDestination =
+    Boolean(effectiveCustomBaseUrl) && effectiveCustomBaseUrl === savedCustomBaseUrl
+  // Send the stored URL verbatim when the destination did not change; only the
+  // backend knows the exact persisted form (host case, default port, etc.).
+  const discoveryCustomBaseUrl =
+    sameCustomDestination && savedCustomBaseUrlRaw ? savedCustomBaseUrlRaw : effectiveCustomBaseUrl
   const effectiveCustomAlias = (config.custom_model_alias ?? bot?.config?.custom_model_alias ?? '').trim()
   const customUrlValid = Boolean(effectiveCustomBaseUrl)
   const customDiscoveryReady =
     customUrlValid &&
-    (customTokenless || customToken.trim() !== '' || effectiveCustomBaseUrl === savedCustomBaseUrl)
+    (customTokenless || customToken.trim() !== '' || sameCustomDestination)
   const canSaveModel = activeProvider === 'custom'
     ? Boolean(activeCustomModel.trim()) && Boolean(effectiveCustomAlias) && customUrlValid
     : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
@@ -362,10 +375,10 @@ export default function BotDetailPage() {
       if (alias && alias !== bot.config?.custom_model_alias) {
         botPayload.custom_model_alias = alias
       }
-      // Compare against the saved URL normalized the same way: a host-case or
-      // trailing-slash edit is the same destination, so don't resend custom_base_url
-      // (the backend keeps the saved form; resending the lowercased form would look
-      // like a URL change and demand a new token). Only send when it truly changes.
+      // Compare against the saved URL normalized like the backend (host case
+      // and default port preserved): a trailing-slash edit is the same
+      // destination and isn't resent; any real change is sent in the
+      // canonical form without lowering the host or dropping the port.
       if (baseUrl && baseUrl !== savedCustomBaseUrl) {
         botPayload.custom_base_url = baseUrl
       }
@@ -390,7 +403,7 @@ export default function BotDetailPage() {
   // modo explícito sem autenticação.
   const handleViewModels = async () => {
     if (!bot) return
-    const baseUrl = effectiveCustomBaseUrl
+    const baseUrl = discoveryCustomBaseUrl
     if (!baseUrl) return
     const requestId = ++modelsRequestRef.current
     setModelsLoading(true)
@@ -400,7 +413,7 @@ export default function BotDetailPage() {
         body.tokenless = true
       } else if (customToken.trim()) {
         body.api_key = customToken.trim()
-      } else if (baseUrl === savedCustomBaseUrl) {
+      } else if (sameCustomDestination) {
         // URL salva: o backend só envia o token salvo quando a URL confere.
         body.bot_id = botId
       } else {

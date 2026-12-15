@@ -59,9 +59,11 @@ func TestBot_MarshalJSON_EmptyTokenNotRedacted(t *testing.T) {
 func TestBot_MarshalJSON_ClearFlagNotSerialized(t *testing.T) {
 	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderCustom, "modelo-1")
 	bot.Config.ClearCustomAPIKey = true
+	bot.Config.CustomAPIKeyUnavailable = true
 
 	raw, err := json.Marshal(bot)
 	require.NoError(t, err)
 
 	assert.NotContains(t, string(raw), "clear_custom_api_key")
+	assert.NotContains(t, string(raw), "custom_api_key_unavailable")
 }

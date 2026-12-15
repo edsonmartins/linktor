@@ -58,9 +58,11 @@ func prepareBotSecretsForUpdate(enc *crypto.Encryptor, cfg entity.BotConfig) (ou
 // restoreBotSecrets decrypts persisted CustomAPIKey ciphertext in place after a
 // row scan. Values without the enc prefix are legacy plaintext and pass
 // through. A prefixed value that cannot be decrypted (wrong key/corrupt) is
-// cleared and logged instead of aborting a listing scan; the token must be
-// re-entered by the admin.
+// cleared, flagged as unavailable and logged instead of aborting a listing
+// scan; the token must be re-entered by the admin and unauthenticated use is
+// blocked until then.
 func restoreBotSecrets(enc *crypto.Encryptor, cfg *entity.BotConfig) error {
+	cfg.CustomAPIKeyUnavailable = false
 	if enc == nil || cfg.CustomAPIKey == "" {
 		return nil
 	}
@@ -69,8 +71,9 @@ func restoreBotSecrets(enc *crypto.Encryptor, cfg *entity.BotConfig) error {
 	}
 	decrypted, err := enc.Decrypt(cfg.CustomAPIKey)
 	if err != nil {
-		logger.Warn("bot custom_api_key could not be decrypted; clearing token")
+		logger.Warn("bot custom_api_key could not be decrypted; marking credential unavailable")
 		cfg.CustomAPIKey = ""
+		cfg.CustomAPIKeyUnavailable = true
 		return nil
 	}
 	cfg.CustomAPIKey = decrypted

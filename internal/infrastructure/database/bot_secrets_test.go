@@ -103,18 +103,21 @@ func TestBotSecrets_restore_RoundTripAndLegacy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, restoreBotSecrets(enc, &saved))
 	assert.Equal(t, "sk-round-trip", saved.CustomAPIKey)
+	assert.False(t, saved.CustomAPIKeyUnavailable)
 
 	legacy := entity.BotConfig{CustomAPIKey: "legacy-plaintext"}
 	require.NoError(t, restoreBotSecrets(enc, &legacy))
 	assert.Equal(t, "legacy-plaintext", legacy.CustomAPIKey)
+	assert.False(t, legacy.CustomAPIKeyUnavailable)
 }
 
-func TestBotSecrets_restore_CorruptCiphertextClearsWithoutError(t *testing.T) {
+func TestBotSecrets_restore_CorruptCiphertextClearsAndFlagsUnavailable(t *testing.T) {
 	enc := newBotSecretsEncryptor(t)
 
 	cfg := entity.BotConfig{CustomAPIKey: "enc:v1:not-a-valid-ciphertext"}
 	require.NoError(t, restoreBotSecrets(enc, &cfg))
 	assert.Empty(t, cfg.CustomAPIKey, "undecryptable ciphertext must not be served as a token or abort a listing")
+	assert.True(t, cfg.CustomAPIKeyUnavailable, "undecryptable ciphertext must be distinguished from tokenless")
 }
 
 func TestBotSecrets_NilEncryptorIsNoOp(t *testing.T) {

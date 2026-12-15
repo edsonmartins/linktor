@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/egress"
@@ -141,6 +143,102 @@ func TestBotHandler_CustomModels_FiltersTokenFromModelIDs(t *testing.T) {
 	models := decodeCustomModels(t, w.Body.Bytes())
 	require.Len(t, models, 1)
 	assert.Equal(t, "modelo-1", models[0].ID)
+}
+
+func TestBotHandler_CustomModels_TrimsTrailingAPIKeyWhitespace(t *testing.T) {
+	const secret = "sk-trailing-secret"
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		reflected := strings.TrimPrefix(gotAuth, "Bearer ")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"id": reflected + "-model"}, {"id": "modelo-1"}},
+		})
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  secret + " \t",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "Bearer "+secret, gotAuth)
+	assert.NotContains(t, w.Body.String(), secret)
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.Len(t, models, 1)
+	assert.Equal(t, "modelo-1", models[0].ID)
+}
+
+func TestBotHandler_CustomModels_FiltersIDsOverModelColumnLimit(t *testing.T) {
+	okID := strings.Repeat("a", entity.MaxBotModelLength)
+	longID := strings.Repeat("b", entity.MaxBotModelLength+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"id": okID}, {"id": longID}},
+		})
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{BaseURL: srv.URL})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.Len(t, models, 1)
+	assert.Equal(t, okID, models[0].ID)
+}
+
+func TestBotHandler_CustomModels_UnavailableStoredCredentialRejected(t *testing.T) {
+	var hits atomic.Int32
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer srv.Close()
+
+	handler, botRepo := setupCustomModelsTest(t)
+	botRepo.Bots["bot-1"] = &entity.Bot{
+		ID:       "bot-1",
+		TenantID: "tenant-1",
+		Provider: entity.AIProviderCustom,
+		Config: entity.BotConfig{
+			CustomBaseURL:           srv.URL + "/v1",
+			CustomAPIKeyUnavailable: true,
+		},
+	}
+
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL + "/v1",
+		BotID:   "bot-1",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Zero(t, hits.Load(), "unavailable stored credential must not trigger an unauthenticated call")
+	assert.Contains(t, w.Body.String(), "unavailable")
+
+	// Supplying a new key still allows discovery explicitly.
+	w, c = newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL + "/v1",
+		BotID:   "bot-1",
+		APIKey:  "sk-new",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, int32(1), hits.Load())
+	assert.Equal(t, "Bearer sk-new", gotAuth)
 }
 
 func TestBotHandler_CustomModels_InvalidURL(t *testing.T) {
@@ -316,4 +414,47 @@ func TestBotHandler_Create_CustomRedactsToken(t *testing.T) {
 	require.NotNil(t, stored)
 	assert.Equal(t, "sk-super-secret", stored.Config.CustomAPIKey)
 	assert.Equal(t, "https://api.exemplo.com/v1", stored.Config.CustomBaseURL)
+}
+
+func TestBotHandler_ModelOverColumnLimitRejectedWith400(t *testing.T) {
+	longModel := strings.Repeat("m", entity.MaxBotModelLength+1)
+
+	t.Run("create", func(t *testing.T) {
+		handler, botRepo, _ := setupBotTest(t)
+		w, c := newTestContext(http.MethodPost, "/bots", CreateBotRequest{
+			Name: "Bot", Type: "ai", Provider: "openai", Model: longModel,
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.Create(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Empty(t, botRepo.Bots)
+	})
+
+	t.Run("update", func(t *testing.T) {
+		handler, botRepo, _ := setupBotTest(t)
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		botRepo.Bots["bot-1"] = bot
+		model := longModel
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{Model: &model})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Update(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Equal(t, "gpt-4", botRepo.Bots["bot-1"].Model)
+	})
+
+	t.Run("update config", func(t *testing.T) {
+		handler, botRepo, _ := setupBotTest(t)
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		botRepo.Bots["bot-1"] = bot
+		model := longModel
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{Model: &model})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Equal(t, "gpt-4", botRepo.Bots["bot-1"].Model)
+	})
 }

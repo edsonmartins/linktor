@@ -14,6 +14,9 @@ const (
 	BotTypeHybrid    BotType = "hybrid"
 )
 
+// MaxBotModelLength matches the bots.model column size (VARCHAR(100)).
+const MaxBotModelLength = 100
+
 // AIProviderType represents the AI provider
 type AIProviderType string
 
@@ -102,6 +105,12 @@ type BotConfig struct {
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
 	ClearCustomAPIKey bool `json:"-"`
+	// CustomAPIKeyUnavailable is a transient marker set when a persisted
+	// ciphertext cannot be decrypted. It distinguishes an unavailable stored
+	// credential from a deliberately tokenless endpoint so inference and
+	// discovery refuse to send unauthenticated requests until the key is
+	// replaced. Never serialized.
+	CustomAPIKeyUnavailable bool `json:"-"`
 	// OriginalCustomBaseURL carries the previously stored custom_base_url into
 	// BotRepository.Update so the UPDATE can verify the destination atomically
 	// without duplicating NormalizeBaseURL in SQL.
