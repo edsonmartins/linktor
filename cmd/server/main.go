@@ -237,14 +237,17 @@ func main() {
 	aiFactory := service.GetAIProviderFactory()
 
 	// Outbound egress policy shared by custom discovery and per-bot inference.
-	// Local/private endpoints stay blocked unless the deployment opts in.
-	aiEgressPolicy := egress.Policy{AllowLocal: cfg.AI.AllowLocalEndpoints}
+	// Local/private endpoints stay blocked unless the deployment explicitly
+	// opts in via LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true; YAML config alone
+	// does not release them.
+	aiAllowLocalEndpoints := strings.EqualFold(strings.TrimSpace(os.Getenv("LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS")), "true")
+	aiEgressPolicy := egress.Policy{AllowLocal: aiAllowLocalEndpoints}
 
 	// Bots with provider "custom" run on their own OpenAI-compatible endpoint.
 	// The factory cannot import the adapter (openai imports service — that
 	// would be an import cycle), so the builder is injected here.
 	service.SetCustomProviderBuilder(func(bot *entity.Bot) service.AIProvider {
-		return buildCustomAIProvider(bot, cfg.AI.AllowLocalEndpoints)
+		return buildCustomAIProvider(bot, aiAllowLocalEndpoints)
 	})
 
 	// Register OpenAI provider if configured
