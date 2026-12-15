@@ -107,9 +107,11 @@ const decodePathBytes = (path: string): string | null => {
   return decoded
 }
 
-// Characters Go's url.URL.EscapedPath (encodePath mode) leaves unescaped:
-// unreserved (A-Za-z0-9 - . _ ~) plus the reserved path set; `?` is escaped.
-const PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@]$/
+// Characters Go's url.URL.EscapedPath leaves unescaped in the path:
+// unreserved (A-Za-z0-9 - . _ ~), reserved path set ($ & + , / : ; = @) and
+// the sub-delims/brackets validEncoded keeps literal (! ' ( ) * [ ]); `?` is
+// escaped.
+const PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@!'()*\[\]]$/
 const textEncoder = new TextEncoder()
 
 // Escape the raw path like Go's url.URL.EscapedPath (encodePath mode), so
