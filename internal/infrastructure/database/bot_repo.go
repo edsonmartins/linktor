@@ -205,7 +205,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			channels = $9,
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
-			AND (NOT $7::boolean OR
+			AND (NOT ($7::boolean OR $6::boolean) OR
 				COALESCE(b.config ->> 'custom_base_url', '') = $13)
 	`
 
@@ -214,9 +214,10 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// means a future caller that skips that check still cannot write across
 	// tenants. bot.TenantID is the loaded (validated) owner.
 	//
-	// $7 preserves the current ciphertext only if the destination still matches.
-	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
-	// A new token or explicit tokenless state writes the entire pair together.
+	// $7 preserves the current ciphertext and $6 clears it: both apply the token
+	// only if the destination still matches, and PostgreSQL rechecks the
+	// predicate after waiting for a concurrent writer. A freshly supplied token
+	// writes the whole pair together and carries no destination guard.
 	//
 	// $13 is the custom_base_url the caller expects to find in the row. The
 	// service sends the pre-edit URL in entity.BotConfig.OriginalCustomBaseURL;
@@ -251,7 +252,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	}
 
 	if result.RowsAffected() == 0 {
-		if preserveToken && bot.Config.CustomBaseURL != "" {
+		if (preserveToken || clearToken) && bot.Config.CustomBaseURL != "" {
 			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 		}
 		return errors.New(errors.ErrCodeNotFound, "bot not found")
