@@ -170,6 +170,7 @@ export default function BotDetailPage() {
     mutationFn: () => api.post(`/bots/${botId}/activate`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
     },
   })
 
@@ -177,6 +178,7 @@ export default function BotDetailPage() {
     mutationFn: () => api.post(`/bots/${botId}/deactivate`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
     },
   })
 
@@ -296,7 +298,7 @@ export default function BotDetailPage() {
               <TestTube className="h-4 w-4 mr-2" />
               {tBots('testBot')}
             </Button>
-            {bot.is_active ? (
+            {bot.status === 'active' ? (
               <Button variant="outline" onClick={() => deactivateMutation.mutate()}>
                 <Pause className="h-4 w-4 mr-2" />
                 {tBots('deactivate')}
@@ -329,8 +331,8 @@ export default function BotDetailPage() {
                   </p>
                 </div>
               </div>
-              <Badge variant={bot.is_active ? 'success' : 'secondary'} className="text-sm">
-                {bot.is_active ? t('active') : t('inactive')}
+              <Badge variant={bot.status === 'active' ? 'success' : 'secondary'} className="text-sm">
+                {bot.status === 'active' ? t('active') : t('inactive')}
               </Badge>
             </div>
           </CardContent>
