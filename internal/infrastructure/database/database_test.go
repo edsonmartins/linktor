@@ -87,7 +87,7 @@ func TestNewTenantRepository_NilDB(t *testing.T) {
 }
 
 func TestNewBotRepository_NilDB(t *testing.T) {
-	repo := NewBotRepository(nil)
+	repo := NewBotRepository(nil, nil)
 	assert.NotNil(t, repo)
 }
 
