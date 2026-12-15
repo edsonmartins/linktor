@@ -114,7 +114,7 @@ Expected: sem saída (exit code 1 do `git grep` = nenhuma ocorrência).
 **Depends on:** []
 
 **Files:**
-- Modify: `docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md` (linhas 5, 14, 19, 180, 208, 283, 293, 301, 311, 335, 342, 356, 391, 405, 440, 454, 823, 1268, 1358-1366, 1613, 1618-1620, 1774-1799, 2558, 2592, 2628, 2726-2728, 2962, 2967-2969, 3156-3163, 3169, 3177, 3185, 3193, 3213, 3222, 3270, 3373, 3377, 3398, 3725, 3735, 4011, 4047, 4060, 4097, 4130, 4184-4186, 4850, 5079, 5177, 5183, 5196, 5254, 5362, 5366, 5650, 5653, 5654)
+- Modify: `docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md` (linhas 5, 7, 14, 19, 180, 208, 283, 293, 301, 311, 335, 342, 356, 391, 405, 440, 454, 823, 1268, 1358-1366, 1613, 1618-1620, 1774-1799, 2558, 2592, 2628, 2726-2728, 2962, 2967-2969, 3156-3163, 3169, 3177, 3185, 3193, 3213, 3222, 3270, 3373, 3377, 3398, 3725, 3735, 4011, 4047, 4060, 4097, 4130, 4184-4186, 4850, 5079, 5177, 5183, 5196, 5254, 5362, 5366, 5650, 5653, 5654)
 
 **Verify:** `git grep -n -iE "custom.?model.?alias|customalias|custom-alias|customModelAlias|apelido|non-empty alias|missing alias" -- docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md`
 
@@ -129,10 +129,11 @@ Aplicar por conteúdo (o texto é único salvo indicação de contagem); as linh
 - [ ] **Step 1: Prosa e restrições globais**
 
 1. Linha 5 (Goal) — substituir `próprio (apelido, URL, token opcional, descoberta de modelos via **Ver modelos**)` por `próprio (URL, token opcional, descoberta de modelos via **Ver modelos**)`.
-2. Linha 14 — substituir ``: `custom_model_alias`, `custom_base_url`, `custom_api_key` (todos string).`` por ``: `custom_base_url`, `custom_api_key` (todos string).``.
-3. Linha 19 — substituir ``(`http` ou `https`, não vazia), `custom_model_alias` não vazio e `model` não vazio;`` por ``(`http` ou `https`, não vazia) e `model` não vazio;``.
-4. Linha 180 — substituir ``campos `BotConfig.CustomModelAlias`, `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_model_alias`/`custom_base_url`/`custom_api_key`, `omitempty`)`` por ``campos `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_base_url`/`custom_api_key`, `omitempty`)``.
-5. Linha 335 — apagar `` `bots.customAlias`, `` e `` `bots.detail.customAlias`, `` da lista de chaves.
+2. Linha 7 (Architecture) — substituir ``três campos novos em `entity.BotConfig` `` por ``dois campos novos em `entity.BotConfig`: `custom_base_url` e `custom_api_key` ``.
+3. Linha 14 — substituir ``: `custom_model_alias`, `custom_base_url`, `custom_api_key` (todos string).`` por ``: `custom_base_url`, `custom_api_key` (todos string).``.
+4. Linha 19 — substituir ``(`http` ou `https`, não vazia), `custom_model_alias` não vazio e `model` não vazio;`` por ``(`http` ou `https`, não vazia) e `model` não vazio;``.
+5. Linha 180 — substituir ``campos `BotConfig.CustomModelAlias`, `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_model_alias`/`custom_base_url`/`custom_api_key`, `omitempty`)`` por ``campos `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_base_url`/`custom_api_key`, `omitempty`)``.
+6. Linha 335 — apagar `` `bots.customAlias`, `` e `` `bots.detail.customAlias`, `` da lista de chaves.
 
 - [ ] **Step 2: Trechos de código Go**
 
@@ -289,6 +290,11 @@ Apagar as 6 linhas (cada par `bots`/`bots.detail` dos três catálogos):
 
 Run (a partir da raiz): `git grep -n -iE "custom.?model.?alias|customalias|custom-alias|customModelAlias|apelido|non-empty alias|missing alias" -- docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md`
 Expected: sem saída (exit code 1 do `git grep` = nenhuma ocorrência).
+
+Além do `git grep`, conferir a seção **Architecture** (linha 7): deve conter ``dois campos novos em `entity.BotConfig`: `custom_base_url` e `custom_api_key` `` e ser a única linha do arquivo com `campos novos em` (ou seja, não restou `três campos novos`):
+
+Run (a partir da raiz): `git grep -n -F "dois campos novos em" -- docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md; git grep -c -F "campos novos em" -- docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md`
+Expected: a primeira busca retorna exatamente a linha 7 com ``dois campos novos em `entity.BotConfig`: `custom_base_url` e `custom_api_key` ``; a segunda retorna `docs/superpowers/2026-12-15-093214-bot-custom-model/plano-bot-custom-model.md:1` (só a linha 7 tem `campos novos em`, então não restou `três campos novos`).
 
 ### Task 3: Teste de serviço — remover o caso "missing alias"
 
