@@ -100,11 +100,18 @@ func (h *BotHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 
+	status := c.Query("status")
+	if status != "" && !validBotStatus(status) {
+		RespondValidationError(c, "invalid status filter", nil)
+		return
+	}
+
 	params := &repository.ListParams{
 		Page:     page,
 		PageSize: pageSize,
 		SortBy:   c.DefaultQuery("sort_by", "created_at"),
 		SortDir:  c.DefaultQuery("sort_dir", "desc"),
+		Status:   status,
 	}
 
 	bots, total, err := h.botService.List(c.Request.Context(), tenantID, params)
@@ -114,6 +121,14 @@ func (h *BotHandler) List(c *gin.Context) {
 	}
 
 	RespondPaginated(c, bots, total, params.Page, params.PageSize)
+}
+
+func validBotStatus(s string) bool {
+	switch entity.BotStatus(s) {
+	case entity.BotStatusActive, entity.BotStatusInactive, entity.BotStatusTraining:
+		return true
+	}
+	return false
 }
 
 // Create godoc
