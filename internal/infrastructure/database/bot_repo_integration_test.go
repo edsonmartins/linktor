@@ -1,0 +1,113 @@
+//go:build integration
+
+package database
+
+import (
+	"context"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+)
+
+func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
+	ctx := context.Background()
+	db, err := NewPostgresDB(testDBConfig(t))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer db.Close()
+	if err := db.RunMigrations(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	repo := NewBotRepository(db)
+	tenantID := seedTenant(t, ctx, db)
+
+	newBot := func(status entity.BotStatus) *entity.Bot {
+		b := &entity.Bot{
+			ID:       uuid.New().String(),
+			TenantID: tenantID,
+			Name:     "bot-" + uuid.New().String()[:8],
+			Type:     entity.BotTypeAI,
+			Provider: entity.AIProviderOpenAI,
+			Model:    "gpt-4",
+			Status:   status,
+		}
+		if err := repo.Create(ctx, b); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		return b
+	}
+	botA := newBot(entity.BotStatusActive)
+	botB := newBot(entity.BotStatusActive)
+	botI := newBot(entity.BotStatusInactive)
+	botA.Name = "bot-active-a"
+	botB.Name = "bot-active-b"
+	botI.Name = "bot-inactive"
+	if err := repo.Update(ctx, botA); err != nil {
+		t.Fatalf("rename a: %v", err)
+	}
+	if err := repo.Update(ctx, botB); err != nil {
+		t.Fatalf("rename b: %v", err)
+	}
+	if err := repo.Update(ctx, botI); err != nil {
+		t.Fatalf("rename i: %v", err)
+	}
+
+	bots, total, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "active",
+	})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if total != 2 || len(bots) != 2 {
+		t.Fatalf("active list = %d bots, total %d; want 2", len(bots), total)
+	}
+	for _, b := range bots {
+		if b.Status != entity.BotStatusActive {
+			t.Fatalf("active list returned status %q", b.Status)
+		}
+	}
+
+	inactives, totalInactive, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "inactive",
+	})
+	if err != nil {
+		t.Fatalf("list inactive: %v", err)
+	}
+	if totalInactive != 1 || len(inactives) != 1 || inactives[0].ID != botI.ID {
+		t.Fatalf("inactive list = %d bots (total %d); want only %s", len(inactives), totalInactive, botI.ID)
+	}
+
+	_, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc",
+	})
+	if err != nil {
+		t.Fatalf("list all: %v", err)
+	}
+	if totalAll != 3 {
+		t.Fatalf("unfiltered total = %d, want 3", totalAll)
+	}
+
+	// Paginação do filtro: page_size=1 recorta linhas distintas e mantém o total.
+	first, totalP1, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",
+	})
+	if err != nil {
+		t.Fatalf("list page 1: %v", err)
+	}
+	if len(first) != 1 || first[0].ID != botA.ID || totalP1 != 2 {
+		t.Fatalf("page 1 = %d bots (id %s), total %d; want 1 e %s", len(first), first[0].ID, totalP1, botA.ID)
+	}
+	second, totalP2, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 2, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",
+	})
+	if err != nil {
+		t.Fatalf("list page 2: %v", err)
+	}
+	if len(second) != 1 || second[0].ID != botB.ID || totalP2 != 2 {
+		t.Fatalf("page 2 = %d bots (id %s), total %d; want 1 e %s", len(second), second[0].ID, totalP2, botB.ID)
+	}
+}
