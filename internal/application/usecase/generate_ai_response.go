@@ -49,6 +49,8 @@ type GenerateAIResponseUseCase struct {
 	contextService   *service.ConversationContextService
 	knowledgeService KnowledgeSearchService
 	producer         nats.Publisher
+	channelRepo      repository.ChannelRepository
+	conversationRepo repository.ConversationRepository
 }
 
 // NewGenerateAIResponseUseCase creates a new generate AI response use case
@@ -59,6 +61,8 @@ func NewGenerateAIResponseUseCase(
 	contextService *service.ConversationContextService,
 	knowledgeService KnowledgeSearchService,
 	producer nats.Publisher,
+	channelRepo repository.ChannelRepository,
+	conversationRepo repository.ConversationRepository,
 ) *GenerateAIResponseUseCase {
 	return &GenerateAIResponseUseCase{
 		aiFactory:        aiFactory,
@@ -67,6 +71,8 @@ func NewGenerateAIResponseUseCase(
 		contextService:   contextService,
 		knowledgeService: knowledgeService,
 		producer:         producer,
+		channelRepo:      channelRepo,
+		conversationRepo: conversationRepo,
 	}
 }
 
@@ -74,22 +80,39 @@ func NewGenerateAIResponseUseCase(
 func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *GenerateAIResponseInput) (*GenerateAIResponseOutput, error) {
 	output := &GenerateAIResponseOutput{}
 
+	if input.TenantID == "" || input.ChannelID == "" || input.ConversationID == "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "tenant, channel and conversation are required")
+	}
+	channel, err := uc.channelRepo.FindByID(ctx, input.ChannelID)
+	if err != nil || channel == nil || channel.TenantID != input.TenantID {
+		return nil, errors.New(errors.ErrCodeNotFound, "channel not found")
+	}
+	conversation, err := uc.conversationRepo.FindByID(ctx, input.ConversationID)
+	if err != nil || conversation == nil || conversation.TenantID != input.TenantID ||
+		conversation.ChannelID != input.ChannelID {
+		return nil, errors.New(errors.ErrCodeNotFound, "conversation not found")
+	}
+
 	// Get bot if not provided
 	bot := input.Bot
 	if bot == nil {
 		var err error
 		bot, err = uc.botRepo.FindByChannel(ctx, input.ChannelID)
 		if err != nil {
-			return nil, errors.Wrap(err, errors.ErrCodeNotFound, "no bot found for channel")
+			return nil, errors.New(errors.ErrCodeNotFound, "no bot found for channel")
 		}
+	}
+
+	if bot == nil || bot.TenantID != input.TenantID || !bot.HasChannel(input.ChannelID) {
+		return nil, errors.New(errors.ErrCodeNotFound, "no bot found for channel")
 	}
 
 	if !bot.IsActive() {
 		return nil, errors.New(errors.ErrCodeBadRequest, "bot is not active")
 	}
 
-	// Get AI provider
-	provider, err := uc.aiFactory.Get(bot.Provider)
+	// Get AI provider (custom bots resolve to their own endpoint)
+	provider, err := uc.aiFactory.GetForBot(bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}
@@ -147,7 +170,10 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		output.Response = bot.Config.FallbackMessage
 		output.Confidence = 0.0
 		output.ShouldEscalate = true
-		output.EscalateReason = "AI generation failed: " + err.Error()
+		output.EscalateReason = "AI generation failed"
+		if bot.Provider != entity.AIProviderCustom {
+			output.EscalateReason += ": " + err.Error()
+		}
 		return output, nil
 	}
 
