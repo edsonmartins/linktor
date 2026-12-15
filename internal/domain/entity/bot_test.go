@@ -14,15 +14,32 @@ func TestBot_MarshalJSON_RedactsCustomAPIKey(t *testing.T) {
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-super-secret"
 
-	raw, err := json.Marshal(bot)
-	require.NoError(t, err)
-	s := string(raw)
+	// Both the value and the pointer must redact the token, keyed by the
+	// exact JSON names, so a renamed key or a broken receiver cannot pass.
+	tests := []struct {
+		name  string
+		input any
+	}{
+		{"Bot", *bot},
+		{"*Bot", bot},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := json.Marshal(tt.input)
+			require.NoError(t, err)
 
-	// The token never leaks; non-secret custom fields stay readable.
-	assert.NotContains(t, s, "sk-super-secret")
-	assert.Contains(t, s, RedactedSecret)
-	assert.Contains(t, s, "https://api.exemplo.com/v1")
-	assert.Contains(t, s, "meu endpoint")
+			var got struct {
+				Config map[string]any `json:"config"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &got))
+
+			// The token never leaks; non-secret custom fields stay readable.
+			assert.NotContains(t, string(raw), "sk-super-secret")
+			assert.Equal(t, RedactedSecret, got.Config["custom_api_key"])
+			assert.Equal(t, "meu endpoint", got.Config["custom_model_alias"])
+			assert.Equal(t, "https://api.exemplo.com/v1", got.Config["custom_base_url"])
+		})
+	}
 
 	// The in-memory struct is untouched (redaction happens on a copy).
 	assert.Equal(t, "sk-super-secret", bot.Config.CustomAPIKey)
