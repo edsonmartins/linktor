@@ -106,7 +106,7 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
 
-	if err := normalizeCustomConfig(bot); err != nil {
+	if err := normalizeCustomConfig(bot, input.CustomBaseURL != ""); err != nil {
 		return nil, err
 	}
 	if err := validateCustomBotConfig(bot); err != nil {
@@ -181,7 +181,7 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		newKey = *input.CustomAPIKey
 	}
 
-	if err := normalizeCustomConfig(&bot); err != nil {
+	if err := normalizeCustomConfig(&bot, input.CustomBaseURL != nil); err != nil {
 		return nil, err
 	}
 	if err := applyCustomToken(&bot, oldBaseURL, oldToken, newKey, input.Tokenless); err != nil {
@@ -615,12 +615,15 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	}
 	tokenless := config.ClearCustomAPIKey
 	config.ClearCustomAPIKey = false
+	// The URL counts as changed in this edit only when the incoming config
+	// carries a different value than the stored one.
+	urlChanged := config.CustomBaseURL != bot.Config.CustomBaseURL
 
 	bot.Config = config
 	if model != nil {
 		bot.Model = *model
 	}
-	if err := normalizeCustomConfig(&bot); err != nil {
+	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
 	if err := applyCustomToken(&bot, oldBaseURL, oldToken, newKey, tokenless); err != nil {
@@ -823,11 +826,13 @@ func normalizedBaseURLOrEmpty(raw string) string {
 	return normalized
 }
 
-// normalizeCustomConfig validates and canonicalizes the custom base URL whenever
-// set, regardless of provider, so a later switch to custom compares against an
-// already-normalized stored URL and preserves the token on equivalent URLs.
-func normalizeCustomConfig(bot *entity.Bot) error {
-	if bot.Config.CustomBaseURL == "" {
+// normalizeCustomConfig validates and canonicalizes the custom base URL when it
+// must be canonical: for the custom provider, or when this edit changes the
+// value. Untouched values on non-custom bots are kept as-is so a legacy invalid
+// config never blocks unrelated edits; applyCustomToken still decides
+// destination changes on the normalized form.
+func normalizeCustomConfig(bot *entity.Bot, urlChanged bool) error {
+	if bot.Config.CustomBaseURL == "" || (bot.Provider != entity.AIProviderCustom && !urlChanged) {
 		return nil
 	}
 	normalized, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
