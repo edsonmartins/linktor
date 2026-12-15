@@ -23,23 +23,21 @@ type CreateBotInput struct {
 	Temperature  float64
 	MaxTokens    int
 	// Custom provider (provider "custom")
-	CustomModelAlias string // user-given alias
-	CustomBaseURL    string // OpenAI-compatible base URL
-	CustomAPIKey     string // optional bearer token
+	CustomBaseURL string // OpenAI-compatible base URL
+	CustomAPIKey  string // optional bearer token
 }
 
 // UpdateBotInput represents input for updating a bot
 type UpdateBotInput struct {
-	Name             *string
-	Model            *string
-	SystemPrompt     *string
-	Temperature      *float64
-	MaxTokens        *int
-	WelcomeMessage   *string
-	FallbackMessage  *string
-	Provider         *entity.AIProviderType
-	CustomModelAlias *string
-	CustomBaseURL    *string
+	Name            *string
+	Model           *string
+	SystemPrompt    *string
+	Temperature     *float64
+	MaxTokens       *int
+	WelcomeMessage  *string
+	FallbackMessage *string
+	Provider        *entity.AIProviderType
+	CustomBaseURL   *string
 	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
 	// any other value replaces it.
 	CustomAPIKey *string
@@ -109,7 +107,6 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	}
 
 	// Custom (OpenAI-compatible) provider config
-	bot.Config.CustomModelAlias = input.CustomModelAlias
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
 
@@ -180,9 +177,6 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 			return nil, err
 		}
 		bot.Provider = *input.Provider
-	}
-	if input.CustomModelAlias != nil {
-		bot.Config.CustomModelAlias = *input.CustomModelAlias
 	}
 	if input.CustomBaseURL != nil {
 		bot.Config.CustomBaseURL = *input.CustomBaseURL
