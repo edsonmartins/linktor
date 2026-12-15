@@ -4,7 +4,7 @@
 
 A UI exibe todo bot como "Inativo" e a ação disponível como "Ativar". Clicar em
 "Ativar" tem efeito no backend, mas a ação e o badge continuam idênticos depois
-do refetch. O widget de bots ativos do Dashboard lista todos os bots.
+do refetch. O Dashboard não exibe a contagem de bots ativos.
 
 ## Causa raiz
 
@@ -20,8 +20,9 @@ implementou:
   `web/admin/src/app/(dashboard)/dashboard/page.tsx` (envia `is_active=true` em
   `GET /bots`).
 - `GET /bots` não tem nenhum filtro de status
-  (`internal/api/handlers/bot.go`, `BotHandler.List`): o parâmetro enviado pelo
-  Dashboard é ignorado e o widget mostra todos os bots.
+  (`internal/api/handlers/bot.go`, `BotHandler.List`): o parâmetro `is_active`
+  enviado pelo Dashboard é ignorado e a contagem `activeBots` é calculada mas
+  não renderizada.
 - Os endpoints `POST /bots/:id/activate` e `POST /bots/:id/deactivate` funcionam;
   apenas a reflexão na UI está quebrada.
 - Flows usam `is_active` legitimamente (coluna no banco) — fora do escopo.
@@ -38,8 +39,10 @@ de frontend feita com agent-browser contra o stack em execução).
 ### 1. Contrato
 
 - Verdade única: `Bot.status` (`active | inactive | training`).
-- `GET /bots` aceita `?status=` opcional: ausente/vazio = todos; valor fora do
-  conjunto = `400` com erro de validação, no padrão de erros do handler.
+- `GET /bots` aceita `?status=` opcional: ausente/vazio = todos (equivalente a
+  não enviar o filtro); `active`, `inactive` e `training` retornam somente bots
+  daquele status; valor fora do conjunto = `400` com erro de validação, no
+  padrão de erros do handler.
 
 ### 2. Backend (Go)
 
@@ -47,18 +50,22 @@ de frontend feita com agent-browser contra o stack em execução).
   `BotStatus` e repasse em `repository.ListParams.Status`.
 - Repositório de bots: `AND status = $n` no `WHERE` do List apenas quando o
   filtro não for vazio.
-- Testes Go: unit test do repositório (ativo, inativo, sem filtro) e do handler
-  (`400` para valor inválido, `200` com filtro válido), nos padrões existentes de
-  teste de handlers e repositório.
+- Testes Go: unit test do repositório (ativo, inativo, training, sem filtro e
+  `status=` vazio equivalente a sem filtro) e do handler (`400` para valor
+  inválido, `200` com filtro válido incluindo `training` e `status=` vazio
+  equivalente a sem filtro), nos padrões existentes de teste de handlers e
+  repositório.
 
 ### 3. Frontend (admin)
 
 - `types/index.ts`: `Bot` perde `is_active` e ganha `status: BotStatus`
   (`'active' | 'inactive' | 'training'`).
 - Leituras derivam `isActive = bot.status === 'active'` em cada ponto:
-  `bots/page.tsx` (badge, ícone e menu Ativar/Desativar),
-  `bots/[id]/page.tsx` (badge e botão de ação) e
-  `dashboard/page.tsx` (query `status=active`).
+  `bots/page.tsx` (badge, ícone e menu Ativar/Desativar) e
+  `bots/[id]/page.tsx` (badge e botão de ação).
+- `dashboard/page.tsx` envia `status=active` em `GET /bots` e exibe a contagem
+  de bots ativos no `StatCard` "Bots Ativos" (chave i18n existente
+  `bots.activeBots`), usando `pagination.total`.
 - `training` conta como não-ativo: badge "Inativo" e ação "Ativar".
 - `StatusBadge` e chaves i18n inalterados (recebem booleano / chaves existentes).
 
@@ -66,7 +73,8 @@ de frontend feita com agent-browser contra o stack em execução).
 
 - `?status=` inválido no backend responde `400`; o frontend só envia `active`.
 - Falha em activate/deactivate mantém o caminho de erro existente do api client.
-- Go: testes unitários da seção 2.
+- Go: testes unitários da seção 2, incluindo `status=training` retornando só
+  bots em treinamento e `status=` equivalente a sem filtro.
 - Frontend: gate de tipos via `next build`; validação de fluxo com agent-browser
   contra o stack real (critérios de aceite abaixo).
 
@@ -83,7 +91,11 @@ de frontend feita com agent-browser contra o stack em execução).
 2. Clicar "Ativar" em bot inativo troca a UI para "Ativo"/"Desativar" após o
    refetch.
 3. Clicar "Desativar" reverte para "Inativo"/"Ativar".
-4. O widget do Dashboard lista apenas bots ativos.
-5. `GET /bots?status=abc` responde `400`; `GET /bots?status=active` filtra no
-   servidor (paginação correta).
+4. O card "Bots Ativos" do Dashboard exibe a contagem de bots com
+   `status=active` (`GET /bots?status=active` via `pagination.total`); bots
+   `inactive` e `training` não entram na contagem.
+5. `GET /bots?status=abc` responde `400`; `GET /bots?status=active` e
+   `GET /bots?status=training` filtram no servidor (cada um retorna só o
+   respectivo status, com paginação correta); `GET /bots?status=` retorna o
+   mesmo conjunto de `GET /bots` sem filtro.
 6. Testes Go passam e `next build` termina sem erro de tipo.
