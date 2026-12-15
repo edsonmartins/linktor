@@ -143,7 +143,9 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	oldToken := bot.Config.CustomAPIKey
 	// OriginalCustomBaseURL carries the pre-edit URL into the repository so the
 	// UPDATE verifies the destination atomically while saving this edit's URL.
+	// The flag marks the snapshot as present even when the URL is empty.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
+	bot.Config.OriginalCustomBaseURLSet = true
 
 	if input.Name != nil {
 		bot.Name = *input.Name
@@ -597,15 +599,17 @@ func (s *BotServiceImpl) AddEscalationRule(ctx context.Context, botID string, ru
 	updated := *bot
 	updated.Config.CustomAPIKey = ""
 	updated.Config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
+	updated.Config.OriginalCustomBaseURLSet = true
 	updated.AddEscalationRule(rule)
 	return s.botRepo.Update(ctx, &updated)
 }
 
 // UpdateConfig updates bot configuration. model, when non-nil, replaces the
 // bot's model. The incoming config must not carry the stored token on a blank
-// edit: empty/redacted keeps the stored value atomically in the repository. A
-// non-empty OriginalCustomBaseURL (the URL the caller loaded) must match the
-// stored destination or the update is rejected with a conflict.
+// edit: empty/redacted keeps the stored value atomically in the repository. An
+// OriginalCustomBaseURL snapshot (flagged by OriginalCustomBaseURLSet, even when
+// the URL is empty) must match the stored destination or the update is rejected
+// with a conflict.
 func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config entity.BotConfig, model *string) error {
 	loaded, err := s.botRepo.FindByID(ctx, botID)
 	if err != nil {
@@ -615,11 +619,12 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	oldRawURL := bot.Config.CustomBaseURL
 	oldToken := bot.Config.CustomAPIKey
 
-	// The caller hands the URL it loaded in OriginalCustomBaseURL (a snapshot,
-	// not the incoming CustomBaseURL, which may be blank). When it differs from
-	// the freshly loaded destination the edit is stale: reject before writing,
-	// with the same conflict semantics as the repository's atomic guard.
-	if config.OriginalCustomBaseURL != "" && config.OriginalCustomBaseURL != oldRawURL {
+	// The caller hands the URL it loaded in OriginalCustomBaseURL, flagged by
+	// OriginalCustomBaseURLSet (a snapshot, not the incoming CustomBaseURL,
+	// which may be blank). When the snapshot differs from the freshly loaded
+	// destination the edit is stale: reject before writing, with the same
+	// conflict semantics as the repository's atomic guard.
+	if config.OriginalCustomBaseURLSet && config.OriginalCustomBaseURL != oldRawURL {
 		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
 
@@ -638,8 +643,9 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 		bot.Model = *model
 	}
 	// bot.Config = config above replaced the transient field; carry the pre-edit
-	// URL so the repository verifies the destination atomically.
+	// URL so the repository verifies the destination atomically, even when empty.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
+	bot.Config.OriginalCustomBaseURLSet = true
 	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
