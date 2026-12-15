@@ -107,11 +107,45 @@ const decodePathBytes = (path: string): string | null => {
   return decoded
 }
 
-// Mirror of the backend NormalizeBaseURL. The RAW input is validated before
-// parsing because the URL parser resolves `..` segments the backend rejects.
-// Returns the normalized URL (lowercase scheme, no trailing slash, host case
-// and explicit port preserved like the backend) or '' when the backend would
-// reject it.
+// Characters Go's url.URL.EscapedPath (encodePath mode) leaves unescaped:
+// unreserved (A-Za-z0-9 - . _ ~) plus the reserved path set; `?` is escaped.
+const PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@]$/
+const textEncoder = new TextEncoder()
+
+// Escape the raw path like Go's url.URL.EscapedPath (encodePath mode), so
+// `/café` and `/caf%C3%A9` compare equal and the payload matches what the
+// backend sends: valid %XX escapes are kept as-is, allowed characters stay
+// literal, and every other UTF-8 byte is percent-encoded uppercase. Invalid
+// escapes return null (Go url.Parse rejects them).
+const escapePath = (rawPath: string): string | null => {
+  let escaped = ''
+  for (let i = 0; i < rawPath.length; ) {
+    const ch = rawPath[i]
+    if (ch === '%') {
+      const hex = rawPath.slice(i + 1, i + 3)
+      if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null
+      escaped += '%' + hex
+      i += 3
+      continue
+    }
+    const char = String.fromCodePoint(rawPath.codePointAt(i) as number)
+    i += char.length
+    if (PATH_SAFE.test(char)) {
+      escaped += char
+      continue
+    }
+    for (const byte of textEncoder.encode(char)) {
+      escaped += '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+    }
+  }
+  return escaped
+}
+
+// Mirror of the backend egress.NormalizeBaseURL. The RAW input is validated
+// before parsing because the URL parser resolves `..` segments the backend
+// rejects. Returns the normalized URL (lowercase scheme, no trailing slash,
+// host case and explicit port preserved, path escaped like Go's EscapedPath)
+// or '' when the backend would reject it.
 const normalizeBaseUrl = (value: string): string => {
   const raw = value.trim()
   const scheme = /^https?:\/\//i.exec(raw)
@@ -141,8 +175,10 @@ const normalizeBaseUrl = (value: string): string => {
   // backend preserves, while the backend preserves host case, port and dots.
   // Sending or comparing the transformed URL would look like a destination
   // change or hide one.
+  const escapedPath = escapePath(rawPath)
+  if (escapedPath === null) return ''
   const schemeName = scheme[0].slice(0, -3).toLowerCase()
-  return schemeName + '://' + authority + rawPath.replace(/\/+$/, '')
+  return schemeName + '://' + authority + escapedPath.replace(/\/+$/, '')
 }
 
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
