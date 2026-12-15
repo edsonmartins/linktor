@@ -123,13 +123,12 @@ type Bot struct {
 // never leaks through API responses. It operates on a copy: the in-memory
 // struct keeps the real value, so inference (AIProviderFactory.GetForBot) and
 // persistence (BotRepository marshals Config itself) are unaffected.
-func (b *Bot) MarshalJSON() ([]byte, error) {
+func (b Bot) MarshalJSON() ([]byte, error) {
 	type botAlias Bot
-	clone := *b
-	if clone.Config.CustomAPIKey != "" {
-		clone.Config.CustomAPIKey = RedactedSecret
+	if b.Config.CustomAPIKey != "" {
+		b.Config.CustomAPIKey = RedactedSecret
 	}
-	return json.Marshal((*botAlias)(&clone))
+	return json.Marshal(botAlias(b))
 }
 
 // NewBot creates a new bot with default configuration
