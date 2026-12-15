@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,10 +16,16 @@ import (
 
 // preservingBotRepository mirrors BotRepository.Update semantics without a DB:
 // blank/redacted incoming token keeps the stored value unless ClearCustomAPIKey
-// explicitly removes it. FindByID returns a copy so the stored row is not
-// mutated before Update.
+// explicitly removes it, and only while the row still sits at the URL the
+// handler snapshotted — a row that moved returns ErrCodeConflict and writes
+// nothing. FindByID returns a copy so the stored row is not mutated before
+// Update.
 type preservingBotRepository struct {
 	*mockBotRepository
+	// rotateStoredURL simulates a concurrent writer committing a new
+	// destination after the handler's read and before the UPDATE, so the
+	// snapshot URL no longer matches the stored row.
+	rotateStoredURL string
 }
 
 func (r *preservingBotRepository) FindByID(ctx context.Context, id string) (*entity.Bot, error) {
@@ -34,11 +41,21 @@ func (r *preservingBotRepository) Update(ctx context.Context, bot *entity.Bot) e
 	if r.ReturnError != nil {
 		return r.ReturnError
 	}
-	existing := r.mockBotRepository.Bots[bot.ID]
+	if r.rotateStoredURL != "" {
+		if existing := r.mockBotRepository.Bots[bot.ID]; existing != nil {
+			moved := *existing
+			moved.Config.CustomBaseURL = r.rotateStoredURL
+			r.mockBotRepository.Bots[bot.ID] = &moved
+		}
+	}
+	stored := r.mockBotRepository.Bots[bot.ID]
+	if stored != nil && bot.Config.OriginalCustomBaseURL != stored.Config.CustomBaseURL {
+		return errors.New(errors.ErrCodeConflict, "bot destination changed after the read")
+	}
 	out := *bot
-	if existing != nil && !out.Config.ClearCustomAPIKey &&
+	if stored != nil && !out.Config.ClearCustomAPIKey &&
 		(out.Config.CustomAPIKey == "" || out.Config.CustomAPIKey == entity.RedactedSecret) {
-		out.Config.CustomAPIKey = existing.Config.CustomAPIKey
+		out.Config.CustomAPIKey = stored.Config.CustomAPIKey
 	}
 	out.Config.ClearCustomAPIKey = false
 	r.mockBotRepository.Bots[bot.ID] = &out
@@ -63,33 +80,42 @@ func seedCustomBotForHandler(repo *preservingBotRepository) *entity.Bot {
 	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-stored"
+	bot.Config.SystemPrompt = ""
 	repo.Bots["bot-1"] = bot
 	return bot
 }
 
-func TestBotHandler_UpdateConfig_CustomPreservesTokenOnAbsentEmptyAndRedacted(t *testing.T) {
-	handler, repo := setupPreservingBotHandler(t)
-	seedCustomBotForHandler(repo)
+// absentTokenRequest is the body of an update that omits custom_api_key
+// entirely: the key is not present in the JSON, unlike an explicit null.
+type absentTokenRequest struct {
+	SystemPrompt string `json:"system_prompt"`
+}
 
+func TestBotHandler_UpdateConfig_CustomPreservesTokenOnAbsentEmptyAndRedacted(t *testing.T) {
 	profile := "new profile"
 	empty := ""
 	redacted := entity.RedactedSecret
 	cases := []struct {
-		name string
-		body UpdateBotConfigRequest
+		name       string
+		body       any
+		wantPrompt string
 	}{
-		{name: "absent", body: UpdateBotConfigRequest{SystemPrompt: &profile}},
+		{name: "absent", body: absentTokenRequest{SystemPrompt: profile}, wantPrompt: "new profile"},
 		{name: "empty", body: UpdateBotConfigRequest{CustomAPIKey: &empty}},
 		{name: "redacted", body: UpdateBotConfigRequest{CustomAPIKey: &redacted}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			handler, repo := setupPreservingBotHandler(t)
+			seedCustomBotForHandler(repo)
+
 			w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", tc.body)
 			c.Set("tenant_id", "tenant-1")
 			c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
 			handler.UpdateConfig(c)
 
 			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, tc.wantPrompt, repo.Bots["bot-1"].Config.SystemPrompt)
 			assert.Equal(t, "sk-stored", repo.Bots["bot-1"].Config.CustomAPIKey)
 			assert.NotContains(t, w.Body.String(), "sk-stored")
 			assert.Contains(t, w.Body.String(), entity.RedactedSecret)
@@ -137,6 +163,64 @@ func TestBotHandler_UpdateConfig_CustomTokenlessClearsAndDestinationChangeRequir
 		assert.Equal(t, "https://outro.exemplo.com/v1", repo.Bots["bot-1"].Config.CustomBaseURL)
 		assert.Equal(t, "sk-dest-new", repo.Bots["bot-1"].Config.CustomAPIKey)
 		assert.NotContains(t, w.Body.String(), "sk-dest-new")
+	})
+
+	t.Run("tokenless with new destination saves URL without token", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		seedCustomBotForHandler(repo)
+
+		newURL := "https://outro.exemplo.com/v1"
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{
+			CustomBaseURL: &newURL,
+			Tokenless:     true,
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "https://outro.exemplo.com/v1", repo.Bots["bot-1"].Config.CustomBaseURL)
+		assert.Empty(t, repo.Bots["bot-1"].Config.CustomAPIKey)
+		assert.NotContains(t, w.Body.String(), "sk-stored")
+	})
+
+	t.Run("tokenless with new token rejected", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		seedCustomBotForHandler(repo)
+
+		newURL := "https://outro.exemplo.com/v1"
+		newKey := "sk-dest-new"
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{
+			CustomBaseURL: &newURL,
+			CustomAPIKey:  &newKey,
+			Tokenless:     true,
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Equal(t, "https://api.exemplo.com/v1", repo.Bots["bot-1"].Config.CustomBaseURL)
+		assert.Equal(t, "sk-stored", repo.Bots["bot-1"].Config.CustomAPIKey)
+		assert.NotContains(t, w.Body.String(), "sk-dest-new")
+	})
+
+	t.Run("row moved after the read returns 409 and writes nothing", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		seedCustomBotForHandler(repo)
+		repo.rotateStoredURL = "https://concorrente.exemplo.com/v1"
+
+		profile := "new profile"
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{SystemPrompt: &profile})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+
+		require.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, "https://concorrente.exemplo.com/v1", repo.Bots["bot-1"].Config.CustomBaseURL)
+		assert.Equal(t, "sk-stored", repo.Bots["bot-1"].Config.CustomAPIKey)
+		assert.Empty(t, repo.Bots["bot-1"].Config.SystemPrompt)
+		assert.NotContains(t, w.Body.String(), "sk-stored")
 	})
 }
 
