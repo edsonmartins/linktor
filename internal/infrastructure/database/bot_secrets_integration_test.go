@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
@@ -124,13 +126,34 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	defer conn.Release()
 	tx, err := conn.Begin(ctx)
 	require.NoError(t, err)
-	defer tx.Rollback(ctx)
+	// Rollback em contexto de limpeza separado, com prazo próprio: nunca
+	// depende do contexto do teste nem segura o db.Close.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanupCtx)
+	}()
 	var rotationPID int
 	require.NoError(t, tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&rotationPID))
 	_, err = tx.Exec(ctx,
 		`UPDATE bots SET config = jsonb_set(config, '{custom_api_key}', to_jsonb($1::text), true) WHERE id = $2`,
 		rotatedCipher, bot.ID)
 	require.NoError(t, err)
+
+	// O update concorrente usa um pool dedicado com application_name único:
+	// a sessão fica identificável em pg_stat_activity sem casar texto de query
+	// (o texto da consulta de observação casaria com ela própria).
+	const updateAppName = "task33-atomic-update"
+	updateCfg, err := pgxpool.ParseConfig(db.dsn)
+	require.NoError(t, err)
+	updateCfg.AfterConnect = func(ictx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ictx, `SET application_name = '`+updateAppName+`'`)
+		return err
+	}
+	updatePool, err := pgxpool.NewWithConfig(ctx, updateCfg)
+	require.NoError(t, err)
+	defer updatePool.Close()
+	repoUpdate := NewBotRepository(&PostgresDB{Pool: updatePool}, enc)
 
 	// Blank edit (PUT /config): incoming key empty must preserve the ciphertext
 	// present in the row at write time, not the stale value read earlier.
@@ -142,31 +165,26 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	go func() {
 		stale.Name = "renamed"
 		stale.Config.CustomAPIKey = ""
-		updateErr <- repo.Update(updateCtx, stale)
+		updateErr <- repoUpdate.Update(updateCtx, stale)
 	}()
 
-	// Localiza o backend do repo.Update pela query característica e exige que
-	// ele esteja bloqueado especificamente pela transação de rotação
-	// (pg_blocking_pids) antes de commitar. Cada consulta de observação tem
-	// deadline próprio para não ultrapassar o prazo do teste.
+	// Exige, em consulta única (EXISTS), que a sessão do update — identificada
+	// pelo application_name — esteja bloqueada especificamente pela transação
+	// de rotação (pg_blocking_pids) antes de commitar. Cada consulta de
+	// observação tem deadline próprio para não ultrapassar o prazo do teste.
 	blocked := false
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		obsCtx, obsCancel := context.WithTimeout(ctx, 2*time.Second)
-		var pid int
+		var isBlocked bool
 		if err := db.Pool.QueryRow(obsCtx,
-			`SELECT pid FROM pg_stat_activity
-			  WHERE datname = current_database() AND query LIKE '%UPDATE bots AS b SET%'`).Scan(&pid); err == nil {
-			var blockers []int
-			if err := db.Pool.QueryRow(obsCtx,
-				`SELECT pg_blocking_pids($1::int)`, pid).Scan(&blockers); err == nil {
-				for _, blocker := range blockers {
-					if blocker == rotationPID {
-						blocked = true
-						break
-					}
-				}
-			}
+			`SELECT EXISTS (
+				   SELECT 1 FROM pg_stat_activity
+				    WHERE application_name = $1
+				      AND datname = current_database()
+				      AND $2::int = ANY(pg_blocking_pids(pid))
+				)`, updateAppName, rotationPID).Scan(&isBlocked); err == nil && isBlocked {
+			blocked = true
 		}
 		obsCancel()
 		if blocked {
@@ -212,7 +230,9 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, tx.Commit(ctx))
+	commitCtx, cancelCommit := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelCommit()
+	require.NoError(t, tx.Commit(commitCtx))
 	select {
 	case err := <-updateErr:
 		require.NoError(t, err)
