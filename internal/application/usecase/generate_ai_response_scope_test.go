@@ -55,7 +55,7 @@ func TestGenerateAIResponseRejectsOutOfScope(t *testing.T) {
 			bot := &entity.Bot{
 				TenantID: tt.botTenant, Status: entity.BotStatusActive,
 				Provider: entity.AIProviderCustom, Channels: []string{tt.botChannel},
-				Config: entity.BotConfig{CustomAPIKey: secret},
+				Config: entity.BotConfig{CustomAPIKey: secret, CustomBaseURL: "https://example.com/v1"},
 			}
 			factory := service.NewAIProviderFactory()
 			service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider {
