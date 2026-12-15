@@ -900,8 +900,8 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			name: "missing model",
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
-				Provider:         entity.AIProviderCustom,
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1",
+				Provider:      entity.AIProviderCustom,
+				CustomBaseURL: "https://api.exemplo.com/v1",
 			},
 		},
 		{
@@ -909,7 +909,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "ftp://invalid",
+				CustomBaseURL: "ftp://invalid",
 			},
 		},
 		{
@@ -917,7 +917,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1?x=1",
+				CustomBaseURL: "https://api.exemplo.com/v1?x=1",
 			},
 		},
 		{
@@ -925,7 +925,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1#frag",
+				CustomBaseURL: "https://api.exemplo.com/v1#frag",
 			},
 		},
 		{
@@ -933,7 +933,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://user:pass@api.exemplo.com/v1",
+				CustomBaseURL: "https://user:pass@api.exemplo.com/v1",
 			},
 		},
 	}
@@ -953,8 +953,8 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 	bot, err := svc.Create(ctx, &CreateBotInput{
 		TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 		Provider: entity.AIProviderCustom, Model: "modelo-1",
-		CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1/",
-		CustomAPIKey: "sk-1",
+		CustomBaseURL: "https://api.exemplo.com/v1/",
+		CustomAPIKey:  "sk-1",
 	})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
@@ -962,7 +962,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 	if bot.Config.CustomBaseURL != "https://api.exemplo.com/v1" {
 		t.Fatalf("base URL not normalized: %q", bot.Config.CustomBaseURL)
 	}
-	if bot.Config.CustomModelAlias != "meu endpoint" || bot.Config.CustomAPIKey != "sk-1" {
+	if bot.Config.CustomAPIKey != "sk-1" {
 		t.Fatalf("custom config not stored: %+v", bot.Config)
 	}
 }
@@ -1009,7 +1009,6 @@ func TestBotService_Update_ReplacingUnavailableCredentialClearsFlag(t *testing.T
 	svc := newTestBotService(botRepo, nil, nil)
 	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = "bot-1"
-	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKeyUnavailable = true
 	botRepo.Bots["bot-1"] = bot
@@ -1070,7 +1069,6 @@ func TestBotService_Update_CustomTokenBinding(t *testing.T) {
 		svc := newTestBotService(botRepo, nil, nil)
 		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 		bot.ID = "bot-1"
-		bot.Config.CustomModelAlias = "meu"
 		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 		bot.Config.CustomAPIKey = "sk-stored"
 		botRepo.Bots["bot-1"] = bot
@@ -1176,12 +1174,10 @@ func TestBotService_Update_ProviderSwitchToCustomValidated(t *testing.T) {
 	}
 
 	baseURL := "https://api.exemplo.com/v1/"
-	alias := "meu endpoint"
 	updated, err := svc.Update(ctx, "bot-1", &UpdateBotInput{
-		Provider:         &custom,
-		CustomBaseURL:    &baseURL,
-		CustomModelAlias: &alias,
-		Tokenless:        true,
+		Provider:      &custom,
+		CustomBaseURL: &baseURL,
+		Tokenless:     true,
 	})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
@@ -1201,7 +1197,6 @@ func TestBotService_UpdateConfig_CustomValidationAndModel(t *testing.T) {
 
 	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = "bot-1"
-	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-stored"
 	botRepo.Bots["bot-1"] = bot
@@ -1273,8 +1268,8 @@ func TestBotService_RejectsBlankCustomAPIKey(t *testing.T) {
 			_, err := svc.Create(ctx, &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1",
-				CustomAPIKey: key,
+				CustomBaseURL: "https://api.exemplo.com/v1",
+				CustomAPIKey:  key,
 			})
 			if !apperrors.IsValidation(err) {
 				t.Fatalf("expected validation error, got %v", err)
@@ -1290,7 +1285,6 @@ func TestBotService_RejectsBlankCustomAPIKey(t *testing.T) {
 		svc := newTestBotService(botRepo, nil, nil)
 		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 		bot.ID = "bot-1"
-		bot.Config.CustomModelAlias = "meu"
 		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 		bot.Config.CustomAPIKey = "sk-stored"
 		botRepo.Bots["bot-1"] = bot
@@ -1321,7 +1315,6 @@ func TestBotService_RejectsBlankCustomAPIKey(t *testing.T) {
 		svc := newTestBotService(botRepo, nil, nil)
 		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 		bot.ID = "bot-1"
-		bot.Config.CustomModelAlias = "meu"
 		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 		bot.Config.CustomAPIKeyUnavailable = true
 		botRepo.Bots["bot-1"] = bot
@@ -1340,7 +1333,6 @@ func TestBotService_RejectsBlankCustomAPIKey(t *testing.T) {
 		svc := newTestBotService(botRepo, nil, nil)
 		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 		bot.ID = "bot-1"
-		bot.Config.CustomModelAlias = "meu"
 		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 		bot.Config.CustomAPIKey = "sk-stored"
 		botRepo.Bots["bot-1"] = bot
