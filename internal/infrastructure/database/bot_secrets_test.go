@@ -20,9 +20,8 @@ func TestBotSecrets_prepareForCreate_EncryptsPlaintext(t *testing.T) {
 	enc := newBotSecretsEncryptor(t)
 
 	cfg := entity.BotConfig{
-		CustomModelAlias: "meu endpoint",
-		CustomBaseURL:    "https://api.exemplo.com/v1",
-		CustomAPIKey:     "sk-super-secret",
+		CustomBaseURL: "https://api.exemplo.com/v1",
+		CustomAPIKey:  "sk-super-secret",
 	}
 
 	saved, err := prepareBotSecretsForCreate(enc, cfg)
@@ -30,7 +29,6 @@ func TestBotSecrets_prepareForCreate_EncryptsPlaintext(t *testing.T) {
 
 	assert.True(t, crypto.IsEncrypted(saved.CustomAPIKey))
 	assert.NotContains(t, saved.CustomAPIKey, "sk-super-secret")
-	assert.Equal(t, "meu endpoint", saved.CustomModelAlias)
 	assert.Equal(t, "https://api.exemplo.com/v1", saved.CustomBaseURL)
 	assert.Equal(t, "sk-super-secret", cfg.CustomAPIKey)
 }
