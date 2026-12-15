@@ -140,8 +140,30 @@ func (f *AIProviderFactory) Get(providerType entity.AIProviderType) (AIProvider,
 	return provider, nil
 }
 
-// GetForBot returns the appropriate AI provider for a bot
+// customProviderBuilder builds the AIProvider for bots with Provider
+// "custom". Injected at startup (cmd/server/main.go) because the OpenAI
+// adapter imports this package — importing it back would be an import cycle.
+var customProviderBuilder func(bot *entity.Bot) AIProvider
+
+// SetCustomProviderBuilder registers the builder used by GetForBot for custom
+// bots. Must be called before the first GetForBot on a custom bot.
+func SetCustomProviderBuilder(builder func(bot *entity.Bot) AIProvider) {
+	customProviderBuilder = builder
+}
+
+// GetForBot returns the appropriate AI provider for a bot. Custom bots run on
+// their own OpenAI-compatible endpoint (base URL + optional token from the bot
+// config); every other provider keeps the type lookup.
 func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
+	if bot.Provider == entity.AIProviderCustom {
+		if customProviderBuilder == nil {
+			return nil, fmt.Errorf("custom AI provider builder not configured")
+		}
+		if bot.Config.CustomBaseURL == "" {
+			return nil, fmt.Errorf("custom AI provider requires a base URL")
+		}
+		return customProviderBuilder(bot), nil
+	}
 	return f.Get(bot.Provider)
 }
 
