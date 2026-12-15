@@ -307,13 +307,12 @@ export default function BotDetailPage() {
   // backend knows the exact persisted form (host case, default port, etc.).
   const discoveryCustomBaseUrl =
     sameCustomDestination && savedCustomBaseUrlRaw ? savedCustomBaseUrlRaw : effectiveCustomBaseUrl
-  const effectiveCustomAlias = (config.custom_model_alias ?? bot?.config?.custom_model_alias ?? '').trim()
   const customUrlValid = Boolean(effectiveCustomBaseUrl)
   const customDiscoveryReady =
     customUrlValid &&
     (customTokenless || customToken.trim() !== '' || sameCustomDestination)
   const canSaveModel = activeProvider === 'custom'
-    ? Boolean(activeCustomModel.trim()) && Boolean(effectiveCustomAlias) && customUrlValid
+    ? Boolean(activeCustomModel.trim()) && customUrlValid
     : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 
   // Initialize state when bot loads
@@ -426,17 +425,13 @@ export default function BotDetailPage() {
 
   const handleSave = () => {
     if (!bot || !canSaveModel) return
-    const { custom_model_alias, custom_base_url, ...generalConfig } = config
+    const { custom_base_url, ...generalConfig } = config
     const botPayload: UpdateBotInput = {}
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
-      const alias = (custom_model_alias ?? '').trim()
       // Mesma URL validada/normalizada da descoberta; o backend rejeita a forma bruta.
       const baseUrl = normalizeBaseUrl(custom_base_url ?? '')
-      if (alias && alias !== bot.config?.custom_model_alias) {
-        botPayload.custom_model_alias = alias
-      }
       // Compare against the saved URL normalized like the backend (host case
       // and default port preserved): a trailing-slash edit is the same
       // destination and isn't resent; any real change is sent in the
@@ -749,31 +744,19 @@ export default function BotDetailPage() {
                     <CardDescription>{t('customModelDesc')}</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <Label>{t('customAlias')}</Label>
-                        <Input
-                          value={config.custom_model_alias ?? bot.config?.custom_model_alias ?? ''}
-                          onChange={(e) => {
-                            setConfig({ ...config, custom_model_alias: e.target.value })
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label>{t('customBaseUrl')}</Label>
-                        <Input
-                          type="url"
-                          placeholder="https://api.exemplo.com/v1"
-                          value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
-                          onChange={(e) => {
-                            invalidateCustomModels()
-                            setSelectedModel('')
-                            setConfig({ ...config, custom_base_url: e.target.value })
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
+                    <div className="space-y-2">
+                      <Label>{t('customBaseUrl')}</Label>
+                      <Input
+                        type="url"
+                        placeholder="https://api.exemplo.com/v1"
+                        value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
+                        onChange={(e) => {
+                          invalidateCustomModels()
+                          setSelectedModel('')
+                          setConfig({ ...config, custom_base_url: e.target.value })
+                          setHasChanges(true)
+                        }}
+                      />
                     </div>
                     <div className="space-y-2">
                       <Label>{t('customApiKey')}</Label>
