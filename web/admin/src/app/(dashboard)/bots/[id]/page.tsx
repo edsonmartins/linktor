@@ -89,6 +89,24 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
   },
 }
 
+// Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
+// valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
+// escapes fail. Bytes map 1:1 to code units U+0000–U+00FF for the `..` check.
+const decodePathBytes = (path: string): string | null => {
+  let decoded = ''
+  for (let i = 0; i < path.length; i += 1) {
+    if (path[i] !== '%') {
+      decoded += path[i]
+      continue
+    }
+    const hex = path.slice(i + 1, i + 3)
+    if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null
+    decoded += String.fromCharCode(parseInt(hex, 16))
+    i += 2
+  }
+  return decoded
+}
+
 // Mirror of the backend NormalizeBaseURL. The RAW input is validated before
 // parsing because the URL parser resolves `..` segments the backend rejects.
 // Returns the normalized URL (lowercase scheme/host, no trailing slash) or ''
@@ -103,15 +121,12 @@ const normalizeBaseUrl = (value: string): string => {
   const authority = slash === -1 ? rest : rest.slice(0, slash)
   if (!authority || authority.includes('@')) return ''
   const rawPath = slash === -1 ? '' : rest.slice(slash)
-  // The backend inspects the DECODED path for '..', so decode percent-encoding
-  // before splitting: `%2e%2e` — and `%2F`, which decodes to a separator — must be
-  // rejected here, before new URL would normalize the segment away.
-  let decodedPath: string
-  try {
-    decodedPath = decodeURIComponent(rawPath)
-  } catch {
-    return ''
-  }
+  // The backend inspects the DECODED path for '..', decoding percent-encoding
+  // to bytes without a UTF-8 requirement (Go url.PathUnescape): `%2e%2e` — and
+  // `%2F`, which decodes to a separator — must be rejected here, before
+  // new URL would normalize the segment away, while `%FF` stays accepted.
+  const decodedPath = decodePathBytes(rawPath)
+  if (decodedPath === null) return ''
   if (decodedPath.split('/').includes('..')) return ''
   let url: URL
   try {
