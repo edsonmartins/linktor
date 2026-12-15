@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/api/middleware"
@@ -191,9 +192,9 @@ func TestBotHandler_CustomModels_BotIDUsesStoredTokenOnlyForSameDestination(t *t
 	assert.Equal(t, "Bearer sk-stored", gotAuth)
 
 	// A different destination without new credential is rejected without any call.
-	var altHits int
+	var altHits atomic.Int32
 	alt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		altHits++
+		altHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
 	}))
@@ -206,7 +207,7 @@ func TestBotHandler_CustomModels_BotIDUsesStoredTokenOnlyForSameDestination(t *t
 	handler.CustomModels(c)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.NotContains(t, w.Body.String(), "sk-stored")
-	assert.Zero(t, altHits)
+	assert.Zero(t, altHits.Load())
 
 	// Explicit tokenless on another destination sends no Authorization header.
 	var otherAuth string
