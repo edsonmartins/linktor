@@ -2,21 +2,21 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Permitir configurar por bot um modelo em endpoint OpenAI-compatible próprio (apelido, URL, token opcional, descoberta de modelos via **Ver modelos**), com token criptografado em repouso e redigido nas respostas da API.
+**Goal:** Permitir configurar por bot um modelo em endpoint OpenAI-compatible próprio (URL, token opcional, descoberta de modelos via **Ver modelos**), com token criptografado em repouso e redigido nas respostas da API.
 
-**Architecture:** `Bot.Provider = "custom"` + três campos novos em `entity.BotConfig` (persistidos no JSONB `bots.config` existente, sem migration). O `BotRepository` ganha encryptor opcional (mesmo padrão de `ChannelRepository`), criptografa plaintext recebido sem confiar no prefixo e preserva o token atomicamente no SQL quando o update vem vazio/redigido/ausente. O token fica vinculado ao destino: trocar a URL exige novo token ou `tokenless: true`, e a descoberta só usa o token salvo quando a URL pedida é o mesmo destino normalizado do bot. `AIProviderFactory.GetForBot` instancia o adapter OpenAI com `BaseURL`/token do bot via hook `SetCustomProviderBuilder` injetado em `cmd/server/main.go` (import cycle). Descoberta e inferência compartilham a política de saída `internal/egress` (validação de URL, bloqueio de IP na conexão, validação de redirecionamentos, limite de leitura e liberação de endpoints locais apenas por configuração da implantação). O endpoint `POST /api/v1/ai/custom-models` (handler em `handlers/bot.go`) exige escopo de bot quando usa `bot_id`, valida/normaliza a URL, filtra IDs que reflitam o token e usa erros públicos sanitizados. A UI admin ganha a opção "Custom" nos formulários de bot (inclusive conversão no detalhe), campos de endpoint, checkbox "sem autenticação", botão **Ver modelos** com descarte de respostas obsoletas e limpeza de token após salvar.
+**Architecture:** `Bot.Provider = "custom"` + dois campos novos em `entity.BotConfig`: `custom_base_url` e `custom_api_key` (persistidos no JSONB `bots.config` existente, sem migration). O `BotRepository` ganha encryptor opcional (mesmo padrão de `ChannelRepository`), criptografa plaintext recebido sem confiar no prefixo e preserva o token atomicamente no SQL quando o update vem vazio/redigido/ausente. O token fica vinculado ao destino: trocar a URL exige novo token ou `tokenless: true`, e a descoberta só usa o token salvo quando a URL pedida é o mesmo destino normalizado do bot. `AIProviderFactory.GetForBot` instancia o adapter OpenAI com `BaseURL`/token do bot via hook `SetCustomProviderBuilder` injetado em `cmd/server/main.go` (import cycle). Descoberta e inferência compartilham a política de saída `internal/egress` (validação de URL, bloqueio de IP na conexão, validação de redirecionamentos, limite de leitura e liberação de endpoints locais apenas por configuração da implantação). O endpoint `POST /api/v1/ai/custom-models` (handler em `handlers/bot.go`) exige escopo de bot quando usa `bot_id`, valida/normaliza a URL, filtra IDs que reflitam o token e usa erros públicos sanitizados. A UI admin ganha a opção "Custom" nos formulários de bot (inclusive conversão no detalhe), campos de endpoint, checkbox "sem autenticação", botão **Ver modelos** com descarte de respostas obsoletas e limpeza de token após salvar.
 
 **Tech Stack:** Go 1.26 + Gin + pgx (backend); Next.js 16 + React 19 + TypeScript + next-intl + TanStack Query + shadcn/ui (frontend admin); `pkg/crypto` (AES-256-GCM, prefixo `enc:v1:`); `pkg/errors` (AppError → HTTP status).
 
 ## Global Constraints
 
 - Protocolo **OpenAI-compatible**: `GET {base_url}/models` e `POST {base_url}/chat/completions`, com `Authorization: Bearer <token>` somente quando houver token.
-- Campos JSON novos em `bots.config` (JSONB existente, **sem nova tabela nem migration**): `custom_model_alias`, `custom_base_url`, `custom_api_key` (todos string).
+- Campos JSON novos em `bots.config` (JSONB existente, **sem nova tabela nem migration**): `custom_base_url`, `custom_api_key` (todos string).
 - `custom_base_url` é validada e normalizada via `egress.NormalizeBaseURL` (`http`/`https`, host obrigatório, sem userinfo, sem query, sem fragmento, sem segmento `..`, sem barra final). Caminhos são montados via `egress.BuildEndpoint`, nunca concatenação de texto.
 - Token **opcional** (endpoints locais podem não exigir autenticação).
 - `custom_api_key` **criptografado em repouso** via encryptor existente quando configurado; plaintext recebido é sempre cifrado com `EncryptPlaintext` (mesmo que comece com `enc:v1:`); **redigido** para `__redacted__` (`entity.RedactedSecret`) no `MarshalJSON` de `entity.Bot` quando preenchido; nunca exposto em erros da API.
 - Em update, `custom_api_key` **vazio, ausente ou `__redacted__` preserva o token salvo** somente se a URL da linha ainda for a do snapshot; a comparação e a preservação são feitas no mesmo `UPDATE`. Qualquer outro valor substitui. Quando `custom_base_url` muda (comparação das URLs normalizadas), é obrigatório enviar novo token ou `tokenless: true`; `tokenless: true` remove o token salvo. `tokenless: true` junto com token novo → `400`.
-- Validação custom (`provider == "custom"`): `custom_base_url` válida (`http` ou `https`, não vazia), `custom_model_alias` não vazio e `model` não vazio; token opcional. `provider` aceito: `openai`, `anthropic`, `ollama`, `custom`; qualquer outro valor (inclusive vazio) em create/update retorna `400` antes de persistir.
+- Validação custom (`provider == "custom"`): `custom_base_url` válida (`http` ou `https`, não vazia) e `model` não vazio; token opcional. `provider` aceito: `openai`, `anthropic`, `ollama`, `custom`; qualquer outro valor (inclusive vazio) em create/update retorna `400` antes de persistir.
 - Descoberta: URL normalizada, timeout de 10s, resposta normalizada `{ "models": [{ "id": "..." }] }`; erros de transporte/upstream retornam mensagem pública sanitizada (502 ou 400) sem token, status bruto ou corpo externo; IDs de modelo que contenham o token usado são omitidos. Quando `bot_id` é informado, o token salvo só é enviado se a `base_url` normalizada for igual ao `custom_base_url` normalizado do bot; para outro destino exige `api_key` novo ou `tokenless: true`. Chamadas por API key com `bot_id` exigem `bots:read` (write implica read); JWT/humano não usa scopes.
 - Política de saída custom (`internal/egress`): bloqueio de IP na conexão; redirects somente na origem inicial (mesmos esquema e autoridade, sem downgrade); keep-alive desativado nos clientes descartáveis; corpo limitado. `Policy{AllowLocal: true}` libera loopback/privado (mantém link-local/multicast/unspecified bloqueados), somente com `LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true` (`ai.allow_local_endpoints`, default `false`).
 - Antes de resolver o provider ou ler histórico no usecase de resposta, validar tenant do bot, tenant do canal e vínculo da conversa com o tenant e o canal.
@@ -177,7 +177,7 @@ function Test-BotFeatureIntegration {
 
 **Interfaces:**
 - Consumes: `entity.RedactedSecret` (const existente em `internal/domain/entity/channel.go`, valor `"__redacted__"`).
-- Produces: `entity.AIProviderCustom AIProviderType` (`"custom"`); campos `BotConfig.CustomModelAlias`, `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_model_alias`/`custom_base_url`/`custom_api_key`, `omitempty`) e `BotConfig.ClearCustomAPIKey bool` (`json:"-"`, instrução write-only para `BotRepository.Update`); `(*entity.Bot).MarshalJSON()` com redação. Tasks 9, 12, 15, 17, 18, 19, 22, 23, 26, 27, 30, 33 dependem destes nomes.
+- Produces: `entity.AIProviderCustom AIProviderType` (`"custom"`); campos `BotConfig.CustomBaseURL`, `BotConfig.CustomAPIKey` (json `custom_base_url`/`custom_api_key`, `omitempty`) e `BotConfig.ClearCustomAPIKey bool` (`json:"-"`, instrução write-only para `BotRepository.Update`); `(*entity.Bot).MarshalJSON()` com redação. Tasks 9, 12, 15, 17, 18, 19, 22, 23, 26, 27, 30, 33 dependem destes nomes.
 
 - [ ] **Step 1: Baseline**
 
@@ -205,7 +205,6 @@ Adicionar ao final de `BotConfig` (após `ToolChoice`):
 	// Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured
 	// per bot. CustomAPIKey is encrypted at rest by BotRepository (when an
 	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
-	CustomModelAlias string `json:"custom_model_alias,omitempty"`
 	CustomBaseURL    string `json:"custom_base_url,omitempty"`
 	CustomAPIKey     string `json:"custom_api_key,omitempty"`
 	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
@@ -280,7 +279,6 @@ Adicionar ao final de `BotConfig` (após `escalation_rules`):
 ```ts
   // Provider custom (OpenAI-compatible). custom_api_key volta da API redigido
   // ("__redacted__") ou ausente; em edição, branco preserva o token salvo.
-  custom_model_alias?: string
   custom_base_url?: string
   custom_api_key?: string
 ```
@@ -290,7 +288,6 @@ Adicionar ao final de `BotConfig` (após `escalation_rules`):
 Em `CreateBotInput`, adicionar após `model: string`:
 
 ```ts
-  custom_model_alias?: string
   custom_base_url?: string
   custom_api_key?: string
 ```
@@ -298,7 +295,6 @@ Em `CreateBotInput`, adicionar após `model: string`:
 Em `UpdateBotInput`, adicionar após `model?: string`:
 
 ```ts
-  custom_model_alias?: string
   custom_base_url?: string
   custom_api_key?: string
   tokenless?: boolean
@@ -308,7 +304,6 @@ Em `UpdateBotConfigInput`, adicionar após `knowledge_base_ids?: string[]`:
 
 ```ts
   model?: string
-  custom_model_alias?: string
   custom_base_url?: string
   custom_api_key?: string
   tokenless?: boolean
@@ -332,14 +327,13 @@ Expected: `TSC src/types/index.ts OK`.
 
 **Interfaces:**
 - Consumes: nada.
-- Produces: chaves `bots.customAlias`, `bots.customBaseUrl`, `bots.customApiKey`, `bots.customViewModels`, `bots.customNoModels` e `bots.detail.customModelTitle`, `bots.detail.customModelDesc`, `bots.detail.customAlias`, `bots.detail.customBaseUrl`, `bots.detail.customApiKey`, `bots.detail.customApiKeyKeepPlaceholder`, `bots.detail.customViewModels`, `bots.detail.customNoModels`, `bots.detail.customTokenless`, `bots.detail.partialSave`. Tasks 13 e 14 usam estes nomes.
+- Produces: chaves `bots.customBaseUrl`, `bots.customApiKey`, `bots.customViewModels`, `bots.customNoModels` e `bots.detail.customModelTitle`, `bots.detail.customModelDesc`, `bots.detail.customBaseUrl`, `bots.detail.customApiKey`, `bots.detail.customApiKeyKeepPlaceholder`, `bots.detail.customViewModels`, `bots.detail.customNoModels`, `bots.detail.customTokenless`, `bots.detail.partialSave`. Tasks 13 e 14 usam estes nomes.
 
 - [ ] **Step 1: Chaves no bloco `bots`**
 
 Logo após a linha `"botNamePlaceholder": "e.g., Support Bot",`, inserir (4 espaços):
 
 ```json
-    "customAlias": "Alias",
     "customBaseUrl": "Base URL",
     "customApiKey": "Token (optional)",
     "customViewModels": "View models",
@@ -353,7 +347,6 @@ Logo após a linha `"configureModel": "Configure the AI model parameters",`, ins
 ```json
       "customModelTitle": "Custom Model",
       "customModelDesc": "OpenAI-compatible endpoint configuration",
-      "customAlias": "Alias",
       "customBaseUrl": "Base URL",
       "customApiKey": "Token",
       "customApiKeyKeepPlaceholder": "Leave blank to keep the current token",
@@ -388,7 +381,6 @@ Expected: `JSON OK`.
 Logo após a linha `"botNamePlaceholder": "ex: Bot de Suporte",`, inserir (4 espaços):
 
 ```json
-    "customAlias": "Apelido",
     "customBaseUrl": "URL base",
     "customApiKey": "Token (opcional)",
     "customViewModels": "Ver modelos",
@@ -402,7 +394,6 @@ Logo após a linha `"configureModel": "Configure os parâmetros do modelo de IA"
 ```json
       "customModelTitle": "Modelo Custom",
       "customModelDesc": "Configuração do endpoint OpenAI-compatible",
-      "customAlias": "Apelido",
       "customBaseUrl": "URL base",
       "customApiKey": "Token",
       "customApiKeyKeepPlaceholder": "Deixe em branco para manter o token atual",
@@ -437,7 +428,6 @@ Expected: `JSON OK`.
 Logo após a linha `"botNamePlaceholder": "ej: Bot de Soporte",`, inserir (4 espaços):
 
 ```json
-    "customAlias": "Alias",
     "customBaseUrl": "URL base",
     "customApiKey": "Token (opcional)",
     "customViewModels": "Ver modelos",
@@ -451,7 +441,6 @@ Logo após a linha `"configureModel": "Configure los parámetros del modelo de I
 ```json
       "customModelTitle": "Modelo Personalizado",
       "customModelDesc": "Configuración del endpoint compatible con OpenAI",
-      "customAlias": "Alias",
       "customBaseUrl": "URL base",
       "customApiKey": "Token",
       "customApiKeyKeepPlaceholder": "Deja en blanco para mantener el token actual",
@@ -820,7 +809,6 @@ import (
 
 func TestBot_MarshalJSON_RedactsCustomAPIKey(t *testing.T) {
 	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderCustom, "modelo-1")
-	bot.Config.CustomModelAlias = "meu endpoint"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-super-secret"
 
@@ -1265,7 +1253,6 @@ No `onSuccess` do `createMutation`, substituir o `setFormData({...})` existente 
         type: 'customer_service',
         provider: 'openai',
         model: 'gpt-4',
-        custom_model_alias: '',
         custom_base_url: '',
         custom_api_key: '',
       })
@@ -1355,15 +1342,6 @@ E, logo após o `</div>` de fechamento desse grid (antes do fechamento do `<div 
 ```tsx
             {formData.provider === 'custom' && (
               <div className="grid gap-4 rounded-lg border p-4">
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-alias">{t('customAlias')}</Label>
-                  <Input
-                    id="custom-alias"
-                    value={formData.custom_model_alias ?? ''}
-                    onChange={(e) => setFormData({ ...formData, custom_model_alias: e.target.value })}
-                    required
-                  />
-                </div>
                 <div className="grid gap-2">
                   <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
                   <Input
@@ -1610,14 +1588,11 @@ por:
 ```ts
   const handleSave = () => {
     if (!bot || !canSaveModel) return
-    const { custom_model_alias, custom_base_url, ...generalConfig } = config
+    const { custom_base_url, ...generalConfig } = config
     const botPayload: UpdateBotInput = {}
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
-      if (custom_model_alias !== undefined && custom_model_alias !== bot.config?.custom_model_alias) {
-        botPayload.custom_model_alias = custom_model_alias
-      }
       if (custom_base_url !== undefined && custom_base_url.trim() !== bot.config?.custom_base_url) {
         botPayload.custom_base_url = custom_base_url.trim()
       }
@@ -1771,31 +1746,19 @@ Logo após o `</Card>` de fechamento do Card "modelSettings" (antes do `</TabScr
                     <CardDescription>{t('customModelDesc')}</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <Label>{t('customAlias')}</Label>
-                        <Input
-                          value={config.custom_model_alias ?? bot.config?.custom_model_alias ?? ''}
-                          onChange={(e) => {
-                            setConfig({ ...config, custom_model_alias: e.target.value })
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label>{t('customBaseUrl')}</Label>
-                        <Input
-                          type="url"
-                          placeholder="https://api.exemplo.com/v1"
-                          value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
-                          onChange={(e) => {
-                            invalidateCustomModels()
-                            setSelectedModel('')
-                            setConfig({ ...config, custom_base_url: e.target.value })
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
+                    <div className="space-y-2">
+                      <Label>{t('customBaseUrl')}</Label>
+                      <Input
+                        type="url"
+                        placeholder="https://api.exemplo.com/v1"
+                        value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
+                        onChange={(e) => {
+                          invalidateCustomModels()
+                          setSelectedModel('')
+                          setConfig({ ...config, custom_base_url: e.target.value })
+                          setHasChanges(true)
+                        }}
+                      />
                     </div>
                     <div className="space-y-2">
                       <Label>{t('customApiKey')}</Label>
@@ -2555,7 +2518,6 @@ type CreateBotInput struct {
 	Temperature  float64
 	MaxTokens    int
 	// Custom provider (provider "custom")
-	CustomModelAlias string // user-given alias
 	CustomBaseURL    string // OpenAI-compatible base URL
 	CustomAPIKey     string // optional bearer token
 }
@@ -2589,7 +2551,6 @@ type UpdateBotInput struct {
 	WelcomeMessage  *string
 	FallbackMessage *string
 	Provider        *entity.AIProviderType
-	CustomModelAlias *string
 	CustomBaseURL   *string
 	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
 	// any other value replaces it.
@@ -2625,7 +2586,6 @@ Em `Create`, logo após o bloco `if input.MaxTokens > 0 { ... }` e antes de `if 
 
 ```go
 	// Custom (OpenAI-compatible) provider config
-	bot.Config.CustomModelAlias = input.CustomModelAlias
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
 
@@ -2722,9 +2682,6 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 			return nil, err
 		}
 		bot.Provider = *input.Provider
-	}
-	if input.CustomModelAlias != nil {
-		bot.Config.CustomModelAlias = *input.CustomModelAlias
 	}
 	if input.CustomBaseURL != nil {
 		bot.Config.CustomBaseURL = *input.CustomBaseURL
@@ -2959,13 +2916,10 @@ func validateProvider(provider entity.AIProviderType) error {
 }
 
 // validateCustomBotConfig enforces the custom-provider requirements: valid
-// base URL, non-empty alias and non-empty model. The token stays optional.
+// base URL and non-empty model. The token stays optional.
 func validateCustomBotConfig(bot *entity.Bot) error {
 	if bot.Provider != entity.AIProviderCustom {
 		return nil
-	}
-	if bot.Config.CustomModelAlias == "" {
-		return errors.New(errors.ErrCodeBadRequest, "custom_model_alias is required when provider is custom")
 	}
 	if bot.Config.CustomBaseURL == "" {
 		return errors.New(errors.ErrCodeBadRequest, "custom_base_url is required when provider is custom")
@@ -3154,19 +3108,11 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 		input *CreateBotInput
 	}{
 		{
-			name: "missing alias",
-			input: &CreateBotInput{
-				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
-				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomBaseURL: "https://api.exemplo.com/v1",
-			},
-		},
-		{
 			name: "invalid base URL",
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "ftp://invalid",
+				CustomBaseURL: "ftp://invalid",
 			},
 		},
 		{
@@ -3174,7 +3120,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1?x=1",
+				CustomBaseURL: "https://api.exemplo.com/v1?x=1",
 			},
 		},
 		{
@@ -3182,7 +3128,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1#frag",
+				CustomBaseURL: "https://api.exemplo.com/v1#frag",
 			},
 		},
 		{
@@ -3190,7 +3136,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://user:pass@api.exemplo.com/v1",
+				CustomBaseURL: "https://user:pass@api.exemplo.com/v1",
 			},
 		},
 	}
@@ -3210,7 +3156,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 	bot, err := svc.Create(ctx, &CreateBotInput{
 		TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
 		Provider: entity.AIProviderCustom, Model: "modelo-1",
-		CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1/",
+		CustomBaseURL: "https://api.exemplo.com/v1/",
 		CustomAPIKey: "sk-1",
 	})
 	if err != nil {
@@ -3219,7 +3165,7 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 	if bot.Config.CustomBaseURL != "https://api.exemplo.com/v1" {
 		t.Fatalf("base URL not normalized: %q", bot.Config.CustomBaseURL)
 	}
-	if bot.Config.CustomModelAlias != "meu endpoint" || bot.Config.CustomAPIKey != "sk-1" {
+	if bot.Config.CustomAPIKey != "sk-1" {
 		t.Fatalf("custom config not stored: %+v", bot.Config)
 	}
 }
@@ -3267,7 +3213,6 @@ func TestBotService_Update_CustomTokenBinding(t *testing.T) {
 		svc := newTestBotService(botRepo, nil, nil)
 		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 		bot.ID = "bot-1"
-		bot.Config.CustomModelAlias = "meu"
 		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 		bot.Config.CustomAPIKey = "sk-stored"
 		botRepo.Bots["bot-1"] = bot
@@ -3370,11 +3315,9 @@ func TestBotService_Update_ProviderSwitchToCustomValidated(t *testing.T) {
 	}
 
 	baseURL := "https://api.exemplo.com/v1/"
-	alias := "meu endpoint"
 	updated, err := svc.Update(ctx, "bot-1", &UpdateBotInput{
 		Provider:         &custom,
 		CustomBaseURL:    &baseURL,
-		CustomModelAlias: &alias,
 		Tokenless:        true,
 	})
 	if err != nil {
@@ -3395,7 +3338,6 @@ func TestBotService_UpdateConfig_CustomValidationAndModel(t *testing.T) {
 
 	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = "bot-1"
-	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-stored"
 	botRepo.Bots["bot-1"] = bot
@@ -3722,7 +3664,6 @@ func TestBotSecrets_prepareForCreate_EncryptsPlaintext(t *testing.T) {
 	enc := newBotSecretsEncryptor(t)
 
 	cfg := entity.BotConfig{
-		CustomModelAlias: "meu endpoint",
 		CustomBaseURL:    "https://api.exemplo.com/v1",
 		CustomAPIKey:     "sk-super-secret",
 	}
@@ -3732,7 +3673,6 @@ func TestBotSecrets_prepareForCreate_EncryptsPlaintext(t *testing.T) {
 
 	assert.True(t, crypto.IsEncrypted(saved.CustomAPIKey))
 	assert.NotContains(t, saved.CustomAPIKey, "sk-super-secret")
-	assert.Equal(t, "meu endpoint", saved.CustomModelAlias)
 	assert.Equal(t, "https://api.exemplo.com/v1", saved.CustomBaseURL)
 	assert.Equal(t, "sk-super-secret", cfg.CustomAPIKey)
 }
@@ -4008,7 +3948,6 @@ type CreateBotRequest struct {
 	MaxTokens    int     `json:"max_tokens"`
 
 	// Custom provider (provider == "custom")
-	CustomModelAlias string `json:"custom_model_alias"`
 	CustomBaseURL    string `json:"custom_base_url"`
 	CustomAPIKey     string `json:"custom_api_key"`
 }
@@ -4044,7 +3983,6 @@ type UpdateBotRequest struct {
 	Provider        *string  `json:"provider"`
 
 	// Custom provider (provider == "custom")
-	CustomModelAlias *string `json:"custom_model_alias"`
 	CustomBaseURL    *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
@@ -4057,7 +3995,6 @@ Em `UpdateBotConfigRequest`, adicionar ao final (após `KnowledgeBaseID`):
 
 ```go
 	Model            *string `json:"model"`
-	CustomModelAlias *string `json:"custom_model_alias"`
 	CustomBaseURL    *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
@@ -4094,7 +4031,6 @@ por:
 		SystemPrompt:     req.SystemPrompt,
 		Temperature:      req.Temperature,
 		MaxTokens:        req.MaxTokens,
-		CustomModelAlias: req.CustomModelAlias,
 		CustomBaseURL:    req.CustomBaseURL,
 		CustomAPIKey:     req.CustomAPIKey,
 	}
@@ -4127,7 +4063,6 @@ por:
 		MaxTokens:        req.MaxTokens,
 		WelcomeMessage:   req.WelcomeMessage,
 		FallbackMessage:  req.FallbackMessage,
-		CustomModelAlias: req.CustomModelAlias,
 		CustomBaseURL:    req.CustomBaseURL,
 		CustomAPIKey:     req.CustomAPIKey,
 		Tokenless:        req.Tokenless,
@@ -4180,9 +4115,6 @@ por:
 	}
 	if req.Model != nil {
 		model = req.Model
-	}
-	if req.CustomModelAlias != nil {
-		config.CustomModelAlias = *req.CustomModelAlias
 	}
 	if req.CustomBaseURL != nil {
 		config.CustomBaseURL = *req.CustomBaseURL
@@ -4847,7 +4779,6 @@ func TestBotHandler_Create_CustomRedactsToken(t *testing.T) {
 		Type:             "ai",
 		Provider:         "custom",
 		Model:            "modelo-1",
-		CustomModelAlias: "meu endpoint",
 		CustomBaseURL:    "https://api.exemplo.com/v1/",
 		CustomAPIKey:     "sk-super-secret",
 	}
@@ -5076,7 +5007,6 @@ func setupPreservingBotHandler(t *testing.T) (*BotHandler, *preservingBotReposit
 func seedCustomBotForHandler(repo *preservingBotRepository) *entity.Bot {
 	bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = "bot-1"
-	bot.Config.CustomModelAlias = "meu"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-stored"
 	repo.Bots["bot-1"] = bot
@@ -5174,13 +5104,11 @@ func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T)
 
 	provider := "custom"
 	model := "modelo-1"
-	alias := "meu endpoint"
 	baseURL := "https://api.exemplo.com/v1/"
 	key := "sk-converted"
 	w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{
 		Provider:         &provider,
 		Model:            &model,
-		CustomModelAlias: &alias,
 		CustomBaseURL:    &baseURL,
 		CustomAPIKey:     &key,
 	})
@@ -5193,7 +5121,6 @@ func TestBotHandler_Update_ProviderValidationAndConversionToCustom(t *testing.T)
 	assert.Equal(t, entity.AIProviderCustom, stored.Provider)
 	assert.Equal(t, "modelo-1", stored.Model)
 	assert.Equal(t, "https://api.exemplo.com/v1", stored.Config.CustomBaseURL)
-	assert.Equal(t, "meu endpoint", stored.Config.CustomModelAlias)
 	assert.Equal(t, "sk-converted", stored.Config.CustomAPIKey)
 	assert.NotContains(t, w.Body.String(), "sk-converted")
 	assert.Contains(t, w.Body.String(), entity.RedactedSecret)
@@ -5251,7 +5178,6 @@ func newBotSecretsIntegrationEncryptor(t *testing.T) *crypto.Encryptor {
 func newCustomBotForIntegration(tenantID, token string) *entity.Bot {
 	bot := entity.NewBot(tenantID, "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
 	bot.ID = uuid.New().String()
-	bot.Config.CustomModelAlias = "meu endpoint"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = token
 	return bot
@@ -5359,11 +5285,11 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 
 	// Redacted edit also preserves.
 	got.Config.CustomAPIKey = entity.RedactedSecret
-	got.Config.CustomModelAlias = "outro"
+	got.Config.SystemPrompt = "prompt apos token redigido"
 	require.NoError(t, repo.Update(ctx, got))
 	got2, err := repo.FindByID(ctx, bot.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "outro", got2.Config.CustomModelAlias)
+	assert.Equal(t, "prompt apos token redigido", got2.Config.SystemPrompt)
 	assert.Equal(t, "sk-rotated", got2.Config.CustomAPIKey)
 
 	// Explicit tokenless removes the key.
@@ -5647,11 +5573,11 @@ Nenhuma task acima executa verificações amplas; rodar após o `revisor-senior`
 Após todas as tasks commitadas e aprovadas:
 
 1. Subir o backend com `LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true` (necessário para endpoint local/mock) e `web/admin` (`npm run dev` em `web/admin`).
-2. Criar um bot: select de provider → **Custom**; preencher Apelido e URL (ex.: endpoint OpenAI-compatible local ou mock); token opcional.
+2. Criar um bot: select de provider → **Custom**; preencher URL (ex.: endpoint OpenAI-compatible local ou mock); token opcional.
 3. Clicar **Ver modelos**: o select de modelos é preenchido via `POST /api/v1/ai/custom-models`; escolher um modelo e salvar. Confirmar que o campo de token fica limpo após salvar e que trocar URL/token invalida a lista/seleção (uma resposta atrasada não preenche modelos do destino anterior).
 4. URL inválida (ex.: `ftp://x`, URL com query/fragmento ou credenciais embutidas) → toast com erro legível e formulário permanece editável.
-5. **Conversão no detalhe:** abrir um bot existente `openai`, mudar o seletor de provider para **Custom** (habilitado), preencher Apelido/URL, marcar **Endpoint sem autenticação** (ou digitar um token novo), clicar **Ver modelos**, escolher um modelo e salvar; recarregar e confirmar que provider `custom`, modelo e configuração persistiram via `PUT /bots/:id`.
-6. Editar o bot no detalhe: token em branco mostra placeholder de preservação; **Ver modelos** sem token usa o token salvo (`bot_id`) apenas quando a URL não mudou; com URL diferente e token em branco, exibe erro pedindo token novo ou **Endpoint sem autenticação**; salvar altera apelido/URL/modelo e limpa o token digitado.
+5. **Conversão no detalhe:** abrir um bot existente `openai`, mudar o seletor de provider para **Custom** (habilitado), preencher URL, marcar **Endpoint sem autenticação** (ou digitar um token novo), clicar **Ver modelos**, escolher um modelo e salvar; recarregar e confirmar que provider `custom`, modelo e configuração persistiram via `PUT /bots/:id`.
+6. Editar o bot no detalhe: token em branco mostra placeholder de preservação; **Ver modelos** sem token usa o token salvo (`bot_id`) apenas quando a URL não mudou; com URL diferente e token em branco, exibe erro pedindo token novo ou **Endpoint sem autenticação**; salvar altera URL/modelo e limpa o token digitado.
 7. Conferir que bots `openai`/`anthropic`/`ollama` seguem com o comportamento anterior (formulário e criação inalterados).
 8. No detalhe, converter `custom` para outro provider: salvar deve ficar desabilitado até escolher um modelo do destino. Em Network, salvar somente modelo/token deve emitir um `PUT /bots/:id`; salvar somente temperatura deve emitir um `PUT /bots/:id/config`; nenhuma requisição deve levar campos inalterados.
 9. Alterar modelo e temperatura juntos; em DevTools de rede, bloquear apenas `/bots/<id>/config` antes de salvar. Confirmar toast de sucesso parcial, modelo atualizado e temperatura ainda no rascunho. Desbloquear e salvar novamente: somente `PUT /bots/:id/config`, sem reenviar o token nem repetir o `PUT /bots/:id`.
