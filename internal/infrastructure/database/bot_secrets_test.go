@@ -65,15 +65,19 @@ func TestBotSecrets_prepareForUpdate_PreservesOnEmptyAndRedacted(t *testing.T) {
 func TestBotSecrets_prepareForUpdate_ClearRemovesKey(t *testing.T) {
 	enc := newBotSecretsEncryptor(t)
 
-	out, preserve, clear, err := prepareBotSecretsForUpdate(enc, entity.BotConfig{
-		CustomAPIKey:      "sk-ignored",
-		ClearCustomAPIKey: true,
-	})
-	require.NoError(t, err)
-	assert.False(t, preserve)
-	assert.True(t, clear)
-	assert.Empty(t, out.CustomAPIKey)
-	assert.False(t, out.ClearCustomAPIKey)
+	// The tokenless flow sends an empty key with ClearCustomAPIKey; a stale
+	// non-empty key is discarded the same way.
+	for _, incoming := range []string{"sk-ignored", ""} {
+		out, preserve, clear, err := prepareBotSecretsForUpdate(enc, entity.BotConfig{
+			CustomAPIKey:      incoming,
+			ClearCustomAPIKey: true,
+		})
+		require.NoError(t, err)
+		assert.False(t, preserve, "incoming %q should not preserve", incoming)
+		assert.True(t, clear)
+		assert.Empty(t, out.CustomAPIKey)
+		assert.False(t, out.ClearCustomAPIKey)
+	}
 }
 
 func TestBotSecrets_prepareForUpdate_EncryptsNewKeyUnconditionally(t *testing.T) {
