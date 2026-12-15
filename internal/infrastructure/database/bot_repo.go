@@ -218,11 +218,18 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
 	// A new token or explicit tokenless state writes the entire pair together.
 	//
-	// $13 is the custom_base_url the caller loaded before editing
-	// (entity.BotConfig.OriginalCustomBaseURL). The stored row is compared to it
-	// exactly, so any difference (including a cosmetic one) counts as a
+	// $13 is the custom_base_url the caller expects to find in the row. The
+	// service sends the pre-edit URL in entity.BotConfig.OriginalCustomBaseURL;
+	// callers that load and write directly leave it empty, so fall back to the
+	// intended URL in bot.Config.CustomBaseURL. Either way the stored row is
+	// compared exactly, so any difference (including a cosmetic one) counts as a
 	// destination change and a concurrent rotation matches nothing, surfacing the
 	// conflict below. $5 still carries the URL the caller wants to store.
+	expectedURL := bot.Config.OriginalCustomBaseURL
+	if expectedURL == "" {
+		expectedURL = bot.Config.CustomBaseURL
+	}
+
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
@@ -236,7 +243,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		bot.UpdatedAt,
 		bot.ID,
 		bot.TenantID,
-		bot.Config.OriginalCustomBaseURL,
+		expectedURL,
 	)
 
 	if err != nil {
