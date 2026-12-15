@@ -263,11 +263,13 @@ function CreateBotDialog({
     setModelsLoading(false)
   }
 
-  // Only absolute http(s) endpoints are accepted, as the backend normalizes the
-  // URL: `https:example.com` parses as a valid URL but is not a destination.
+  // Only absolute http(s) endpoints with an explicit host are accepted, as the
+  // backend normalizes the URL: the browser parser infers a host from
+  // `https:///example.com`, which the backend rejects for missing host.
   const isCustomUrl = (value: string) => {
     const raw = value.trim()
-    if (!/^https?:\/\//i.test(raw)) return false
+    // The host must start right after :// and end at /, ? or #.
+    if (!/^https?:\/\/[^\/?#\s]+($|[\/?#])/i.test(raw)) return false
     try {
       return new URL(raw).hostname !== ''
     } catch {
