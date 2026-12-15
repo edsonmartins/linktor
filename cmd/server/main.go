@@ -105,6 +105,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/callsignal"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/gateway"
 	"github.com/msgfy/linktor/internal/infrastructure/config"
 	"github.com/msgfy/linktor/internal/infrastructure/database"
@@ -202,7 +203,7 @@ func main() {
 	contactRepo := database.NewContactRepository(db)
 	outboxRepo := database.NewOutboxRepository(db)
 	channelRepo := database.NewChannelRepository(db, encryptor)
-	botRepo := database.NewBotRepository(db)
+	botRepo := database.NewBotRepository(db, encryptor)
 	contextRepo := database.NewConversationContextRepository(db)
 	aiResponseRepo := database.NewAIResponseRepository(db)
 	kbRepo := database.NewKnowledgeBaseRepository(db)
@@ -234,6 +235,17 @@ func main() {
 	// Initialize AI services
 	logger.Info("Initializing AI services...")
 	aiFactory := service.GetAIProviderFactory()
+
+	// Outbound egress policy shared by custom discovery and per-bot inference.
+	// Local/private endpoints stay blocked unless the deployment opts in.
+	aiEgressPolicy := egress.Policy{AllowLocal: cfg.AI.AllowLocalEndpoints}
+
+	// Bots with provider "custom" run on their own OpenAI-compatible endpoint.
+	// The factory cannot import the adapter (openai imports service — that
+	// would be an import cycle), so the builder is injected here.
+	service.SetCustomProviderBuilder(func(bot *entity.Bot) service.AIProvider {
+		return buildCustomAIProvider(bot, cfg.AI.AllowLocalEndpoints)
+	})
 
 	// Register OpenAI provider if configured
 	openAIKey := os.Getenv("OPENAI_API_KEY")
@@ -478,6 +490,8 @@ func main() {
 		contextService,
 		knowledgeService,
 		producer,
+		channelRepo,
+		conversationRepo,
 	)
 
 	// Initialize bot service
@@ -583,7 +597,7 @@ func main() {
 	webhookHandler := handlers.NewWebhookHandler(channelRepo, producer, templateService, requireWebhookSecrets, mediaStore)
 
 	// Create bot handler
-	botHandler := handlers.NewBotHandler(botService)
+	botHandler := handlers.NewBotHandlerWithEgressPolicy(botService, aiEgressPolicy)
 
 	// Create AI handler
 	aiHandler := handlers.NewAIHandler(
@@ -1529,6 +1543,7 @@ func main() {
 			ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
 			{
 				ai.GET("/providers", aiHandler.ListProviders)
+				ai.POST("/custom-models", botHandler.CustomModels)
 				ai.GET("/providers/:provider/models", aiHandler.GetModels)
 				ai.POST("/complete", aiHandler.Complete)
 				ai.POST("/classify-intent", aiHandler.ClassifyIntent)
@@ -2314,3 +2329,14 @@ func statusEventType(status string) string {
 
 // ListParams alias for database package
 type ListParams = database.ListParams
+
+// buildCustomAIProvider builds the per-bot OpenAI-compatible provider using the
+// deployment's outbound egress policy.
+func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AIProvider {
+	return openai.NewProvider(&openai.ProviderConfig{
+		APIKey:              bot.Config.CustomAPIKey,
+		BaseURL:             bot.Config.CustomBaseURL,
+		CustomEndpoint:      true,
+		AllowLocalEndpoints: allowLocalEndpoints,
+	})
+}
