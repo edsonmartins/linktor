@@ -263,12 +263,29 @@ function CreateBotDialog({
     setModelsLoading(false)
   }
 
+  // Only http(s) endpoints are accepted, as the backend normalizes the URL.
+  const isCustomUrl = (value: string) => {
+    try {
+      const url = new URL(value.trim())
+      return url.protocol === 'http:' || url.protocol === 'https:'
+    } catch {
+      return false
+    }
+  }
+
+  // shortcut: generic error toast, no validation i18n key yet; switch to specific keys when the locale adds them.
+  const showValidationError = () =>
+    toast({ title: tCommon('error'), description: tCommon('error'), variant: 'error' })
+
   // Ver modelos: lista os modelos do endpoint digitado com o token digitado.
   // A resposta atrasada de uma consulta anterior é descartada pelo request id.
   const handleViewModels = async () => {
     const baseUrl = (formData.custom_base_url ?? '').trim()
+    if (!isCustomUrl(baseUrl)) {
+      showValidationError()
+      return
+    }
     const apiKey = formData.custom_api_key ?? ''
-    if (!baseUrl) return
     const requestId = ++modelsRequestRef.current
     setModelsLoading(true)
     try {
@@ -279,9 +296,8 @@ function CreateBotDialog({
       if (requestId !== modelsRequestRef.current) return
       const ids = (data.models ?? []).map((m) => m.id)
       setCustomModels(ids)
-      if (ids.length > 0) {
-        setFormData((prev) => (ids.includes(prev.model) ? prev : { ...prev, model: ids[0] }))
-      }
+      // Keep the selection only while it still belongs to the discovered list.
+      setFormData((prev) => (ids.includes(prev.model) ? prev : { ...prev, model: ids[0] ?? '' }))
     } catch (err) {
       if (requestId !== modelsRequestRef.current) return
       toast({
@@ -315,9 +331,40 @@ function CreateBotDialog({
     },
   })
 
+  // Custom credentials only travel with the custom provider; the hidden
+  // fields stay out of the payload for the built-in providers.
+  const buildCreatePayload = (): CreateBotInput => {
+    const payload: CreateBotInput = {
+      name: formData.name,
+      type: formData.type,
+      provider: formData.provider,
+      model: formData.model.trim(),
+    }
+    if (formData.provider !== 'custom') return payload
+    return {
+      ...payload,
+      custom_model_alias: (formData.custom_model_alias ?? '').trim(),
+      custom_base_url: (formData.custom_base_url ?? '').trim(),
+      custom_api_key: formData.custom_api_key ?? '',
+    }
+  }
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    createMutation.mutate(formData)
+    if (formData.provider === 'custom') {
+      const alias = (formData.custom_model_alias ?? '').trim()
+      const model = formData.model.trim()
+      if (
+        !alias ||
+        !isCustomUrl((formData.custom_base_url ?? '').trim()) ||
+        !model ||
+        !customModels.includes(model)
+      ) {
+        showValidationError()
+        return
+      }
+    }
+    createMutation.mutate(buildCreatePayload())
   }
 
   const availableModels = providerConfigs[formData.provider]?.models || []
