@@ -102,6 +102,10 @@ type BotConfig struct {
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
 	ClearCustomAPIKey bool `json:"-"`
+	// OriginalCustomBaseURL carries the previously stored custom_base_url into
+	// BotRepository.Update so the UPDATE can verify the destination atomically
+	// without duplicating NormalizeBaseURL in SQL.
+	OriginalCustomBaseURL string `json:"-"`
 }
 
 // Bot represents an AI chatbot configuration
