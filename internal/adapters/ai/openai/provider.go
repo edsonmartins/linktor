@@ -20,23 +20,27 @@ type Provider struct {
 
 // ProviderConfig holds configuration for the OpenAI provider
 type ProviderConfig struct {
-	APIKey         string
-	OrgID          string
-	BaseURL        string
-	DefaultModel   string
-	EmbeddingModel string
-	Timeout        time.Duration
-	RateLimit      int
+	APIKey              string
+	OrgID               string
+	BaseURL             string
+	DefaultModel        string
+	EmbeddingModel      string
+	Timeout             time.Duration
+	RateLimit           int
+	CustomEndpoint      bool
+	AllowLocalEndpoints bool
 }
 
 // NewProvider creates a new OpenAI provider
 func NewProvider(config *ProviderConfig) *Provider {
 	clientConfig := &ClientConfig{
-		APIKey:    config.APIKey,
-		OrgID:     config.OrgID,
-		BaseURL:   config.BaseURL,
-		Timeout:   config.Timeout,
-		RateLimit: config.RateLimit,
+		APIKey:              config.APIKey,
+		OrgID:               config.OrgID,
+		BaseURL:             config.BaseURL,
+		Timeout:             config.Timeout,
+		RateLimit:           config.RateLimit,
+		CustomEndpoint:      config.CustomEndpoint,
+		AllowLocalEndpoints: config.AllowLocalEndpoints,
 	}
 
 	defaultModel := config.DefaultModel
