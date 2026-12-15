@@ -387,13 +387,12 @@ func TestBotHandler_Create_CustomRedactsToken(t *testing.T) {
 	handler, botRepo, _ := setupBotTest(t)
 
 	body := CreateBotRequest{
-		Name:             "Custom Bot",
-		Type:             "ai",
-		Provider:         "custom",
-		Model:            "modelo-1",
-		CustomModelAlias: "meu endpoint",
-		CustomBaseURL:    "https://api.exemplo.com/v1/",
-		CustomAPIKey:     "sk-super-secret",
+		Name:          "Custom Bot",
+		Type:          "ai",
+		Provider:      "custom",
+		Model:         "modelo-1",
+		CustomBaseURL: "https://api.exemplo.com/v1/",
+		CustomAPIKey:  "sk-super-secret",
 	}
 
 	w, c := newTestContext(http.MethodPost, "/bots", body)
