@@ -141,6 +141,9 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	bot := *loaded
 	oldRawURL := bot.Config.CustomBaseURL
 	oldToken := bot.Config.CustomAPIKey
+	// OriginalCustomBaseURL carries the pre-edit URL into the repository so the
+	// UPDATE verifies the destination atomically while saving this edit's URL.
+	bot.Config.OriginalCustomBaseURL = oldRawURL
 
 	if input.Name != nil {
 		bot.Name = *input.Name
@@ -593,6 +596,7 @@ func (s *BotServiceImpl) AddEscalationRule(ctx context.Context, botID string, ru
 
 	updated := *bot
 	updated.Config.CustomAPIKey = ""
+	updated.Config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
 	updated.AddEscalationRule(rule)
 	return s.botRepo.Update(ctx, &updated)
 }
@@ -623,6 +627,9 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	if model != nil {
 		bot.Model = *model
 	}
+	// bot.Config = config above replaced the transient field; carry the pre-edit
+	// URL so the repository verifies the destination atomically.
+	bot.Config.OriginalCustomBaseURL = oldRawURL
 	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
@@ -848,8 +855,10 @@ func normalizeCustomConfig(bot *entity.Bot, urlChanged bool) error {
 // explicitly configure a tokenless endpoint. Blank/redacted edits on the same
 // destination preserve the stored token atomically in the repository; when the
 // stored token was non-empty the in-memory marker is set to RedactedSecret so
-// responses remain redacted. Preservation also restores the original stored URL
-// so the repository's atomic URL predicate still matches.
+// responses remain redacted. The saved URL is this edit's own result (canonical
+// when it changed, empty when cleared, untouched otherwise); the pre-edit URL
+// travels separately in OriginalCustomBaseURL for the repository's atomic
+// destination check, so a legacy stored form is never resent as the new value.
 func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, tokenless bool) error {
 	oldBaseURL := normalizedBaseURLOrEmpty(oldRawURL)
 	newBaseURL := normalizedBaseURLOrEmpty(bot.Config.CustomBaseURL)
@@ -870,9 +879,10 @@ func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, token
 		bot.Config.CustomAPIKey = newKey
 		bot.Config.ClearCustomAPIKey = false
 	default:
-		// Preserve: send the original stored URL byte-for-byte so the
-		// repository's atomic URL predicate matches non-canonical legacy forms.
-		bot.Config.CustomBaseURL = oldRawURL
+		// Preserve the stored token. The URL written is this edit's own result
+		// (canonical when it changed, empty when cleared, untouched otherwise);
+		// OriginalCustomBaseURL already carries the pre-edit URL for the
+		// repository's atomic check, so no legacy form is resent here.
 		bot.Config.ClearCustomAPIKey = false
 		if oldToken == "" {
 			bot.Config.CustomAPIKey = ""
