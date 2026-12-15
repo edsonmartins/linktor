@@ -52,9 +52,8 @@ type CreateBotRequest struct {
 	MaxTokens    int     `json:"max_tokens"`
 
 	// Custom provider (provider == "custom")
-	CustomModelAlias string `json:"custom_model_alias"`
-	CustomBaseURL    string `json:"custom_base_url"`
-	CustomAPIKey     string `json:"custom_api_key"`
+	CustomBaseURL string `json:"custom_base_url"`
+	CustomAPIKey  string `json:"custom_api_key"`
 }
 
 // UpdateBotRequest represents an update bot request
@@ -69,8 +68,7 @@ type UpdateBotRequest struct {
 	Provider        *string  `json:"provider"`
 
 	// Custom provider (provider == "custom")
-	CustomModelAlias *string `json:"custom_model_alias"`
-	CustomBaseURL    *string `json:"custom_base_url"`
+	CustomBaseURL *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
@@ -90,7 +88,6 @@ type UpdateBotConfigRequest struct {
 	WorkingHours        *entity.WorkingHours    `json:"working_hours"`
 	KnowledgeBaseID     *string                 `json:"knowledge_base_id"`
 	Model               *string                 `json:"model"`
-	CustomModelAlias    *string                 `json:"custom_model_alias"`
 	CustomBaseURL       *string                 `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
@@ -180,17 +177,16 @@ func (h *BotHandler) Create(c *gin.Context) {
 	}
 
 	input := &service.CreateBotInput{
-		TenantID:         tenantID,
-		Name:             req.Name,
-		Type:             entity.BotType(req.Type),
-		Provider:         entity.AIProviderType(req.Provider),
-		Model:            req.Model,
-		SystemPrompt:     req.SystemPrompt,
-		Temperature:      req.Temperature,
-		MaxTokens:        req.MaxTokens,
-		CustomModelAlias: req.CustomModelAlias,
-		CustomBaseURL:    req.CustomBaseURL,
-		CustomAPIKey:     req.CustomAPIKey,
+		TenantID:      tenantID,
+		Name:          req.Name,
+		Type:          entity.BotType(req.Type),
+		Provider:      entity.AIProviderType(req.Provider),
+		Model:         req.Model,
+		SystemPrompt:  req.SystemPrompt,
+		Temperature:   req.Temperature,
+		MaxTokens:     req.MaxTokens,
+		CustomBaseURL: req.CustomBaseURL,
+		CustomAPIKey:  req.CustomAPIKey,
 	}
 
 	bot, err := h.botService.Create(c.Request.Context(), input)
@@ -268,17 +264,16 @@ func (h *BotHandler) Update(c *gin.Context) {
 	}
 
 	input := &service.UpdateBotInput{
-		Name:             req.Name,
-		Model:            req.Model,
-		SystemPrompt:     req.SystemPrompt,
-		Temperature:      req.Temperature,
-		MaxTokens:        req.MaxTokens,
-		WelcomeMessage:   req.WelcomeMessage,
-		FallbackMessage:  req.FallbackMessage,
-		CustomModelAlias: req.CustomModelAlias,
-		CustomBaseURL:    req.CustomBaseURL,
-		CustomAPIKey:     req.CustomAPIKey,
-		Tokenless:        req.Tokenless,
+		Name:            req.Name,
+		Model:           req.Model,
+		SystemPrompt:    req.SystemPrompt,
+		Temperature:     req.Temperature,
+		MaxTokens:       req.MaxTokens,
+		WelcomeMessage:  req.WelcomeMessage,
+		FallbackMessage: req.FallbackMessage,
+		CustomBaseURL:   req.CustomBaseURL,
+		CustomAPIKey:    req.CustomAPIKey,
+		Tokenless:       req.Tokenless,
 	}
 	if req.Provider != nil {
 		provider := entity.AIProviderType(*req.Provider)
@@ -557,9 +552,6 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	}
 	if req.Model != nil {
 		model = req.Model
-	}
-	if req.CustomModelAlias != nil {
-		config.CustomModelAlias = *req.CustomModelAlias
 	}
 	if req.CustomBaseURL != nil {
 		config.CustomBaseURL = *req.CustomBaseURL
