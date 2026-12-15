@@ -823,10 +823,11 @@ func normalizedBaseURLOrEmpty(raw string) string {
 	return normalized
 }
 
-// normalizeCustomConfig validates and canonicalizes the custom base URL so
-// stored URLs and destination comparisons always use the same form.
+// normalizeCustomConfig validates and canonicalizes the custom base URL whenever
+// set, regardless of provider, so a later switch to custom compares against an
+// already-normalized stored URL and preserves the token on equivalent URLs.
 func normalizeCustomConfig(bot *entity.Bot) error {
-	if bot.Provider != entity.AIProviderCustom || bot.Config.CustomBaseURL == "" {
+	if bot.Config.CustomBaseURL == "" {
 		return nil
 	}
 	normalized, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
