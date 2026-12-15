@@ -18,8 +18,9 @@ import (
 
 // mockBotRepository is an inline mock for BotRepository
 type mockBotRepository struct {
-	Bots        map[string]*entity.Bot
-	ReturnError error
+	Bots           map[string]*entity.Bot
+	ReturnError    error
+	LastListParams *repository.ListParams
 }
 
 func newMockBotRepository() *mockBotRepository {
@@ -48,6 +49,7 @@ func (m *mockBotRepository) FindByID(ctx context.Context, id string) (*entity.Bo
 }
 
 func (m *mockBotRepository) FindByTenant(ctx context.Context, tenantID string, params *repository.ListParams) ([]*entity.Bot, int64, error) {
+	m.LastListParams = params
 	if m.ReturnError != nil {
 		return nil, 0, m.ReturnError
 	}
@@ -501,4 +503,30 @@ func TestBotHandler_AssignChannel_InvalidBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, resp.Success)
 	assert.Equal(t, "VALIDATION_ERROR", resp.Error.Code)
+}
+
+func TestBotHandler_List_StatusFilter(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=active"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "active", botRepo.LastListParams.Status)
+}
+
+func TestBotHandler_List_InvalidStatus(t *testing.T) {
+	handler, _, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=bogus"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
