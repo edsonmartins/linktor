@@ -103,7 +103,16 @@ const normalizeBaseUrl = (value: string): string => {
   const authority = slash === -1 ? rest : rest.slice(0, slash)
   if (!authority || authority.includes('@')) return ''
   const rawPath = slash === -1 ? '' : rest.slice(slash)
-  if (rawPath.split('/').includes('..')) return ''
+  // The backend inspects the DECODED path for '..', so decode percent-encoding
+  // before splitting: `%2e%2e` — and `%2F`, which decodes to a separator — must be
+  // rejected here, before new URL would normalize the segment away.
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(rawPath)
+  } catch {
+    return ''
+  }
+  if (decodedPath.split('/').includes('..')) return ''
   let url: URL
   try {
     url = new URL(raw)
@@ -338,7 +347,11 @@ export default function BotDetailPage() {
       if (alias && alias !== bot.config?.custom_model_alias) {
         botPayload.custom_model_alias = alias
       }
-      if (baseUrl && baseUrl !== bot.config?.custom_base_url) {
+      // Compare against the saved URL normalized the same way: a host-case or
+      // trailing-slash edit is the same destination, so don't resend custom_base_url
+      // (the backend keeps the saved form; resending the lowercased form would look
+      // like a URL change and demand a new token). Only send when it truly changes.
+      if (baseUrl && baseUrl !== savedCustomBaseUrl) {
         botPayload.custom_base_url = baseUrl
       }
       if (customTokenless) {
