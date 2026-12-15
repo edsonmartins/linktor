@@ -10,7 +10,6 @@ import (
 
 func TestBot_MarshalJSON_RedactsCustomAPIKey(t *testing.T) {
 	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderCustom, "modelo-1")
-	bot.Config.CustomModelAlias = "meu endpoint"
 	bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
 	bot.Config.CustomAPIKey = "sk-super-secret"
 
@@ -33,10 +32,10 @@ func TestBot_MarshalJSON_RedactsCustomAPIKey(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(raw, &got))
 
-			// The token never leaks; non-secret custom fields stay readable.
+			// The token never leaks; the removed alias key never comes back.
 			assert.NotContains(t, string(raw), "sk-super-secret")
 			assert.Equal(t, RedactedSecret, got.Config["custom_api_key"])
-			assert.Equal(t, "meu endpoint", got.Config["custom_model_alias"])
+			assert.NotContains(t, string(raw), "custom_model_alias")
 			assert.Equal(t, "https://api.exemplo.com/v1", got.Config["custom_base_url"])
 		})
 	}
