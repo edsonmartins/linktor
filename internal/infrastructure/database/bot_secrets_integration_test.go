@@ -4,7 +4,10 @@ package database
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/application/service"
@@ -105,23 +108,89 @@ func TestBotRepository_UpdatePreservesRotatedTokenAtomically(t *testing.T) {
 	bot := newCustomBotForIntegration(tenantID, "sk-old")
 	require.NoError(t, repo.Create(ctx, bot))
 
-	// Stale editor loads the bot before a concurrent rotation.
+	// Stale editor loads the bot before the rotation commits.
 	stale, err := repo.FindByID(ctx, bot.ID)
 	require.NoError(t, err)
 	require.Equal(t, "sk-old", stale.Config.CustomAPIKey)
 
 	rotatedCipher, err := enc.EncryptPlaintext("sk-rotated")
 	require.NoError(t, err)
-	_, err = db.Pool.Exec(ctx,
-		`UPDATE bots SET config = jsonb_set(config, '{custom_api_key}', to_jsonb($2::text), true) WHERE id = $1`,
-		bot.ID, rotatedCipher)
+
+	// Rotação segura o lock da linha numa transação não commitada enquanto o
+	// update concorrente tenta gravar: a preservação só é atômica se o UPDATE
+	// reavaliar a linha após o lock ser liberado.
+	conn, err := db.Pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer conn.Release()
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx,
+		`UPDATE bots SET config = jsonb_set(config, '{custom_api_key}', to_jsonb($1::text), true) WHERE id = $2`,
+		rotatedCipher, bot.ID)
 	require.NoError(t, err)
 
 	// Blank edit (PUT /config): incoming key empty must preserve the ciphertext
 	// present in the row at write time, not the stale value read earlier.
-	stale.Name = "renamed"
-	stale.Config.CustomAPIKey = ""
-	require.NoError(t, repo.Update(ctx, stale))
+	updateErr := make(chan error, 1)
+	go func() {
+		stale.Name = "renamed"
+		stale.Config.CustomAPIKey = ""
+		updateErr <- repo.Update(ctx, stale)
+	}()
+
+	blocked := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiting int
+		require.NoError(t, db.Pool.QueryRow(ctx,
+			`SELECT count(*) FROM pg_stat_activity
+			  WHERE wait_event_type = 'Lock' AND datname = current_database()
+			    AND pid <> pg_backend_pid()`).Scan(&waiting))
+		if waiting > 0 {
+			blocked = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !blocked {
+		// Diagnóstico: capturar estado de locks/atividade antes do rollback.
+		var diag strings.Builder
+		if rows, rerr := db.Pool.Query(ctx,
+			`SELECT locktype, COALESCE(relation::regclass::text, '-'), mode, granted FROM pg_locks WHERE NOT granted`); rerr == nil {
+			for rows.Next() {
+				var lt, rel, mode string
+				var granted bool
+				_ = rows.Scan(&lt, &rel, &mode, &granted)
+				fmt.Fprintf(&diag, "lock[%s rel=%s mode=%s granted=%v] ", lt, rel, mode, granted)
+			}
+			rows.Close()
+		}
+		if rows, rerr := db.Pool.Query(ctx,
+			`SELECT state, COALESCE(wait_event_type, '-'), COALESCE(wait_event, '-'), left(query, 70) FROM pg_stat_activity WHERE datname = current_database()`); rerr == nil {
+			for rows.Next() {
+				var st, wet, we, q string
+				_ = rows.Scan(&st, &wet, &we, &q)
+				fmt.Fprintf(&diag, "| act[state=%s wait=%s/%s q=%q] ", st, wet, we, q)
+			}
+			rows.Close()
+		}
+		_ = tx.Rollback(ctx)
+		select {
+		case err := <-updateErr:
+			t.Fatalf("repo.Update não bloqueou no lock (update terminou antes do commit: %v); diag: %s", err, diag.String())
+		default:
+			t.Fatalf("repo.Update não ficou bloqueado aguardando o lock da linha durante a rotação; diag: %s", diag.String())
+		}
+	}
+
+	require.NoError(t, tx.Commit(ctx))
+	select {
+	case err := <-updateErr:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("repo.Update não terminou após o commit da rotação")
+	}
 
 	var stored string
 	require.NoError(t, db.Pool.QueryRow(ctx,
@@ -182,6 +251,8 @@ func TestBotRepository_FindByTenantSurvivesUndecryptableToken(t *testing.T) {
 		tokens[b.ID] = b.Config.CustomAPIKey
 	}
 	assert.Equal(t, "sk-ok", tokens[valid.ID])
+	_, okBroken := tokens[broken.ID]
+	assert.True(t, okBroken, "bot corrompido deve permanecer na listagem com token vazio")
 	assert.Empty(t, tokens[broken.ID])
 }
 
@@ -213,13 +284,15 @@ func TestBotService_UpdateConfig_PreservesTokenOnEmptyAndRedacted(t *testing.T) 
 	assert.Equal(t, "sk-config-stored", loaded.Config.CustomAPIKey)
 	assert.Equal(t, "updated prompt", loaded.Config.SystemPrompt)
 
-	// Redacted token also preserves.
+	// Redacted token also preserves; a non-secret field change persists with it.
 	cfg = loaded.Config
 	cfg.CustomAPIKey = entity.RedactedSecret
+	cfg.CustomModelAlias = "alias-redigido"
 	require.NoError(t, svc.UpdateConfigForTenant(ctx, tenantID, bot.ID, cfg, nil))
 	loaded, err = repo.FindByID(ctx, bot.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "sk-config-stored", loaded.Config.CustomAPIKey)
+	assert.Equal(t, "alias-redigido", loaded.Config.CustomModelAlias)
 
 	// Tokenless clears the persisted key.
 	cfg = loaded.Config
