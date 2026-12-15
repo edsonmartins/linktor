@@ -603,7 +603,9 @@ func (s *BotServiceImpl) AddEscalationRule(ctx context.Context, botID string, ru
 
 // UpdateConfig updates bot configuration. model, when non-nil, replaces the
 // bot's model. The incoming config must not carry the stored token on a blank
-// edit: empty/redacted keeps the stored value atomically in the repository.
+// edit: empty/redacted keeps the stored value atomically in the repository. A
+// non-empty OriginalCustomBaseURL (the URL the caller loaded) must match the
+// stored destination or the update is rejected with a conflict.
 func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config entity.BotConfig, model *string) error {
 	loaded, err := s.botRepo.FindByID(ctx, botID)
 	if err != nil {
@@ -612,6 +614,14 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	bot := *loaded
 	oldRawURL := bot.Config.CustomBaseURL
 	oldToken := bot.Config.CustomAPIKey
+
+	// The caller hands the URL it loaded in OriginalCustomBaseURL (a snapshot,
+	// not the incoming CustomBaseURL, which may be blank). When it differs from
+	// the freshly loaded destination the edit is stale: reject before writing,
+	// with the same conflict semantics as the repository's atomic guard.
+	if config.OriginalCustomBaseURL != "" && config.OriginalCustomBaseURL != oldRawURL {
+		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
 
 	newKey := ""
 	if config.CustomAPIKey != "" && config.CustomAPIKey != entity.RedactedSecret {
