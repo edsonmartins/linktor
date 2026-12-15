@@ -61,6 +61,32 @@ func TestEncryptIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestEncryptPlaintextEncryptsValuesWithEncPrefix(t *testing.T) {
+	e := newTestEncryptor(t)
+
+	// A caller-supplied credential that happens to start with enc:v1: must be
+	// treated as plaintext and encrypted for real.
+	plaintext := "enc:v1:not-a-ciphertext"
+	ciphertext, err := e.EncryptPlaintext(plaintext)
+	if err != nil {
+		t.Fatalf("EncryptPlaintext: %v", err)
+	}
+	if !IsEncrypted(ciphertext) {
+		t.Fatalf("expected enc prefix, got %q", ciphertext)
+	}
+	if ciphertext == plaintext {
+		t.Fatal("EncryptPlaintext must encrypt even when plaintext carries the enc prefix")
+	}
+
+	got, err := e.Decrypt(ciphertext)
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if got != plaintext {
+		t.Fatalf("round trip mismatch: got %q want %q", got, plaintext)
+	}
+}
+
 func TestDecryptPlaintextPassthrough(t *testing.T) {
 	e := newTestEncryptor(t)
 	// Values written before encryption was enabled have no prefix.
