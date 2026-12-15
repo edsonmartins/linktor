@@ -25,9 +25,9 @@ func (r realHTTPBotRepo) FindByID(context.Context, string) (*entity.Bot, error) 
 
 func TestCustomProviderFactory_RealHTTP(t *testing.T) {
 	const model = "modelo-1"
-	var gotAuth string
+	headersCh := make(chan http.Header, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
+		headersCh <- r.Header.Clone()
 		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
 		var request struct{ Model string `json:"model"` }
 		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
@@ -69,11 +69,14 @@ func TestCustomProviderFactory_RealHTTP(t *testing.T) {
 	resp, err := svc.TestBot(context.Background(), bot.ID, "hi")
 	require.NoError(t, err)
 	assert.Equal(t, "ok", resp.Content)
-	assert.Equal(t, "Bearer sk-real", gotAuth)
+	h := <-headersCh
+	assert.Equal(t, "Bearer sk-real", h.Get("Authorization"))
 
 	// Without a token the real HTTP request omits Authorization.
 	bot.Config.CustomAPIKey = ""
 	_, err = svc.TestBot(context.Background(), bot.ID, "hi")
 	require.NoError(t, err)
-	assert.Empty(t, gotAuth)
+	h = <-headersCh
+	_, ok := h["Authorization"]
+	require.False(t, ok)
 }
