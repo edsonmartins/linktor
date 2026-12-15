@@ -300,11 +300,17 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	return nil
 }
 
+// maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
+// bodies are rejected before the scan allocates per-object frame state.
+const maxCustomScanDepth = 128
+
 // checkCustomResponse scans the raw JSON token stream of a custom response:
 // every string value is checked against the credential and duplicate keys in
 // the same object are rejected, so duplicate keys cannot hide a credential
 // from the final struct decode. Field names are keys, never values, so they
 // are never checked; any response shape works (chat, embeddings, custom).
+// UseNumber keeps out-of-range numeric literals from failing the scan, and
+// nesting beyond maxCustomScanDepth is rejected before allocation.
 func checkCustomResponse(respBody []byte, apiKey string) error {
 	type frame struct {
 		object    bool
@@ -313,6 +319,7 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 	}
 	var stack []frame
 	dec := json.NewDecoder(bytes.NewReader(respBody))
+	dec.UseNumber()
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -325,13 +332,20 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 		case json.Delim:
 			switch t {
 			case '{':
+				if len(stack) >= maxCustomScanDepth {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
 				stack = append(stack, frame{object: true, keys: map[string]bool{}, expectKey: true})
 			case '[':
+				if len(stack) >= maxCustomScanDepth {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
 				stack = append(stack, frame{})
 			case '}', ']':
 				if len(stack) == 0 {
 					return fmt.Errorf("invalid custom OpenAI response")
 				}
+				stack[len(stack)-1] = frame{} // release per-object state before dropping the frame
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 && stack[len(stack)-1].object {
 					stack[len(stack)-1].expectKey = true
