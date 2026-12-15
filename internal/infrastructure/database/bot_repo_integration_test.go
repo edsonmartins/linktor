@@ -102,8 +102,11 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list page 1: %v", err)
 	}
-	if len(first) != 1 || first[0].ID != botA.ID || totalP1 != 2 {
-		t.Fatalf("page 1 = %d bots (id %s), total %d; want 1 e %s", len(first), first[0].ID, totalP1, botA.ID)
+	if len(first) != 1 || totalP1 != 2 {
+		t.Fatalf("page 1 = %d bots, total %d; want 1 e 2", len(first), totalP1)
+	}
+	if len(first) > 0 && first[0].ID != botA.ID {
+		t.Fatalf("page 1 id = %s, want %s", first[0].ID, botA.ID)
 	}
 	second, totalP2, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 2, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",
@@ -111,7 +114,10 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list page 2: %v", err)
 	}
-	if len(second) != 1 || second[0].ID != botB.ID || totalP2 != 2 {
-		t.Fatalf("page 2 = %d bots (id %s), total %d; want 1 e %s", len(second), second[0].ID, totalP2, botB.ID)
+	if len(second) != 1 || totalP2 != 2 {
+		t.Fatalf("page 2 = %d bots, total %d; want 1 e 2", len(second), totalP2)
+	}
+	if len(second) > 0 && second[0].ID != botB.ID {
+		t.Fatalf("page 2 id = %s, want %s", second[0].ID, botB.ID)
 	}
 }

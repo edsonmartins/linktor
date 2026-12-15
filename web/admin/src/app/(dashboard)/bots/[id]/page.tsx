@@ -161,6 +161,7 @@ export default function BotDetailPage() {
     mutationFn: (data: Partial<BotConfig>) => api.put(`/bots/${botId}/config`, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
       setHasChanges(false)
     },
   })
