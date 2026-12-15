@@ -66,3 +66,22 @@ func TestBot_MarshalJSON_ClearFlagNotSerialized(t *testing.T) {
 	assert.NotContains(t, string(raw), "clear_custom_api_key")
 	assert.NotContains(t, string(raw), "custom_api_key_unavailable")
 }
+
+func TestBot_UnmarshalJSON_LegacyAliasKeyIgnoredAndAbsentFromResponse(t *testing.T) {
+	legacy := `{"tenant_id":"tenant1","name":"Bot","type":"ai","provider":"custom","model":"modelo-1",` +
+		`"config":{"system_prompt":"oi","custom_model_alias":"meu endpoint","custom_base_url":"https://api.exemplo.com/v1","custom_api_key":"sk-super-secret"}}`
+	var bot Bot
+	require.NoError(t, json.Unmarshal([]byte(legacy), &bot))
+
+	// Reading legacy JSON ignores the unknown alias key and keeps the rest.
+	assert.Equal(t, "oi", bot.Config.SystemPrompt)
+	assert.Equal(t, "https://api.exemplo.com/v1", bot.Config.CustomBaseURL)
+	assert.Equal(t, "sk-super-secret", bot.Config.CustomAPIKey)
+
+	raw, err := json.Marshal(bot)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "custom_base_url")
+	assert.NotContains(t, string(raw), "custom_model_alias")
+	assert.NotContains(t, string(raw), "meu endpoint")
+	assert.NotContains(t, string(raw), "sk-super-secret")
+}
