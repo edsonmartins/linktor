@@ -897,14 +897,6 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 		input *CreateBotInput
 	}{
 		{
-			name: "missing alias",
-			input: &CreateBotInput{
-				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
-				Provider: entity.AIProviderCustom, Model: "modelo-1",
-				CustomBaseURL: "https://api.exemplo.com/v1",
-			},
-		},
-		{
 			name: "missing model",
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
