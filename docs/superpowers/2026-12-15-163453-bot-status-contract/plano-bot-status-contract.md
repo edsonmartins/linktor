@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Alinhar a UI de bots ao contrato real do backend (`status`) e adicionar filtro `?status=` paginado no `GET /bots`, fazendo badge, ação Ativar/Desativar e o widget do Dashboard refletirem o estado real.
+**Goal:** Alinhar a UI de bots ao contrato real do backend (`status`) e adicionar filtro `?status=` paginado no `GET /bots`, fazendo badge, ação Ativar/Desativar e o contador de bots ativos do Dashboard refletirem o estado real.
 
 **Architecture:** Verdade única = `Bot.status` (`active|inactive|training`). Backend ganha filtro opcional validado no handler e `AND status = $n` no repositório; frontend troca as leituras de `is_active` (campo inexistente) por derivação de `status`. Flows/`is_active` de banco ficam intactos.
 
@@ -20,7 +20,7 @@
 
 ## Setup (controller, antes de dispatchar qualquer task de frontend)
 
-- `npm ci` em `web/admin` é OPCIONAL (só para `tsc` local); o gate autoritativo de tipos/compilação do frontend é `docker compose build admin` (o `next build` do Compose roda o TypeScript). node_modules é pré-requisito gitignored; NÃO é passo de task.
+- `npm ci` em `web/admin` é OPCIONAL (só para `tsc` local); o gate autoritativo de tipos/compilação do frontend é o build do `admin` no Compose, que roda o `next build` com TypeScript (ver item 3 da Verificação final). node_modules é pré-requisito gitignored; NÃO é passo de task.
 - Toda verificação de tipos usa `npx tsc --noEmit --incremental false` (o tsconfig habilita incremental; `--noEmit` sozinho ainda escreveria `.tsbuildinfo` no worktree compartilhado).
 
 ## Status de implementação (atualizado em 2026-12-15)
@@ -277,15 +277,15 @@ func (r *BotRepository) FindByTenant(ctx context.Context, tenantID string, param
 **Files:**
 - Modify: `internal/api/handlers/bot_test.go` (mock `mockBotRepository` + novos testes)
 
-**Verify:** `go test ./internal/api/handlers/ -run 'TestBotHandler_List' -v` — os dois testes novos FAILAM (handler ainda ignora `status`); os existentes `TestBotHandler_List*` passam.
+**Verify:** `go test ./internal/api/handlers/ -run 'TestBotHandler_List' -v` — os quatro testes novos FAILAM (handler ainda ignora `status`); os existentes `TestBotHandler_List*` passam.
 
 **Commit (controller only):** apenas `bot_test.go`.
 
 **Interfaces:**
 - Consumes: `repository.ListParams.Status` (Task 1).
-- Produces: `TestBotHandler_List_StatusFilter` e `TestBotHandler_List_InvalidStatus` — o Task 9 deve fazê-los passar.
+- Produces: `TestBotHandler_List_StatusFilter`, `TestBotHandler_List_InvalidStatus`, `TestBotHandler_List_StatusFilterTraining` e `TestBotHandler_List_EmptyStatusEqualsUnfiltered` — o Task 9 deve fazê-los passar.
 
-- [ ] **Step 1:** no mock, capturar os params recebidos:
+- [ ] **Step 1:** no mock, capturar os params recebidos e aplicar o filtro no loop:
 
 ```go
 type mockBotRepository struct {
@@ -295,9 +295,11 @@ type mockBotRepository struct {
 }
 ```
 
-e em `FindByTenant`, antes do loop: `m.LastListParams = params`.
+e em `FindByTenant`: `m.LastListParams = params` antes do loop; no loop, condição
+`if b.TenantID == tenantID && (params.Status == "" || string(b.Status) == params.Status)`.
 
-- [ ] **Step 2:** adicionar os testes:
+- [ ] **Step 2:** adicionar os testes (incluindo `status=training` retornando só o
+bot em treinamento e `status=` retornando o mesmo conjunto de sem filtro):
 
 ```go
 func TestBotHandler_List_StatusFilter(t *testing.T) {
@@ -324,6 +326,72 @@ func TestBotHandler_List_InvalidStatus(t *testing.T) {
 	handler.List(c)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestBotHandler_List_StatusFilterTraining(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	botRepo.Bots["bot-active"] = &entity.Bot{ID: "bot-active", TenantID: "tenant-1", Status: entity.BotStatusActive}
+	botRepo.Bots["bot-inactive"] = &entity.Bot{ID: "bot-inactive", TenantID: "tenant-1", Status: entity.BotStatusInactive}
+	botRepo.Bots["bot-training"] = &entity.Bot{ID: "bot-training", TenantID: "tenant-1", Status: entity.BotStatusTraining}
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=training"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "training", botRepo.LastListParams.Status)
+
+	var rawResp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+	dataList, ok := rawResp["data"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, dataList, 1)
+	assert.Equal(t, "bot-training", dataList[0].(map[string]interface{})["id"])
+}
+
+func TestBotHandler_List_EmptyStatusEqualsUnfiltered(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	for id, status := range map[string]entity.BotStatus{
+		"bot-1": entity.BotStatusActive,
+		"bot-2": entity.BotStatusInactive,
+		"bot-3": entity.BotStatusTraining,
+	} {
+		botRepo.Bots[id] = &entity.Bot{ID: id, TenantID: "tenant-1", Status: status}
+	}
+
+	idsFrom := func(rawQuery string) []string {
+		w, c := newTestContext(http.MethodGet, "/bots", nil)
+		c.Set("tenant_id", "tenant-1")
+		c.Request.URL.RawQuery = rawQuery
+		handler.List(c)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var rawResp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+		ids := make([]string, 0, len(rawResp.Data))
+		for _, bot := range rawResp.Data {
+			ids = append(ids, bot.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	unfiltered := idsFrom("page=1&page_size=20")
+	emptyStatus := idsFrom("page=1&page_size=20&status=")
+
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "", botRepo.LastListParams.Status)
+	assert.Equal(t, unfiltered, emptyStatus)
+	assert.Len(t, emptyStatus, 3)
 }
 ```
 
@@ -394,7 +462,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	activeA := newBot("a-active-"+suffix, entity.BotStatusActive)
 	activeB := newBot("b-active-"+suffix, entity.BotStatusActive)
 	inactive := newBot("c-inactive-"+suffix, entity.BotStatusInactive)
-	newBot("d-training-"+suffix, entity.BotStatusTraining)
+	training := newBot("d-training-"+suffix, entity.BotStatusTraining)
 
 	// status=active: só ativos (inactive e training ficam de fora).
 	bots, total, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
@@ -423,15 +491,42 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		t.Fatalf("inactive list = %+v, total %d; want only %s", bots, total, inactive.ID)
 	}
 
+	// status=training: só o bot em treinamento.
+	bots, total, err = repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "training",
+	})
+	if err != nil {
+		t.Fatalf("list training: %v", err)
+	}
+	if total != 1 || len(bots) != 1 || bots[0].ID != training.ID || bots[0].Status != entity.BotStatusTraining {
+		t.Fatalf("training list = %+v, total %d; want only %s", bots, total, training.ID)
+	}
+
 	// Sem filtro: total conta todos (2 active + inactive + training).
-	_, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
-		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc",
+	allBots, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "name", SortDir: "asc",
 	})
 	if err != nil {
 		t.Fatalf("list all: %v", err)
 	}
-	if totalAll != 4 {
+	if totalAll != 4 || len(allBots) != 4 {
 		t.Fatalf("unfiltered total = %d, want 4", totalAll)
+	}
+
+	// status= vazio: mesmo conjunto da consulta sem filtro.
+	emptyBots, totalEmpty, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "name", SortDir: "asc", Status: "",
+	})
+	if err != nil {
+		t.Fatalf("list empty status: %v", err)
+	}
+	if totalEmpty != totalAll || len(emptyBots) != len(allBots) {
+		t.Fatalf("empty status total = %d (%d bots), want %d (%d bots)", totalEmpty, len(emptyBots), totalAll, len(allBots))
+	}
+	for i := range allBots {
+		if emptyBots[i].ID != allBots[i].ID {
+			t.Fatalf("empty status id[%d] = %s, want %s", i, emptyBots[i].ID, allBots[i].ID)
+		}
 	}
 
 	// Paginação do filtro: page_size=1, offset não-zero (Page=2), ordenação
@@ -516,24 +611,45 @@ func validBotStatus(s string) bool {
 ## Verificação final (controller, após todos os tasks commitados)
 
 1. `go test ./internal/api/handlers/ ./internal/domain/repository/ ./internal/infrastructure/database/` — unit sem tag passam.
-2. `go test -tags integration ./internal/infrastructure/database/ -run TestBotRepository_FindByTenant_StatusFilter -v` — PASS.
-3. Gate de tipos/compilação do frontend: `docker compose -p linktor -f docker-compose.yml -f docker-compose.override.yml build admin` limpo (o `next build` do Compose roda o TypeScript com os build args corretos e é o gate autoritativo). O `npx tsc --noEmit --incremental false` no host é opcional e exige o `npm ci` local.
-4. **API live autenticada** (stack do compose; API em `http://localhost:8081`, login demo `admin@demo.com`/`admin123`; `/bots` fica sob `protected`, então sem token responde `401`):
+2. `go test -tags integration ./internal/infrastructure/database/ -run TestBotRepository_FindByTenant_StatusFilter -v` — PASS (se `localhost` resolver para IPv6 sem listener, rodar com `LINKTOR_DATABASE_HOST=127.0.0.1`).
+3. Gate de tipos/compilação do frontend e stack na revisão da worktree: rodar da raiz da worktree (`E:/projetos/linktor/.worktrees/fix/bot-status-contract`) para que o build use este checkout e os containers em execução sejam recriados com as imagens novas. Se depender do log de um seed anterior, capture a senha pelo item 4 antes de recriar o backend:
+
+```bash
+docker compose -p linktor -f docker-compose.yml -f docker-compose.override.yml \
+  up -d --build --force-recreate backend admin
+docker compose -p linktor -f docker-compose.yml -f docker-compose.override.yml ps
+```
+
+   `--build` roda o `next build` do admin (gate autoritativo de TypeScript, com os build args do Compose) e o build Go do backend sobre o contexto da worktree; `--force-recreate` garante que `linktor-backend` e `linktor-admin` em execução usam as imagens recém-construídas. Aguardar `linktor-backend` healthy antes de prosseguir. O `npx tsc --noEmit --incremental false` no host é opcional e exige o `npm ci` local.
+4. **Credencial do ambiente de teste** (`admin@demo.com`): use em `ADMIN_PASS` o valor de `SEED_ADMIN_PASSWORD` usado no primeiro seed. O seed não roda novamente se já houver usuários; o valor atual no `.env`/ambiente do Compose só serve se corresponder ao usado no primeiro seed. Se a variável estava vazia, a senha foi gerada aleatoriamente. Se o log do primeiro seed ainda estiver disponível, extraia a senha do campo JSON `msg`:
+
+```bash
+ADMIN_PASS=$(docker compose -p linktor -f docker-compose.yml -f docker-compose.override.yml \
+  logs --no-color --no-log-prefix backend |
+  jq -Rr 'fromjson? | .msg | strings | select(startswith("  Password (shown once): ")) | ltrimstr("  Password (shown once): ")' |
+  tail -n 1)
+```
+
+   Sem a credencial original nem o log do primeiro seed, não prossiga no stack existente nem remova volumes. Faça a verificação em uma instância descartável (por exemplo, uma VM com daemon Docker próprio e volumes novos): defina `SEED_ADMIN_PASSWORD` com uma senha de teste antes da primeira subida e execute os itens 3 a 6 nela. A worktree não isola o projeto `linktor`, e trocar só `-p` no mesmo daemon não isola os nomes fixos dos containers.
+5. **API live autenticada** (stack do compose; API em `http://localhost:8081`; `/bots` fica sob `protected`, então sem token responde `401`):
    - Login primeiro e capturar o token do envelope `{success, data:{access_token}}`:
 
 ```bash
 API=http://localhost:8081/api/v1
 curl -s -o /dev/null -w '%{http_code}\n' "$API/bots"    # 401 sem token
+LOGIN_BODY=$(jq -n --arg password "$ADMIN_PASS" '{email:"admin@demo.com", password:$password}')
 TOKEN=$(curl -s -X POST "$API/auth/login" -H 'Content-Type: application/json' \
-  -d '{"email":"admin@demo.com","password":"admin123"}' | jq -r '.data.access_token')
+  -d "$LOGIN_BODY" | jq -r '.data.access_token')
 AUTH="Authorization: Bearer $TOKEN"
 ```
 
    - Status inválido: `curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/bots?status=abc"` → `400`; corpo com `.success == false` e `.error.code == "VALIDATION_ERROR"`.
    - `GET "$API/bots?status=active&page=1&page_size=20"` com `-H "$AUTH"` → `200`; assert nas linhas E na paginação: `jq -e '.data | all(.status == "active")'`, `jq -e '.pagination | has("total") and has("page") and has("page_size") and has("pages")'`, `.pagination.page == 1`, `.pagination.page_size == 20`, `.pagination.total == (.data | length)` (quando total ≤ 20).
    - `GET "$API/bots?status=inactive&page=1&page_size=20"` → `jq -e '.data | all(.status == "inactive")'` e os quatro campos de `.pagination` presentes; total sem filtro (`GET "$API/bots"`) `>=` total filtrado de `active` e de `inactive`.
-   - Paginação filtrada: `GET "$API/bots?status=active&sort_by=name&sort_dir=asc&page=1&page_size=1"` e `page=2` → mesmo `.pagination.total` (`pages == total` com `page_size=1`), cada página com `(.data | length) <= 1`; se `total > 1`, a página 2 traz id diferente da página 1. Fixtures: garantir no stack pelo menos 2 bots `active`, 1 `inactive` e 1 `training` (criar via UI/API; ajustar o training com `UPDATE bots SET status='training' WHERE id='<bot-id>' AND tenant_id='<tenant-id>'` no Postgres do compose, exigindo exatamente 1 linha afetada — 0 linha indica fixture errada); confirmar que `training`/`inactive` nunca aparecem em `?status=active` e contam no total sem filtro.
-5. **agent-browser no stack real** — login em `http://localhost:3000` com `admin@demo.com`/`admin123`; critérios de aceite 1-4 da spec:
+   - `GET "$API/bots?status=training&page=1&page_size=100"` → `200`; `jq -e '.data | all(.status == "training")'`, os quatro campos de `.pagination` presentes, `(.data | length) >= 1` e o id do bot `training` da fixture presente em `.data[].id`.
+   - `GET "$API/bots?status=&page=1&page_size=100"` → `200`; `.pagination.total` e o conjunto `jq -S '[.data[].id] | sort'` iguais aos de `GET "$API/bots?page=1&page_size=100"` (ausência de filtro).
+   - Paginação filtrada: `GET "$API/bots?status=active&sort_by=name&sort_dir=asc&page=1&page_size=1"` e `page=2` → mesmo `.pagination.total` (`pages == total` com `page_size=1`), cada página com `(.data | length) <= 1`; se `total > 1`, a página 2 traz id diferente da página 1. Fixtures: garantir no stack pelo menos 2 bots `active`, 1 `inactive` e 1 `training` (criar via UI/API; ajustar o training com `UPDATE bots SET status='training' WHERE id='<bot-id>' AND tenant_id='<tenant-id>'` no Postgres do compose, exigindo exatamente 1 linha afetada — 0 linha indica fixture errada); confirmar que `training`/`inactive` nunca aparecem em `?status=active` e contam no total sem filtro (`?status=`).
+6. **agent-browser no stack real** — login em `http://localhost:3000` com `admin@demo.com` e `$ADMIN_PASS` (obtida no item 4); critérios de aceite 1-4 da spec:
    - Lista `/bots`: bot `active` → badge "Active"/"Ativo" e menu "Deactivate"/"Desativar"; bot `inactive` e bot `training` → badge "Inactive"/"Inativo" (secundário) e menu "Activate"/"Ativar" — `training` conta como não-ativo em todos os pontos da UI.
    - Detalhe `/bots/<id>`: bot `active` → badge "Active" e botão "Deactivate"; bot `inactive` ou `training` → badge "Inactive" e botão "Activate".
    - Ativar no detalhe (bot `inactive`/`training`) com cache já primado: antes de mutar, abrir `/bots` e `/dashboard` na mesma sessão (carga fresca); no detalhe, ativar e aguardar o refetch (badge "Active"/botão "Deactivate"); voltar a `/bots` e `/dashboard` SEM reload manual (dentro da janela de frescor de 60 s) — badge do card e contagem do Dashboard devem refletir a mudança pela invalidação de `queryKeys.bots.lists()` do Task 5. Desativar no detalhe e repetir o trajeto: ambos revertem para "Inactive"/"Activate" sem reload.

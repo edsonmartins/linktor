@@ -85,14 +85,39 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		t.Fatalf("inactive list = %d bots (total %d); want only %s", len(inactives), totalInactive, botI.ID)
 	}
 
-	_, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
-		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc",
+	trainings, totalTraining, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "training",
+	})
+	if err != nil {
+		t.Fatalf("list training: %v", err)
+	}
+	if totalTraining != 1 || len(trainings) != 1 || trainings[0].ID != botT.ID || trainings[0].Status != entity.BotStatusTraining {
+		t.Fatalf("training list = %d bots (total %d); want only %s", len(trainings), totalTraining, botT.ID)
+	}
+
+	allBots, totalAll, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "name", SortDir: "asc",
 	})
 	if err != nil {
 		t.Fatalf("list all: %v", err)
 	}
-	if totalAll != 4 {
+	if totalAll != 4 || len(allBots) != 4 {
 		t.Fatalf("unfiltered total = %d, want 4 (active x2, inactive, training)", totalAll)
+	}
+
+	emptyStatus, totalEmpty, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "name", SortDir: "asc", Status: "",
+	})
+	if err != nil {
+		t.Fatalf("list empty status: %v", err)
+	}
+	if totalEmpty != totalAll || len(emptyStatus) != len(allBots) {
+		t.Fatalf("empty status total = %d (%d bots), want same as unfiltered total %d (%d bots)", totalEmpty, len(emptyStatus), totalAll, len(allBots))
+	}
+	for i := range allBots {
+		if emptyStatus[i].ID != allBots[i].ID {
+			t.Fatalf("empty status id[%d] = %s, want %s", i, emptyStatus[i].ID, allBots[i].ID)
+		}
 	}
 
 	// Paginação do filtro: page_size=1 recorta linhas distintas e mantém o total.
