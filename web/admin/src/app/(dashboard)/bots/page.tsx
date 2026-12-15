@@ -327,7 +327,6 @@ function CreateBotDialog({
         type: 'customer_service',
         provider: 'openai',
         model: 'gpt-4',
-        custom_model_alias: '',
         custom_base_url: '',
         custom_api_key: '',
       })
@@ -347,7 +346,6 @@ function CreateBotDialog({
     if (formData.provider !== 'custom') return payload
     return {
       ...payload,
-      custom_model_alias: (formData.custom_model_alias ?? '').trim(),
       custom_base_url: (formData.custom_base_url ?? '').trim(),
       custom_api_key: formData.custom_api_key ?? '',
     }
@@ -356,11 +354,9 @@ function CreateBotDialog({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     if (formData.provider === 'custom') {
-      const alias = (formData.custom_model_alias ?? '').trim()
       const model = formData.model
       // trim() only detects blank; the ID is compared and sent verbatim.
       if (
-        !alias ||
         !isCustomUrl((formData.custom_base_url ?? '').trim()) ||
         !model.trim() ||
         !customModels.includes(model)
@@ -476,15 +472,6 @@ function CreateBotDialog({
             </div>
             {formData.provider === 'custom' && (
               <div className="grid gap-4 rounded-lg border p-4">
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-alias">{t('customAlias')}</Label>
-                  <Input
-                    id="custom-alias"
-                    value={formData.custom_model_alias ?? ''}
-                    onChange={(e) => setFormData({ ...formData, custom_model_alias: e.target.value })}
-                    required
-                  />
-                </div>
                 <div className="grid gap-2">
                   <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
                   <Input
