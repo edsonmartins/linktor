@@ -156,8 +156,11 @@ func BuildEndpoint(baseURL, endpoint string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid base URL")
 	}
+	// Escape the suffix: an unescaped one invalidates RawPath and the stdlib
+	// re-escapes the base, turning %2F into a separator.
+	suffix := (&url.URL{Path: endpoint}).EscapedPath()
 	u.Path = decoded + endpoint
-	u.RawPath = escaped + endpoint
+	u.RawPath = escaped + suffix
 	return u.String(), nil
 }
 
