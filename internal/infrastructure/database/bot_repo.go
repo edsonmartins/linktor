@@ -206,8 +206,8 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
 			AND (NOT $7::boolean OR
-				COALESCE(b.config ->> 'custom_base_url', '') =
-				COALESCE($5::jsonb ->> 'custom_base_url', ''))
+				rtrim(btrim(COALESCE(b.config ->> 'custom_base_url', '')), '/') =
+				rtrim(btrim(COALESCE($5::jsonb ->> 'custom_base_url', '')), '/'))
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
@@ -218,6 +218,12 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// $7 preserves the current ciphertext only if the URL still matches.
 	// PostgreSQL rechecks the predicate after waiting for a concurrent writer.
 	// A new token or explicit tokenless state writes the entire pair together.
+	//
+	// The destination check trims surrounding spaces and trailing slashes on
+	// both sides because egress.NormalizeBaseURL canonicalizes exactly those,
+	// so a stored ".../v1/" against an incoming ".../v1" is the same destination
+	// and must not report a conflict. A different host or path still fails
+	// here and surfaces as the conflict below.
 	result, err := r.db.Pool.Exec(ctx, query,
 		bot.Name,
 		string(bot.Type),
