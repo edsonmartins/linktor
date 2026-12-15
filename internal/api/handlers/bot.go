@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -518,6 +517,10 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	// is applied below.
 	config.CustomAPIKey = ""
 	config.ClearCustomAPIKey = false
+	// Carry the loaded URL so the service/repository can reject the write when
+	// the destination rotated before it (a tokenless clear must not hit a new
+	// endpoint). The service and repository enforce this atomically.
+	config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
 	var model *string
 	if req.SystemPrompt != nil {
 		config.SystemPrompt = *req.SystemPrompt
@@ -788,7 +791,7 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(errors.ErrCodeBadGateway, fmt.Sprintf("custom endpoint returned status %d", resp.StatusCode))
+		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
 	}
 
 	body, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
@@ -797,14 +800,18 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	}
 
 	var payload struct {
-		Data []customModel `json:"data"`
+		Data *[]customModel `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned invalid JSON")
 	}
+	// data must be a present, non-null array; an empty [] is still valid.
+	if payload.Data == nil {
+		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid models payload")
+	}
 
-	models := make([]customModel, 0, len(payload.Data))
-	for _, m := range payload.Data {
+	models := make([]customModel, 0, len(*payload.Data))
+	for _, m := range *payload.Data {
 		if m.ID == "" {
 			continue
 		}
