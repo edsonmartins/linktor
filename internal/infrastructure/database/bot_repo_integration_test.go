@@ -43,6 +43,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	botA := newBot(entity.BotStatusActive)
 	botB := newBot(entity.BotStatusActive)
 	botI := newBot(entity.BotStatusInactive)
+	botT := newBot(entity.BotStatusTraining)
 	botA.Name = "bot-active-a"
 	botB.Name = "bot-active-b"
 	botI.Name = "bot-inactive"
@@ -69,6 +70,9 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		if b.Status != entity.BotStatusActive {
 			t.Fatalf("active list returned status %q", b.Status)
 		}
+		if b.ID == botT.ID {
+			t.Fatalf("active list included the training bot %s", botT.ID)
+		}
 	}
 
 	inactives, totalInactive, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
@@ -87,8 +91,8 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list all: %v", err)
 	}
-	if totalAll != 3 {
-		t.Fatalf("unfiltered total = %d, want 3", totalAll)
+	if totalAll != 4 {
+		t.Fatalf("unfiltered total = %d, want 4 (active x2, inactive, training)", totalAll)
 	}
 
 	// Paginação do filtro: page_size=1 recorta linhas distintas e mantém o total.
