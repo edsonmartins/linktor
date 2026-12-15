@@ -904,6 +904,14 @@ func TestBotService_Create_CustomValidationAndNormalization(t *testing.T) {
 			},
 		},
 		{
+			name: "missing model",
+			input: &CreateBotInput{
+				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderCustom,
+				CustomModelAlias: "meu endpoint", CustomBaseURL: "https://api.exemplo.com/v1",
+			},
+		},
+		{
 			name: "invalid base URL",
 			input: &CreateBotInput{
 				TenantID: "tenant-1", Name: "Custom Bot", Type: entity.BotTypeAI,
@@ -1081,6 +1089,9 @@ func TestBotService_Update_CustomTokenBinding(t *testing.T) {
 		newURL := "https://outro.exemplo.com/v1"
 		if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{CustomBaseURL: &newURL, Tokenless: true}); err != nil {
 			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.CustomBaseURL != "https://outro.exemplo.com/v1" {
+			t.Fatalf("destination not updated: %q", botRepo.Bots["bot-1"].Config.CustomBaseURL)
 		}
 		if botRepo.Bots["bot-1"].Config.CustomAPIKey != "" {
 			t.Fatalf("tokenless should clear stored token, got %q", botRepo.Bots["bot-1"].Config.CustomAPIKey)
