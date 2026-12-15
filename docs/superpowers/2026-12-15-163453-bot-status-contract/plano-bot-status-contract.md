@@ -20,14 +20,14 @@
 
 ## Setup (controller, antes de dispatchar qualquer task de frontend)
 
-- `npm ci` em `web/admin` (node_modules é pré-requisito gitignored; NÃO é passo de task).
+- `npm ci` em `web/admin` é OPCIONAL (só para `tsc` local); o gate autoritativo de tipos/compilação do frontend é `docker compose build admin` (o `next build` do Compose roda o TypeScript). node_modules é pré-requisito gitignored; NÃO é passo de task.
 - Toda verificação de tipos usa `npx tsc --noEmit --incremental false` (o tsconfig habilita incremental; `--noEmit` sozinho ainda escreveria `.tsbuildinfo` no worktree compartilhado).
 
 ## Status de implementação (atualizado em 2026-12-15)
 
 - Commitado: Tasks 1, 2, 4, 6, 7, 8, 9 (commits 198f799, d430f27, d20f8a5, d9ee078, b7e4644, 94b128b).
-- Em tree (uncommitted, aguarda `tsc` pós-`npm ci`): Tasks 3 e 5 (leitura de `status`, invalidação de listas, StatCard do Dashboard, grid/skeleton 5 colunas).
-- Verificação final pendente: `tsc`/`next build`, curl autenticado, agent-browser.
+- Commitado: Tasks 1-9 (commits 198f799, d430f27, 0ecef48, 177f9d6, d20f8a5, b7e4644, 94b128b, d9ee078, 42daf05). Todos os edits das Tasks 3 e 5 (leitura de `status`, invalidações de lista em activate/deactivate/updateConfig, StatCard do Dashboard, grid/skeleton 5 colunas) estão no checkout.
+- Pendente: apenas a Verificação final (curl autenticado, agent-browser) e o commit deste documento.
 
 ---
 
@@ -463,7 +463,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 **Depends on:** [1, 7]
 
 **Files:**
-- Modify: `internal/api/handlers/bot.go:93-117` (`BotHandler.List`, baseada na main neste worktree; inicializador `params` existente em :103-108)
+- Modify: `internal/api/handlers/bot.go:93-117` (`BotHandler.List`, baseada na main neste worktree; inicializador `params` já implementado em :109-115 — commit d9ee078)
 
 **Verify:** `go test ./internal/api/handlers/ -run 'TestBotHandler_List' -v` — todos PASS (red do Task 7 agora verde); `go test ./internal/api/handlers/` do package inteiro.
 
@@ -473,7 +473,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 - Consumes: `ListParams.Status` (Task 1); testes do Task 7.
 - Produces: `GET /bots?status=` validado (`400` para valor inválido) e repassado ao repositório.
 
-- [ ] **Step 1:** em `List` (linhas 93-117), **substituir** o inicializador existente `params := &repository.ListParams{...}` (linhas 103-108) — não adicionar um segundo `params :=`. Inserir o parse/validação de `status` antes dele e adicionar `Status: status` no mesmo literal; o bloco das linhas 99-108 fica:
+- [x] **Step 1 (implementado, commit d9ee078):** em `List` (linhas 93-117), **substituir** o inicializador existente `params := &repository.ListParams{...}` (hoje em linhas 109-115) — não adicionar um segundo `params :=`. Inserir o parse/validação de `status` antes dele e adicionar `Status: status` no mesmo literal; o bloco das linhas 99-108 (pré-implementation) fica:
 
 ```go
 	// Parse pagination
@@ -515,7 +515,7 @@ func validBotStatus(s string) bool {
 
 1. `go test ./internal/api/handlers/ ./internal/domain/repository/ ./internal/infrastructure/database/` — unit sem tag passam.
 2. `go test -tags integration ./internal/infrastructure/database/ -run TestBotRepository_FindByTenant_StatusFilter -v` — PASS.
-3. Em `web/admin`: `npx tsc --noEmit --incremental false` limpo e `npm run build` limpo.
+3. Gate de tipos/compilação do frontend: `docker compose -p linktor -f docker-compose.yml -f docker-compose.override.yml build admin` limpo (o `next build` do Compose roda o TypeScript com os build args corretos e é o gate autoritativo). O `npx tsc --noEmit --incremental false` no host é opcional e exige o `npm ci` local.
 4. **API live autenticada** (stack do compose; API em `http://localhost:8081`, login demo `admin@demo.com`/`admin123`; `/bots` fica sob `protected`, então sem token responde `401`):
    - Login primeiro e capturar o token do envelope `{success, data:{access_token}}`:
 
@@ -530,11 +530,11 @@ AUTH="Authorization: Bearer $TOKEN"
    - Status inválido: `curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/bots?status=abc"` → `400`; corpo com `.success == false` e `.error.code == "VALIDATION_ERROR"`.
    - `GET "$API/bots?status=active&page=1&page_size=20"` com `-H "$AUTH"` → `200`; assert nas linhas E na paginação: `jq -e '.data | all(.status == "active")'`, `jq -e '.pagination | has("total") and has("page") and has("page_size") and has("pages")'`, `.pagination.page == 1`, `.pagination.page_size == 20`, `.pagination.total == (.data | length)` (quando total ≤ 20).
    - `GET "$API/bots?status=inactive&page=1&page_size=20"` → `jq -e '.data | all(.status == "inactive")'` e os quatro campos de `.pagination` presentes; total sem filtro (`GET "$API/bots"`) `>=` total filtrado de `active` e de `inactive`.
-   - Paginação filtrada: `GET "$API/bots?status=active&sort_by=name&sort_dir=asc&page=1&page_size=1"` e `page=2` → mesmo `.pagination.total` (`pages == total` com `page_size=1`), cada página com `(.data | length) <= 1`; se `total > 1`, a página 2 traz id diferente da página 1. Fixtures: garantir no stack pelo menos 2 bots `active`, 1 `inactive` e 1 `training` (criar via UI/API; ajustar o training com `UPDATE bots SET status='training' WHERE id='<bot-id>'` no Postgres do compose); confirmar que `training`/`inactive` nunca aparecem em `?status=active` e contam no total sem filtro.
+   - Paginação filtrada: `GET "$API/bots?status=active&sort_by=name&sort_dir=asc&page=1&page_size=1"` e `page=2` → mesmo `.pagination.total` (`pages == total` com `page_size=1`), cada página com `(.data | length) <= 1`; se `total > 1`, a página 2 traz id diferente da página 1. Fixtures: garantir no stack pelo menos 2 bots `active`, 1 `inactive` e 1 `training` (criar via UI/API; ajustar o training com `UPDATE bots SET status='training' WHERE id='<bot-id>' AND tenant_id='<tenant-id>'` no Postgres do compose, exigindo exatamente 1 linha afetada — 0 linha indica fixture errada); confirmar que `training`/`inactive` nunca aparecem em `?status=active` e contam no total sem filtro.
 5. **agent-browser no stack real** — login em `http://localhost:3000` com `admin@demo.com`/`admin123`; critérios de aceite 1-4 da spec:
    - Lista `/bots`: bot `active` → badge "Active"/"Ativo" e menu "Deactivate"/"Desativar"; bot `inactive` e bot `training` → badge "Inactive"/"Inativo" (secundário) e menu "Activate"/"Ativar" — `training` conta como não-ativo em todos os pontos da UI.
    - Detalhe `/bots/<id>`: bot `active` → badge "Active" e botão "Deactivate"; bot `inactive` ou `training` → badge "Inactive" e botão "Activate".
-   - Ativar no detalhe (bot `inactive`/`training`): após o refetch, badge vira "Active" e botão vira "Deactivate"; voltar a `/bots` sem reload manual mostra o card atualizado (invalidação de `queryKeys.bots.lists()` do Task 5). Desativar reverte para "Inactive"/"Activate" no detalhe e na lista.
-   - Dashboard `/dashboard`: o `StatCard` "Active Bots"/"Bots Ativos" exibe a contagem do filtro `GET /bots?status=active`; bot `inactive` e bot `training` não entram na contagem; ativar/desativar no detalhe reflete no Dashboard ao voltar para ele.
+   - Ativar no detalhe (bot `inactive`/`training`) com cache já primado: antes de mutar, abrir `/bots` e `/dashboard` na mesma sessão (carga fresca); no detalhe, ativar e aguardar o refetch (badge "Active"/botão "Deactivate"); voltar a `/bots` e `/dashboard` SEM reload manual (dentro da janela de frescor de 60 s) — badge do card e contagem do Dashboard devem refletir a mudança pela invalidação de `queryKeys.bots.lists()` do Task 5. Desativar no detalhe e repetir o trajeto: ambos revertem para "Inactive"/"Activate" sem reload.
+   - Dashboard `/dashboard`: o `StatCard` "Active Bots"/"Bots Ativos" exibe a contagem do filtro `GET /bots?status=active`; bot `inactive` e bot `training` não entram na contagem; a contagem muda no trajeto de invalidação acima, nos dois sentidos.
 
 **Plan complete and saved to `docs/superpowers/2026-12-15-163453-bot-status-contract/plano-bot-status-contract.md`. Execution will be Subagent-Driven: one fresh subagent per task, each dispatched the moment its `Depends on:` tasks are approved and committed and its files are free — no phase barriers, maximum parallelism, review after every task.**
