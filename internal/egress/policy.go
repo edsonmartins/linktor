@@ -123,9 +123,16 @@ func NormalizeBaseURL(raw string) (string, error) {
 			return "", fmt.Errorf("base URL path must not contain '..'")
 		}
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	// Keep RawPath in sync: clearing it would turn %2F into a real separator.
-	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	// Trim literal slashes from the escaped path only: decoding %2F into a
+	// separator would reroute the request. Path is derived from the trimmed
+	// escaped form so Path/RawPath stay in sync.
+	escaped := strings.TrimRight(u.EscapedPath(), "/")
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", fmt.Errorf("invalid base URL")
+	}
+	u.Path = decoded
+	u.RawPath = escaped
 	return u.String(), nil
 }
 
@@ -143,9 +150,14 @@ func BuildEndpoint(baseURL, endpoint string) (string, error) {
 	if !strings.HasPrefix(endpoint, "/") {
 		endpoint = "/" + endpoint
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + endpoint
-	// Mirror the escaped base path so %2F survives the join.
-	u.RawPath = strings.TrimRight(u.RawPath, "/") + endpoint
+	// Compose in escaped form so %2F survives the join, keeping Path/RawPath in sync.
+	escaped := u.EscapedPath()
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", fmt.Errorf("invalid base URL")
+	}
+	u.Path = decoded + endpoint
+	u.RawPath = escaped + endpoint
 	return u.String(), nil
 }
 
