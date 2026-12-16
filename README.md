@@ -802,6 +802,7 @@ linktor/
 | OpenAI | GPT-4o, GPT-4 | Geração de respostas |
 | Anthropic | Claude 4 Opus/Sonnet | Geração de respostas |
 | Ollama | Llama, Mistral, etc | Modelos locais |
+| Custom | endpoint OpenAI-compatible por bot | Geração de respostas |
 | OpenAI | text-embedding-ada-002 | Embeddings para RAG |
 
 ### DevOps
@@ -1087,6 +1088,10 @@ ANTHROPIC_API_KEY=
 #ANTHROPIC_DEFAULT_MODEL=
 OLLAMA_BASE_URL=
 #OLLAMA_DEFAULT_MODEL=
+# Bot com provider "custom" usa endpoint OpenAI-compatible próprio. O egress
+# bloqueia endpoints locais/privados por padrão; defina true para liberar
+# loopback/rede privada (ex.: mock ou endpoint interno). Default false.
+#LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=false
 
 # ── VRE (Visual Response Engine) ────────────────────────────────────────────
 #VRE_UPLOAD_DIR=./uploads/vre

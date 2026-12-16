@@ -251,3 +251,16 @@ func TestClient_CreateEmbedding(t *testing.T) {
 	assert.Len(t, resp.Data[0].Embedding, 5)
 	assert.Equal(t, 5, resp.Usage.TotalTokens)
 }
+
+func TestNewClient_GlobalProviderUsesDefaultTransport(t *testing.T) {
+	p := NewProvider(&ProviderConfig{APIKey: "sk-test"})
+	require.Nil(t, p.client.httpClient.Transport, "default transport preserves ProxyFromEnvironment")
+}
+
+func requireRequestModel(t *testing.T, r *http.Request, want string) {
+	t.Helper()
+	var body ChatCompletionRequest
+	if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+		assert.Equal(t, want, body.Model)
+	}
+}

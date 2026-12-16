@@ -1,25 +1,43 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/pkg/errors"
 )
 
 // BotHandler handles bot endpoints
 type BotHandler struct {
-	botService *service.BotServiceImpl
+	botService   *service.BotServiceImpl
+	egressPolicy egress.Policy
 }
 
-// NewBotHandler creates a new bot handler
+// NewBotHandler creates a new bot handler with the default egress policy
+// (local/private destinations blocked).
 func NewBotHandler(botService *service.BotServiceImpl) *BotHandler {
 	return &BotHandler{
 		botService: botService,
+	}
+}
+
+// NewBotHandlerWithEgressPolicy creates a bot handler with the deployment's
+// outbound egress policy (used by custom model discovery).
+func NewBotHandlerWithEgressPolicy(botService *service.BotServiceImpl, policy egress.Policy) *BotHandler {
+	return &BotHandler{
+		botService:   botService,
+		egressPolicy: policy,
 	}
 }
 
@@ -27,11 +45,15 @@ func NewBotHandler(botService *service.BotServiceImpl) *BotHandler {
 type CreateBotRequest struct {
 	Name         string  `json:"name" binding:"required"`
 	Type         string  `json:"type" binding:"required"`     // customer_service, sales, faq
-	Provider     string  `json:"provider" binding:"required"` // openai, anthropic, ollama
+	Provider     string  `json:"provider" binding:"required"` // openai, anthropic, ollama, custom
 	Model        string  `json:"model" binding:"required"`
 	SystemPrompt string  `json:"system_prompt"`
 	Temperature  float64 `json:"temperature"`
 	MaxTokens    int     `json:"max_tokens"`
+
+	// Custom provider (provider == "custom")
+	CustomBaseURL string `json:"custom_base_url"`
+	CustomAPIKey  string `json:"custom_api_key"`
 }
 
 // UpdateBotRequest represents an update bot request
@@ -43,6 +65,14 @@ type UpdateBotRequest struct {
 	MaxTokens       *int     `json:"max_tokens"`
 	WelcomeMessage  *string  `json:"welcome_message"`
 	FallbackMessage *string  `json:"fallback_message"`
+	Provider        *string  `json:"provider"`
+
+	// Custom provider (provider == "custom")
+	CustomBaseURL *string `json:"custom_base_url"`
+	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
+	CustomAPIKey *string `json:"custom_api_key"`
+	// Tokenless explicitly configures the endpoint without a token (clears it).
+	Tokenless bool `json:"tokenless"`
 }
 
 // UpdateBotConfigRequest represents an update bot config request
@@ -57,6 +87,12 @@ type UpdateBotConfigRequest struct {
 	EscalationRules     []entity.EscalationRule `json:"escalation_rules"`
 	WorkingHours        *entity.WorkingHours    `json:"working_hours"`
 	KnowledgeBaseID     *string                 `json:"knowledge_base_id"`
+	Model               *string                 `json:"model"`
+	CustomBaseURL       *string                 `json:"custom_base_url"`
+	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
+	CustomAPIKey *string `json:"custom_api_key"`
+	// Tokenless explicitly configures the endpoint without a token (clears it).
+	Tokenless bool `json:"tokenless"`
 }
 
 // AssignChannelRequest represents a channel assignment request
@@ -161,14 +197,16 @@ func (h *BotHandler) Create(c *gin.Context) {
 	}
 
 	input := &service.CreateBotInput{
-		TenantID:     tenantID,
-		Name:         req.Name,
-		Type:         entity.BotType(req.Type),
-		Provider:     entity.AIProviderType(req.Provider),
-		Model:        req.Model,
-		SystemPrompt: req.SystemPrompt,
-		Temperature:  req.Temperature,
-		MaxTokens:    req.MaxTokens,
+		TenantID:      tenantID,
+		Name:          req.Name,
+		Type:          entity.BotType(req.Type),
+		Provider:      entity.AIProviderType(req.Provider),
+		Model:         req.Model,
+		SystemPrompt:  req.SystemPrompt,
+		Temperature:   req.Temperature,
+		MaxTokens:     req.MaxTokens,
+		CustomBaseURL: req.CustomBaseURL,
+		CustomAPIKey:  req.CustomAPIKey,
 	}
 
 	bot, err := h.botService.Create(c.Request.Context(), input)
@@ -253,6 +291,13 @@ func (h *BotHandler) Update(c *gin.Context) {
 		MaxTokens:       req.MaxTokens,
 		WelcomeMessage:  req.WelcomeMessage,
 		FallbackMessage: req.FallbackMessage,
+		CustomBaseURL:   req.CustomBaseURL,
+		CustomAPIKey:    req.CustomAPIKey,
+		Tokenless:       req.Tokenless,
+	}
+	if req.Provider != nil {
+		provider := entity.AIProviderType(*req.Provider)
+		input.Provider = &provider
 	}
 
 	bot, err := h.botService.UpdateForTenant(c.Request.Context(), tenantID, id, input)
@@ -483,6 +528,18 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 
 	// Update config fields
 	config := bot.Config
+	// Never carry the decrypted stored token into the write: absent/empty/
+	// redacted keeps it atomically in the repository; a new value or tokenless
+	// is applied below.
+	config.CustomAPIKey = ""
+	config.ClearCustomAPIKey = false
+	// Carry the loaded URL so the service/repository can reject the write when
+	// the destination rotated before it (a tokenless clear must not hit a new
+	// endpoint). The service and repository enforce this atomically.
+	// The Set flag distinguishes a loaded empty URL from an absent snapshot.
+	config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
+	config.OriginalCustomBaseURLSet = true
+	var model *string
 	if req.SystemPrompt != nil {
 		config.SystemPrompt = *req.SystemPrompt
 	}
@@ -513,8 +570,22 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	if req.KnowledgeBaseID != nil {
 		config.KnowledgeBaseID = req.KnowledgeBaseID
 	}
+	if req.Model != nil {
+		model = req.Model
+	}
+	if req.CustomBaseURL != nil {
+		config.CustomBaseURL = *req.CustomBaseURL
+	}
+	// Empty or redacted token preserves the stored one (repo preserves
+	// atomically); only a real value replaces it.
+	if req.CustomAPIKey != nil && *req.CustomAPIKey != "" && *req.CustomAPIKey != entity.RedactedSecret {
+		config.CustomAPIKey = *req.CustomAPIKey
+	}
+	if req.Tokenless {
+		config.ClearCustomAPIKey = true
+	}
 
-	if err := h.botService.UpdateConfigForTenant(c.Request.Context(), tenantID, id, config); err != nil {
+	if err := h.botService.UpdateConfigForTenant(c.Request.Context(), tenantID, id, config, model); err != nil {
 		RespondError(c, err)
 		return
 	}
@@ -614,6 +685,178 @@ func (h *BotHandler) Test(c *gin.Context) {
 	}
 
 	RespondSuccess(c, response)
+}
+
+// CustomModelsRequest represents a request to list models from a custom
+// OpenAI-compatible endpoint
+type CustomModelsRequest struct {
+	BaseURL string `json:"base_url" binding:"required"`
+	APIKey  string `json:"api_key"`
+	BotID   string `json:"bot_id"`
+	// Tokenless explicitly requests discovery without any Authorization header.
+	// Required when the base URL differs from the stored bot endpoint and no new
+	// api_key is supplied.
+	Tokenless bool `json:"tokenless"`
+}
+
+// customModel is one entry of the /ai/custom-models response.
+type customModel struct {
+	ID string `json:"id"`
+}
+
+// CustomModels godoc
+// @Summary      List models from a custom OpenAI-compatible endpoint
+// @Description  Calls GET {base_url}/models and returns the available model ids. When api_key is empty and bot_id is given, the stored token of that bot (tenant-scoped) is used only if base_url matches the bot's normalized stored endpoint; another destination requires api_key or tokenless. API-key callers need bots:read when bot_id is used.
+// @Tags         bots
+// @Accept       json
+// @Produce      json
+// @Security     BearerAuth
+// @Param        request body CustomModelsRequest true "Discovery request"
+// @Success      200 {object} Response{data=object{models=[]customModel}}
+// @Failure      400 {object} Response
+// @Failure      401 {object} Response
+// @Failure      403 {object} Response
+// @Failure      502 {object} Response
+// @Router       /ai/custom-models [post]
+func (h *BotHandler) CustomModels(c *gin.Context) {
+	tenantID := middleware.MustGetTenantID(c)
+	if tenantID == "" {
+		return
+	}
+
+	var req CustomModelsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondValidationError(c, "Invalid request body", nil)
+		return
+	}
+
+	baseURL, err := egress.NormalizeBaseURL(req.BaseURL)
+	if err != nil {
+		RespondError(c, errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error()))
+		return
+	}
+
+	// Using a bot's stored credential requires bot authorization, not only the
+	// /ai group's ai:use scope. Human/JWT callers are not gated by scopes.
+	if req.BotID != "" {
+		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
+			RespondError(c, errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead))
+			return
+		}
+	}
+
+	// An explicitly supplied key must satisfy the same contract as save.
+	// Stored legacy tokens resolved via bot_id are intentionally not revalidated.
+	if req.APIKey != "" {
+		if err := service.ValidateCustomAPIKeyInput(req.APIKey); err != nil {
+			RespondError(c, err)
+			return
+		}
+	}
+
+	apiKey := ""
+	switch {
+	case req.APIKey != "" && req.Tokenless:
+		RespondValidationError(c, "api_key and tokenless are mutually exclusive", nil)
+		return
+	case req.APIKey != "":
+		apiKey = req.APIKey
+	case req.BotID != "":
+		bot, err := h.botService.GetByTenantAndID(c.Request.Context(), tenantID, req.BotID)
+		if err != nil {
+			RespondError(c, err)
+			return
+		}
+		storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
+		sameDestination := normalizeErr == nil && storedURL == baseURL
+		if !sameDestination && !req.Tokenless {
+			RespondValidationError(c, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless", nil)
+			return
+		}
+		if sameDestination && !req.Tokenless {
+			if bot.Config.CustomAPIKeyUnavailable {
+				RespondValidationError(c, "stored custom_api_key is unavailable; provide a new api_key or set tokenless", nil)
+				return
+			}
+			apiKey = bot.Config.CustomAPIKey
+		}
+	}
+
+	models, err := fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+
+	RespondSuccess(c, gin.H{"models": models})
+}
+
+// fetchCustomModels calls GET {baseURL}/models on an OpenAI-compatible
+// endpoint and returns the model ids. The token travels only as a Bearer
+// header, never in error messages or model ids.
+func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKey string) ([]customModel, error) {
+	endpoint, err := egress.BuildEndpoint(baseURL, "/models")
+	if err != nil {
+		return nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+	// Use the effective credential that the HTTP transport actually sends:
+	// trailing spaces/tabs are stripped from header values on the wire, so
+	// filtering must match the trimmed key or a reflected key could leak.
+	normalizedKey := egress.NormalizeAPIKey(apiKey)
+	if apiKey != "" && normalizedKey == "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "api_key must not be blank")
+	}
+	apiKey = normalizedKey
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	client := egress.NewHTTPClient(policy, 10*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New(errors.ErrCodeBadGateway, "failed to reach the custom endpoint")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+
+	body, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	if err != nil {
+		return nil, errors.New(errors.ErrCodeBadGateway, "failed to read the custom endpoint response")
+	}
+
+	var payload struct {
+		Data *[]customModel `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned invalid JSON")
+	}
+	// data must be a present, non-null array; an empty [] is still valid.
+	if payload.Data == nil {
+		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid models payload")
+	}
+
+	models := make([]customModel, 0, len(*payload.Data))
+	for _, m := range *payload.Data {
+		if m.ID == "" || utf8.RuneCountInString(m.ID) > entity.MaxBotModelLength {
+			continue
+		}
+		if apiKey != "" && strings.Contains(m.ID, apiKey) {
+			continue
+		}
+		models = append(models, m)
+	}
+	return models, nil
 }
 
 // RespondPaginated responds with paginated data
