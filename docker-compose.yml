@@ -67,7 +67,9 @@ services:
   # MinIO - S3 Compatible Storage for Media
   # NOTE: silo is the MinIO-compatible replacement after MinIO ended community
   # Docker image publishing in Oct/2025. `latest` is the operator's choice;
-  # upgrades are deliberate (pull + recreate).
+  # Docker Compose's default pull policy re-fetches `latest`, so a plain
+  # `docker compose up` can upgrade the image automatically without an
+  # explicit `pull`.
   minio:
     image: pgsty/silo:latest
     <<: *restart
