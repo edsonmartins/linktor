@@ -36,6 +36,20 @@ type MetaResponse struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 
+// PaginatedResponse represents a paginated API response with data and pagination at root
+type PaginatedResponse struct {
+	Data       interface{}         `json:"data"`
+	Pagination *PaginatedPagination `json:"pagination"`
+}
+
+// PaginatedPagination represents pagination metadata in PaginatedResponse
+type PaginatedPagination struct {
+	Total    int64 `json:"total"`
+	Page     int   `json:"page"`
+	PageSize int   `json:"page_size"`
+	Pages    int64 `json:"pages"`
+}
+
 // RespondSuccess sends a success response
 func RespondSuccess(c *gin.Context, data interface{}) {
 	c.JSON(http.StatusOK, Response{

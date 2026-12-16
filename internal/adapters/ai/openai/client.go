@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
 )
 
@@ -21,31 +23,33 @@ const (
 
 // Client is an OpenAI API client
 type Client struct {
-	httpClient  *http.Client
-	baseURL     string
-	apiKey      string
-	orgID       string
-	rateLimiter *rate.Limiter
-	mu          sync.RWMutex
+	httpClient     *http.Client
+	baseURL        string
+	apiKey         string
+	orgID          string
+	rateLimiter    *rate.Limiter
+	customEndpoint bool
+	mu             sync.RWMutex
 }
 
 // ClientConfig holds configuration for the OpenAI client
 type ClientConfig struct {
-	APIKey     string
-	OrgID      string
-	BaseURL    string
-	Timeout    time.Duration
-	MaxRetries int
-	RateLimit  int // requests per minute
+	APIKey              string
+	OrgID               string
+	BaseURL             string
+	Timeout             time.Duration
+	MaxRetries          int
+	RateLimit           int // requests per minute
+	CustomEndpoint      bool
+	AllowLocalEndpoints bool
 }
 
 // NewClient creates a new OpenAI client
 func NewClient(config *ClientConfig) *Client {
 	baseURL := config.BaseURL
-	if baseURL == "" {
+	if baseURL == "" && !config.CustomEndpoint {
 		baseURL = defaultBaseURL
 	}
-
 	timeout := config.Timeout
 	if timeout == 0 {
 		timeout = defaultTimeout
@@ -56,14 +60,22 @@ func NewClient(config *ClientConfig) *Client {
 		rateLimit = 60 // Default 60 requests per minute
 	}
 
+	httpClient := &http.Client{Timeout: timeout}
+	apiKey := config.APIKey
+	if config.CustomEndpoint {
+		// net/http trims trailing spaces/tabs from header values; use the same
+		// effective credential for the Authorization header and response
+		// filtering. Built-in providers keep the raw key unchanged.
+		httpClient = egress.NewHTTPClient(egress.Policy{AllowLocal: config.AllowLocalEndpoints}, timeout)
+		apiKey = egress.NormalizeAPIKey(apiKey)
+	}
 	return &Client{
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
-		baseURL:     baseURL,
-		apiKey:      config.APIKey,
-		orgID:       config.OrgID,
-		rateLimiter: rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		httpClient:     httpClient,
+		baseURL:        baseURL,
+		apiKey:         apiKey,
+		orgID:          config.OrgID,
+		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		customEndpoint: config.CustomEndpoint,
 	}
 }
 
@@ -164,6 +176,14 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
+	if c.customEndpoint {
+		var result ChatCompletionResponse
+		if err := c.postCustom(ctx, "/chat/completions", body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -210,6 +230,14 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
+	if c.customEndpoint {
+		var result EmbeddingResponse
+		if err := c.postCustom(ctx, "/embeddings", body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -244,10 +272,124 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 	return &result, nil
 }
 
+func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
+	endpoint, err := egress.BuildEndpoint(c.baseURL, path)
+	if err != nil {
+		return fmt.Errorf("invalid custom OpenAI endpoint")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("could not create custom OpenAI request")
+	}
+	c.setHeaders(httpReq)
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("custom OpenAI request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("API error (%d)", resp.StatusCode)
+	}
+	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	if err != nil {
+		return fmt.Errorf("could not read custom OpenAI response")
+	}
+	if c.apiKey != "" {
+		if err := checkCustomResponse(respBody, c.apiKey); err != nil {
+			return err
+		}
+	}
+	if err := json.Unmarshal(respBody, result); err != nil {
+		return fmt.Errorf("invalid custom OpenAI response")
+	}
+	return nil
+}
+
+// maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
+// bodies are rejected before the scan allocates per-object frame state.
+const maxCustomScanDepth = 128
+
+// checkCustomResponse scans the raw JSON token stream of a custom response:
+// every string value is checked against the credential and duplicate keys in
+// the same object are rejected, so duplicate keys cannot hide a credential
+// from the final struct decode. Field names are keys, never values, so they
+// are never checked; any response shape works (chat, embeddings, custom).
+// UseNumber keeps out-of-range numeric literals from failing the scan, and
+// nesting beyond maxCustomScanDepth is rejected before allocation.
+func checkCustomResponse(respBody []byte, apiKey string) error {
+	type frame struct {
+		object    bool
+		keys      map[string]bool
+		expectKey bool
+	}
+	var stack []frame
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("invalid custom OpenAI response")
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				if len(stack) >= maxCustomScanDepth {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack = append(stack, frame{object: true, keys: map[string]bool{}, expectKey: true})
+			case '[':
+				if len(stack) >= maxCustomScanDepth {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack[len(stack)-1] = frame{} // release per-object state before dropping the frame
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+			case ',':
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectKey {
+				// Key position: track duplicates; names are never values.
+				if stack[len(stack)-1].keys[t] {
+					return fmt.Errorf("invalid custom OpenAI response")
+				}
+				stack[len(stack)-1].keys[t] = true
+				stack[len(stack)-1].expectKey = false
+			} else {
+				if len(stack) > 0 && stack[len(stack)-1].object {
+					stack[len(stack)-1].expectKey = true
+				}
+				if strings.Contains(t, apiKey) {
+					return fmt.Errorf("custom OpenAI response contains a credential")
+				}
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+			}
+		}
+	}
+}
+
 // setHeaders sets the required headers for API requests
 func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if !c.customEndpoint || c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	if c.orgID != "" {
 		req.Header.Set("OpenAI-Organization", c.orgID)
 	}

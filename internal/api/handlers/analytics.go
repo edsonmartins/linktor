@@ -59,7 +59,7 @@ func (h *AnalyticsHandler) parseAnalyticsParams(c *gin.Context) (entity.Analytic
 // @Param        period query string false "Time period (daily, weekly, monthly)" default(weekly)
 // @Param        start_date query string false "Custom start date (YYYY-MM-DD)"
 // @Param        end_date query string false "Custom end date (YYYY-MM-DD)"
-// @Success      200 {object} Response{data=entity.AnalyticsOverview}
+// @Success      200 {object} Response{data=entity.OverviewAnalytics}
 // @Failure      401 {object} Response
 // @Failure      500 {object} Response
 // @Router       /analytics/overview [get]
@@ -87,7 +87,7 @@ func (h *AnalyticsHandler) GetOverview(c *gin.Context) {
 // @Param        period query string false "Time period (daily, weekly, monthly)" default(weekly)
 // @Param        start_date query string false "Custom start date (YYYY-MM-DD)"
 // @Param        end_date query string false "Custom end date (YYYY-MM-DD)"
-// @Success      200 {object} Response{data=[]entity.ConversationsByDay}
+// @Success      200 {object} Response{data=[]entity.ConversationAnalytics}
 // @Failure      401 {object} Response
 // @Failure      500 {object} Response
 // @Router       /analytics/conversations [get]
@@ -143,7 +143,7 @@ func (h *AnalyticsHandler) GetFlows(c *gin.Context) {
 // @Param        period query string false "Time period (daily, weekly, monthly)" default(weekly)
 // @Param        start_date query string false "Custom start date (YYYY-MM-DD)"
 // @Param        end_date query string false "Custom end date (YYYY-MM-DD)"
-// @Success      200 {object} Response{data=[]entity.EscalationsByReason}
+// @Success      200 {object} Response{data=[]entity.EscalationAnalytics}
 // @Failure      401 {object} Response
 // @Failure      500 {object} Response
 // @Router       /analytics/escalations [get]

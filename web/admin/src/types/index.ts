@@ -647,8 +647,10 @@ export interface FlowTestResult {
 
 // Bot
 export type BotType = 'customer_service' | 'sales' | 'faq' | 'custom'
-export type AIProvider = 'openai' | 'anthropic' | 'ollama'
+export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom'
 export type EscalationRuleType = 'low_confidence' | 'sentiment' | 'keyword' | 'intent' | 'user_request'
+
+export type BotStatus = 'active' | 'inactive' | 'training'
 
 export interface Bot {
   id: string
@@ -658,7 +660,7 @@ export interface Bot {
   provider: AIProvider
   model: string
   config: BotConfig
-  is_active: boolean
+  status: BotStatus
   channel_ids: string[]
   created_at: string
   updated_at: string
@@ -678,6 +680,10 @@ export interface BotConfig {
   working_hours?: WorkingHours
   knowledge_base_ids: string[]
   escalation_rules: EscalationRule[]
+  // Provider custom (OpenAI-compatible). custom_api_key volta da API redigido
+  // ("__redacted__") ou ausente; em edição, branco preserva o token salvo.
+  custom_base_url?: string
+  custom_api_key?: string
 }
 
 export interface WorkingHours {
@@ -716,6 +722,8 @@ export interface CreateBotInput {
   type: BotType
   provider: AIProvider
   model: string
+  custom_base_url?: string
+  custom_api_key?: string
   config?: Partial<BotConfig>
 }
 
@@ -724,6 +732,9 @@ export interface UpdateBotInput {
   type?: BotType
   provider?: AIProvider
   model?: string
+  custom_base_url?: string
+  custom_api_key?: string
+  tokenless?: boolean
 }
 
 export interface UpdateBotConfigInput {
@@ -736,6 +747,10 @@ export interface UpdateBotConfigInput {
   fallback_message?: string
   working_hours?: WorkingHours
   knowledge_base_ids?: string[]
+  model?: string
+  custom_base_url?: string
+  custom_api_key?: string
+  tokenless?: boolean
 }
 
 export interface BotTestInput {
