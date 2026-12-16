@@ -141,6 +141,20 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		}
 	}
 
+	// Sem resultados: slice vazio não-nil para serializar como [] no JSON.
+	empty, totalZero, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
+		Page: 1, PageSize: 20, SortBy: "name", SortDir: "asc", Status: "nonexistent",
+	})
+	if err != nil {
+		t.Fatalf("list no results: %v", err)
+	}
+	if empty == nil {
+		t.Fatalf("no results returned nil slice; want empty non-nil slice")
+	}
+	if totalZero != 0 || len(empty) != 0 {
+		t.Fatalf("no results = %d bots, total %d; want 0", len(empty), totalZero)
+	}
+
 	// Paginação do filtro: page_size=1 recorta linhas distintas e mantém o total.
 	first, totalP1, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 1, PageSize: 1, SortBy: "name", SortDir: "asc", Status: "active",

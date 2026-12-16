@@ -119,7 +119,7 @@ func (r *BotRepository) FindByTenant(ctx context.Context, tenantID string, param
 	}
 	defer rows.Close()
 
-	var bots []*entity.Bot
+	bots := make([]*entity.Bot, 0)
 	for rows.Next() {
 		bot, err := r.scanBotFromRows(rows)
 		if err != nil {
