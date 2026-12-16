@@ -181,7 +181,7 @@ test.describe('Dashboard', () => {
     const botCard = page.locator('[class*="hover:border-primary"]').filter({ hasText: 'Bot Inativo' })
     await botCard.locator('button[aria-haspopup="menu"]').click()
     await page.getByRole('menuitem', { name: 'Activate' }).click()
-    await expect(page.getByText('Status updated')).toBeVisible({ timeout: 15000 })
+    await expect(page.getByText('Status updated', { exact: true })).toBeVisible({ timeout: 15000 })
 
     await page.locator('a[href="/dashboard"]').first().click()
     await expect(page).toHaveURL(/\/dashboard/)
