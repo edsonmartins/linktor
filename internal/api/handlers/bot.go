@@ -88,7 +88,7 @@ type TestBotRequest struct {
 // @Param        sort_by query string false "Sort field" default(created_at)
 // @Param        sort_dir query string false "Sort direction (asc, desc)" default(desc)
 // @Param        status query string false "Filter by bot status (active, inactive, training). Empty omits the filter" Enums(active, inactive, training)
-// @Success      200 {object} Response{data=[]entity.Bot}
+// @Success      200 {object} PaginatedResponse{data=[]entity.Bot}
 // @Failure      400 {object} Response
 // @Failure      401 {object} Response
 // @Router       /bots [get]

@@ -3067,6 +3067,23 @@ definitions:
       total_pages:
         type: integer
     type: object
+  handlers.PaginatedPagination:
+    properties:
+      page:
+        type: integer
+      page_size:
+        type: integer
+      pages:
+        type: integer
+      total:
+        type: integer
+    type: object
+  handlers.PaginatedResponse:
+    properties:
+      data: {}
+      pagination:
+        $ref: '#/definitions/handlers.PaginatedPagination'
+    type: object
   handlers.PairCodeRequest:
     properties:
       phone_number:
@@ -4423,7 +4440,7 @@ paths:
           description: OK
           schema:
             allOf:
-            - $ref: '#/definitions/handlers.Response'
+            - $ref: '#/definitions/handlers.PaginatedResponse'
             - properties:
                 data:
                   items:
