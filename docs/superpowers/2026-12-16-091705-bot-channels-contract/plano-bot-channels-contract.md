@@ -14,10 +14,10 @@
 - Contrato do backend: `entity.Bot.Channels []string` com tag `json:"channels"` (`internal/domain/entity/bot.go:133`), sem `omitempty` (slice nil serializa como `null`); `BotHandler.List`/`Get` respondem `entity.Bot` diretamente; as queries de leitura usam `COALESCE(channels::text[], ARRAY[]::text[])` (caso normal: array, vazio quando não há canal). Não existe `channel_ids` no backend.
 - Tipo no admin: `Bot.channels?: string[]` (ids). Consumidores usam optional chaining/fallback (`bot.channels?.length || 0`, `bot.channels?.includes(...)`, `bot.channels || []`) para tolerar `undefined` e `null` em runtime.
 - Nenhum código trata `Bot.channels` como `Channel[]` (objeto expandido). `channel_ids` desaparece de `web/admin/src` e `web/admin/e2e`.
-- Sem testes unitários em `web/admin/src`: a mudança é de contrato de tipo; a verificação principal é type-check (`tsc --noEmit`) mais greps. E2E existentes: `e2e/bots.spec.ts` já mocka `channels` (`['ch-1']`/`[]`) e não precisa de ajuste; `e2e/bots-custom.spec.ts` (fixture tipada `Bot`) e `e2e/dashboard.spec.ts` (mock JSON) são alinhados. Nenhum teste artificial é adicionado; a checagem comportamental é manual com dados descartáveis via API.
-- O type-check compila o projeto inteiro (`web/admin/tsconfig.json` inclui `**/*.ts` e `**/*.tsx`, inclusive `e2e/`). As tasks do grafo com `tsc` são serializadas (uma por fase, ver `Depends on:`), cada executor roda seus próprios comandos na sua sessão (não há helper compartilhado) e a verificação funcional manual (fora do grafo) é executada depois da verificação estática do controller para o `npm run dev` não escrever `.next/types` lido pelo `tsc`.
+- Sem testes unitários em `web/admin/src`: a mudança é de contrato de tipo; a verificação principal é type-check (`tsc --noEmit`) mais greps. E2E existentes: `e2e/bots-custom.spec.ts` (fixture tipada `Bot`) e `e2e/dashboard.spec.ts` (mock JSON) são alinhados; `e2e/bots.spec.ts` é estendido pela Task 6 para verificar a contagem na lista e **Remove**/**Assign** no detalhe (cobre a Verificação 2 manual dispensada por decisão do operador — desvio registrado).
+- O type-check compila o projeto inteiro (`web/admin/tsconfig.json` inclui `**/*.ts` e `**/*.tsx`, inclusive `e2e/`). As tasks do grafo com `tsc` são serializadas (uma por fase, ver `Depends on:`), cada executor roda seus próprios comandos na sua sessão (não há helper compartilhado) e a verificação funcional manual (fora do grafo) foi dispensada por decisão do operador (desvio registrado; substituída pela Task 6, sem stack).
 - Preparo de dados descartáveis via API só é permitido com os três nomes exatos registrados em local recuperável antes do primeiro `POST` de criação, e limpeza obrigatória por ID/nome, inclusive em falha; nunca excluir bots ou canais preexistentes.
-- Cada task do grafo (Tasks 1–5) escreve exatamente um arquivo; só o controller commita esses arquivos, um a um, após o implementador reportar. O implementador deixa as mudanças não commitadas. As duas verificações obrigatórias (estática e depois funcional) são etapas do controller fora do grafo de tasks — nenhum arquivo artificial é criado para satisfazê-lo.
+- Cada task do grafo (Tasks 1–6) escreve exatamente um arquivo; só o controller commita esses arquivos, um a um, após o implementador reportar. O implementador deixa as mudanças não commitadas. A verificação estática obrigatória é etapa do controller fora do grafo de tasks — nenhum arquivo artificial é criado para satisfazê-lo.
 - `web/admin/package-lock.json` pode aparecer modificado pelo `npm install` em background; não faz parte da mudança e não deve ser commitado (controller restaura antes do PR com `git checkout -- web/admin/package-lock.json`).
 - Não refatorar código adjacente (inclusive o `useState(() => ...)` existente do detalhe): trocar somente os campos/expressões indicados.
 
@@ -93,6 +93,7 @@ Expected: registrar somente `GET /bots: HTTP 200`, `GET /bots/<id>: HTTP 200` e 
 | `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | remove referência legada em `setSelectedChannels` (estado não lido) e detecta canal atribuído via `bot.channels?.includes(channel.id)` | 3 |
 | `web/admin/e2e/bots-custom.spec.ts` | fixture `customBot` (tipada `Bot`): `channel_ids: []` → `channels: []` | 4 |
 | `web/admin/e2e/dashboard.spec.ts` | mock JSON da lista de bots alinhado a `channels: []` | 5 |
+| `web/admin/e2e/bots.spec.ts` | estende a suíte: contagem `1`/`0` na lista e **Remove**/**Assign** no detalhe | 6 |
 
 ---
 
@@ -369,9 +370,45 @@ Expected: exit 0, sem saída.
 
 ---
 
+## Phase 6: Regressão e2e dos canais
+
+> **Execution:** non-blocking — level 6 of the dependency graph. 1 task, one subagent, dispatched as soon as its `Depends on:` task is approved and committed.
+
+### Task 6: Regressão e2e em `bots.spec.ts` — contagem na lista e Remove/Assign no detalhe
+
+**Depends on:** [5] — consome o código commitado das Tasks 1–5; o teste lê `bot.channels` refletido na lista (`bots/page.tsx`) e no detalhe (`bots/[id]/page.tsx`).
+
+**Files:**
+- Modify: `web/admin/e2e/bots.spec.ts`
+
+**Verify:** Run (de `web/admin`): `npx playwright test e2e/bots.spec.ts` — Expected: PASS (5 testes: 3 existentes + 2 novos). Se a porta 3000 estiver ocupada pelo admin da stack, rodar com o dev server do worktree em porta livre e config temporária apontando para ela (sem alterar `playwright.config.ts`).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: contrato `Bot.channels?: string[]` e os consumidores das Tasks 1–5.
+- Produces: cobertura automatizada da regressão comportamental; nenhuma task depende desta.
+
+**Desvio registrado:** a Verificação 2 (funcional manual com dados descartáveis na stack) foi dispensada por decisão explícita do operador na execução do PR #4; esta task cobre o critério comportamental via route mocks, sem exigir a stack docker.
+
+- [ ] **Step 1: Estender fixtures e rotas do spec**
+
+Em `web/admin/e2e/bots.spec.ts`, manter os dois bots mockados (`channels: ['ch-1']` e `channels: []`) e mockar `/channels` com dois canais (`ch-1` e `ch-2`), além de `/bots/bot-1` e `/knowledge-bases` para o detalhe.
+
+- [ ] **Step 2: Adicionar os testes**
+
+Teste da lista: assertir `1 channels` e `0 channels` visíveis em `/bots`. Teste do detalhe de `/bots/bot-1`: na aba **Channels**, o canal presente em `bot.channels` (`ch-1`) oferece o botão **Remove** (e não **Assign**), e o canal não atribuído (`ch-2`) oferece **Assign** (e não **Remove**).
+
+- [ ] **Step 3: Rodar a regressão**
+
+Run (de `web/admin`): `npx playwright test e2e/bots.spec.ts`
+Expected: PASS em 5 testes. Registrar o resultado na entrega/report.
+
+---
+
 ## Verificações obrigatórias do controller (fora do grafo de tasks)
 
-Executar somente depois da Task 5 aprovada e commitada, nesta ordem: (1) verificação estática global, (2) verificação funcional manual com dados descartáveis. Não são tasks do grafo e não criam arquivos no repositório; o controller registra as saídas.
+Executar depois da Task 6 aprovada e commitada: (1) verificação estática global; (2) verificação funcional manual — dispensada por decisão do operador (desvio registrado no PR #4), coberta pela regressão automatizada da Task 6. Não são tasks do grafo e não criam arquivos no repositório; o controller registra as saídas.
 
 ### Verificação 1: Estática global (grep, type-check e escopo)
 
@@ -397,9 +434,11 @@ Run (raiz): `git status --short -- web/admin/package-lock.json`
 Expected: sem saída (restaurado se modificado pelo `npm install` em background).
 
 Run (raiz): `git diff --stat main...HEAD` (ou `git status --short` se ainda não commitado)
-Expected: somente os 5 arquivos das Tasks 1–5 e docs do plano; nenhum arquivo em `internal/` ou `cmd/`.
+Expected: somente os 6 arquivos das Tasks 1–6 e docs do plano; nenhum arquivo em `internal/` ou `cmd/`.
 
 ### Verificação 2: Funcional manual com dados descartáveis via API (controller com o operador)
+
+**Desvio registrado:** não executada por decisão explícita do operador na execução do PR #4; a regressão correspondente passa a ser automatizada pela Task 6 (`web/admin/e2e/bots.spec.ts`, sem exigir a stack). Mantida abaixo apenas como referência.
 
 Pré-requisito: Verificação 1 aprovada. Requer login interativo do operador e navegador; registrar apenas IDs, arrays de `channels` e o resultado visual.
 
