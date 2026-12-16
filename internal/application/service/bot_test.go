@@ -1490,3 +1490,81 @@ func TestBotService_RejectsBlankModel(t *testing.T) {
 		})
 	}
 }
+
+func TestBotService_UnrelatedEditsAllowedWithLegacyBlankModel(t *testing.T) {
+	ctx := context.Background()
+	providers := []entity.AIProviderType{entity.AIProviderOpenAI, entity.AIProviderCustom}
+
+	for _, provider := range providers {
+		for _, model := range []string{"", "   "} {
+			newLegacyBot := func() (*MockBotRepository, *BotServiceImpl) {
+				botRepo := NewMockBotRepository()
+				svc := newTestBotService(botRepo, nil, nil)
+				bot := entity.NewBot("tenant-1", "Legacy Bot", entity.BotTypeAI, provider, model)
+				bot.ID = "bot-1"
+				if provider == entity.AIProviderCustom {
+					bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+					bot.Config.CustomAPIKey = "sk-stored"
+				}
+				botRepo.Bots["bot-1"] = bot
+				return botRepo, svc
+			}
+
+			t.Run(fmt.Sprintf("%s update model %q", provider, model), func(t *testing.T) {
+				botRepo, svc := newLegacyBot()
+				newName := "Renamed"
+				if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{Name: &newName}); err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				if botRepo.Bots["bot-1"].Name != "Renamed" {
+					t.Fatalf("name not updated, got %q", botRepo.Bots["bot-1"].Name)
+				}
+				if botRepo.Bots["bot-1"].Model != model {
+					t.Fatalf("legacy model must be preserved, got %q", botRepo.Bots["bot-1"].Model)
+				}
+			})
+
+			t.Run(fmt.Sprintf("%s update config model %q", provider, model), func(t *testing.T) {
+				botRepo, svc := newLegacyBot()
+				cfg := botRepo.Bots["bot-1"].Config
+				cfg.CustomAPIKey = ""
+				cfg.SystemPrompt = "novo prompt"
+				if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				if botRepo.Bots["bot-1"].Config.SystemPrompt != "novo prompt" {
+					t.Fatalf("prompt not updated, got %q", botRepo.Bots["bot-1"].Config.SystemPrompt)
+				}
+				if botRepo.Bots["bot-1"].Model != model {
+					t.Fatalf("legacy model must be preserved, got %q", botRepo.Bots["bot-1"].Model)
+				}
+			})
+		}
+	}
+}
+
+func TestBotService_Update_ConversionToCustomRejectsBlankModel(t *testing.T) {
+	ctx := context.Background()
+	for _, model := range []string{"", "   "} {
+		t.Run(fmt.Sprintf("model %q", model), func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, nil)
+			bot := entity.NewBot("tenant-1", "Legacy Bot", entity.BotTypeAI, entity.AIProviderOpenAI, model)
+			bot.ID = "bot-1"
+			botRepo.Bots["bot-1"] = bot
+
+			custom := entity.AIProviderCustom
+			baseURL := "https://api.exemplo.com/v1"
+			if _, err := svc.Update(ctx, "bot-1", &UpdateBotInput{
+				Provider:      &custom,
+				CustomBaseURL: &baseURL,
+				Tokenless:     true,
+			}); !apperrors.IsValidation(err) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+			if botRepo.Bots["bot-1"].Provider != entity.AIProviderOpenAI {
+				t.Fatal("rejected conversion must not change provider")
+			}
+		})
+	}
+}

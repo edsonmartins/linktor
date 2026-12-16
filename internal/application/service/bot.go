@@ -90,7 +90,7 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	if err := validateModel(input.Model); err != nil {
 		return nil, err
 	}
-	if err := validateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
+	if err := ValidateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
 		return nil, err
 	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
@@ -185,7 +185,7 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 
 	newKey := ""
 	if input.CustomAPIKey != nil {
-		if err := validateCustomAPIKeyInput(*input.CustomAPIKey); err != nil {
+		if err := ValidateCustomAPIKeyInput(*input.CustomAPIKey); err != nil {
 			return nil, err
 		}
 		if *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret {
@@ -193,8 +193,12 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		}
 	}
 
-	if err := validateModel(bot.Model); err != nil {
-		return nil, err
+	// Legacy bots may carry an empty model; only a model supplied or changed by
+	// the request (including conversion to custom) is validated.
+	if input.Model != nil || (bot.Provider == entity.AIProviderCustom && loaded.Provider != entity.AIProviderCustom) {
+		if err := validateModel(bot.Model); err != nil {
+			return nil, err
+		}
 	}
 	if err := normalizeCustomConfig(&bot, input.CustomBaseURL != nil); err != nil {
 		return nil, err
@@ -638,7 +642,7 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
 
-	if err := validateCustomAPIKeyInput(config.CustomAPIKey); err != nil {
+	if err := ValidateCustomAPIKeyInput(config.CustomAPIKey); err != nil {
 		return err
 	}
 	newKey := ""
@@ -652,16 +656,17 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	urlChanged := config.CustomBaseURL != bot.Config.CustomBaseURL
 
 	bot.Config = config
+	// A legacy bot may carry an empty model; validate only an explicit change.
 	if model != nil {
 		bot.Model = *model
+		if err := validateModel(bot.Model); err != nil {
+			return err
+		}
 	}
 	// bot.Config = config above replaced the transient field; carry the pre-edit
 	// URL so the repository verifies the destination atomically, even when empty.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
 	bot.Config.OriginalCustomBaseURLSet = true
-	if err := validateModel(bot.Model); err != nil {
-		return err
-	}
 	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
@@ -863,11 +868,12 @@ func formatEscalationReason(rule *entity.EscalationRule) string {
 // token causes false positives that silently break discovery and inference.
 const minCustomAPIKeyLength = 8
 
-// validateCustomAPIKeyInput rejects a non-empty key that egress.NormalizeAPIKey
+// ValidateCustomAPIKeyInput rejects a non-empty key that egress.NormalizeAPIKey
 // turns into an empty credential (only spaces/tabs) and any key shorter than
 // minCustomAPIKeyLength. An empty credential would count as a new key while the
-// request carries no Authorization header.
-func validateCustomAPIKeyInput(raw string) error {
+// request carries no Authorization header. Discovery validates explicitly
+// supplied keys with the same rule; stored legacy tokens are not revalidated.
+func ValidateCustomAPIKeyInput(raw string) error {
 	if raw == "" {
 		return nil
 	}
@@ -974,7 +980,8 @@ func validateProvider(provider entity.AIProviderType) error {
 }
 
 // validateCustomBotConfig enforces the custom-provider base URL requirements.
-// The model is validated separately by validateModel; the token stays optional.
+// The model is validated by validateModel on create, explicit model changes and
+// conversion to custom; the token stays optional.
 func validateCustomBotConfig(bot *entity.Bot) error {
 	if bot.Provider != entity.AIProviderCustom {
 		return nil

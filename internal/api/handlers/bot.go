@@ -745,9 +745,13 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 		}
 	}
 
-	if req.APIKey != "" && egress.NormalizeAPIKey(req.APIKey) == "" {
-		RespondValidationError(c, "api_key must not be blank", nil)
-		return
+	// An explicitly supplied key must satisfy the same contract as save.
+	// Stored legacy tokens resolved via bot_id are intentionally not revalidated.
+	if req.APIKey != "" {
+		if err := service.ValidateCustomAPIKeyInput(req.APIKey); err != nil {
+			RespondError(c, err)
+			return
+		}
 	}
 
 	apiKey := ""
