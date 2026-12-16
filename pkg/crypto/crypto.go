@@ -82,7 +82,8 @@ func IsEncrypted(value string) bool {
 
 // Encrypt returns an authenticated, prefixed ciphertext for plaintext. Empty
 // strings are returned unchanged so that absent secrets stay absent (and remain
-// queryable as "").
+// queryable as ""). Values already carrying the enc prefix are returned as-is
+// (idempotence for persisted ciphertext).
 func (e *Encryptor) Encrypt(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
@@ -91,12 +92,20 @@ func (e *Encryptor) Encrypt(plaintext string) (string, error) {
 	if IsEncrypted(plaintext) {
 		return plaintext, nil
 	}
+	return e.EncryptPlaintext(plaintext)
+}
 
+// EncryptPlaintext encrypts plaintext unconditionally, even when the plaintext
+// happens to start with the enc prefix. Use this for values freshly received
+// from a caller so a credential cannot be mistaken for stored ciphertext.
+func (e *Encryptor) EncryptPlaintext(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
 	nonce := make([]byte, e.gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-
 	sealed := e.gcm.Seal(nonce, nonce, []byte(plaintext), nil)
 	return encPrefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
