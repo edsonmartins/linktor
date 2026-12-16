@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -18,8 +19,9 @@ import (
 
 // mockBotRepository is an inline mock for BotRepository
 type mockBotRepository struct {
-	Bots        map[string]*entity.Bot
-	ReturnError error
+	Bots           map[string]*entity.Bot
+	ReturnError    error
+	LastListParams *repository.ListParams
 }
 
 func newMockBotRepository() *mockBotRepository {
@@ -48,12 +50,13 @@ func (m *mockBotRepository) FindByID(ctx context.Context, id string) (*entity.Bo
 }
 
 func (m *mockBotRepository) FindByTenant(ctx context.Context, tenantID string, params *repository.ListParams) ([]*entity.Bot, int64, error) {
+	m.LastListParams = params
 	if m.ReturnError != nil {
 		return nil, 0, m.ReturnError
 	}
 	var result []*entity.Bot
 	for _, b := range m.Bots {
-		if b.TenantID == tenantID {
+		if b.TenantID == tenantID && (params.Status == "" || string(b.Status) == params.Status) {
 			result = append(result, b)
 		}
 	}
@@ -501,4 +504,118 @@ func TestBotHandler_AssignChannel_InvalidBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, resp.Success)
 	assert.Equal(t, "VALIDATION_ERROR", resp.Error.Code)
+}
+
+func TestBotHandler_List_StatusFilter(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=active"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "active", botRepo.LastListParams.Status)
+}
+
+func TestBotHandler_List_NoResultsReturnsEmptyArray(t *testing.T) {
+	handler, _, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=inactive"
+
+	handler.List(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var rawResp map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+	assert.JSONEq(t, `[]`, string(rawResp["data"]))
+
+	var pagination struct {
+		Total int64 `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal(rawResp["pagination"], &pagination))
+	assert.Equal(t, int64(0), pagination.Total)
+}
+
+func TestBotHandler_List_InvalidStatus(t *testing.T) {
+	handler, _, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=bogus"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestBotHandler_List_StatusFilterTraining(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	botRepo.Bots["bot-active"] = &entity.Bot{ID: "bot-active", TenantID: "tenant-1", Status: entity.BotStatusActive}
+	botRepo.Bots["bot-inactive"] = &entity.Bot{ID: "bot-inactive", TenantID: "tenant-1", Status: entity.BotStatusInactive}
+	botRepo.Bots["bot-training"] = &entity.Bot{ID: "bot-training", TenantID: "tenant-1", Status: entity.BotStatusTraining}
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=training"
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "training", botRepo.LastListParams.Status)
+
+	var rawResp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+	dataList, ok := rawResp["data"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, dataList, 1)
+	assert.Equal(t, "bot-training", dataList[0].(map[string]interface{})["id"])
+}
+
+func TestBotHandler_List_EmptyStatusEqualsUnfiltered(t *testing.T) {
+	handler, botRepo, _ := setupBotTest(t)
+
+	for id, status := range map[string]entity.BotStatus{
+		"bot-1": entity.BotStatusActive,
+		"bot-2": entity.BotStatusInactive,
+		"bot-3": entity.BotStatusTraining,
+	} {
+		botRepo.Bots[id] = &entity.Bot{ID: id, TenantID: "tenant-1", Status: status}
+	}
+
+	idsFrom := func(rawQuery string) []string {
+		w, c := newTestContext(http.MethodGet, "/bots", nil)
+		c.Set("tenant_id", "tenant-1")
+		c.Request.URL.RawQuery = rawQuery
+		handler.List(c)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var rawResp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+		ids := make([]string, 0, len(rawResp.Data))
+		for _, bot := range rawResp.Data {
+			ids = append(ids, bot.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	unfiltered := idsFrom("page=1&page_size=20")
+	emptyStatus := idsFrom("page=1&page_size=20&status=")
+
+	require.NotNil(t, botRepo.LastListParams)
+	assert.Equal(t, "", botRepo.LastListParams.Status)
+	assert.Equal(t, unfiltered, emptyStatus)
+	assert.Len(t, emptyStatus, 3)
 }
