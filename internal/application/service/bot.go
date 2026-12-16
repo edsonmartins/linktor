@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -856,12 +857,26 @@ func formatEscalationReason(rule *entity.EscalationRule) string {
 
 // Note: ExtractKeywords is defined in intent.go
 
+// minCustomAPIKeyLength is the shortest accepted custom API token. The
+// reflection filter (openai checkCustomResponse, handler fetchCustomModels)
+// rejects responses containing the token as a substring, so a short common
+// token causes false positives that silently break discovery and inference.
+const minCustomAPIKeyLength = 8
+
 // validateCustomAPIKeyInput rejects a non-empty key that egress.NormalizeAPIKey
-// turns into an empty credential (only spaces/tabs). Allowing it would count
-// as a new key while the request carries no Authorization header.
+// turns into an empty credential (only spaces/tabs) and any key shorter than
+// minCustomAPIKeyLength. An empty credential would count as a new key while the
+// request carries no Authorization header.
 func validateCustomAPIKeyInput(raw string) error {
-	if raw != "" && egress.NormalizeAPIKey(raw) == "" {
+	if raw == "" {
+		return nil
+	}
+	normalized := egress.NormalizeAPIKey(raw)
+	if normalized == "" {
 		return errors.New(errors.ErrCodeBadRequest, "custom_api_key must not be blank")
+	}
+	if len(normalized) < minCustomAPIKeyLength {
+		return errors.New(errors.ErrCodeBadRequest, "custom_api_key must be at least 8 characters")
 	}
 	return nil
 }
@@ -940,6 +955,9 @@ func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, token
 }
 
 func validateModel(model string) error {
+	if strings.TrimSpace(model) == "" {
+		return errors.New(errors.ErrCodeBadRequest, "model is required")
+	}
 	if utf8.RuneCountInString(model) > entity.MaxBotModelLength {
 		return errors.New(errors.ErrCodeBadRequest, "model must be at most 100 characters")
 	}
@@ -955,8 +973,8 @@ func validateProvider(provider entity.AIProviderType) error {
 	}
 }
 
-// validateCustomBotConfig enforces the custom-provider requirements: valid
-// base URL and non-empty model. The token stays optional.
+// validateCustomBotConfig enforces the custom-provider base URL requirements.
+// The model is validated separately by validateModel; the token stays optional.
 func validateCustomBotConfig(bot *entity.Bot) error {
 	if bot.Provider != entity.AIProviderCustom {
 		return nil
@@ -966,9 +984,6 @@ func validateCustomBotConfig(bot *entity.Bot) error {
 	}
 	if _, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL); err != nil {
 		return errors.New(errors.ErrCodeBadRequest, "invalid custom_base_url: "+err.Error())
-	}
-	if bot.Model == "" {
-		return errors.New(errors.ErrCodeBadRequest, "model is required when provider is custom")
 	}
 	return nil
 }
