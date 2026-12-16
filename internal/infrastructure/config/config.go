@@ -16,6 +16,15 @@ type Config struct {
 	JWT      JWTConfig      `mapstructure:"jwt"`
 	Log      LogConfig      `mapstructure:"log"`
 	Crypto   CryptoConfig   `mapstructure:"crypto"`
+	// RateLimit caps the authenticated API per tenant. Login and webhooks keep
+	// their own fixed limits.
+	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
+}
+
+// RateLimitConfig holds the per-tenant limit of the authenticated API. Every API
+// key and every panel user of a tenant share the same budget.
+type RateLimitConfig struct {
+	RequestsPerMinute int `mapstructure:"requests_per_minute"`
 }
 
 // CryptoConfig holds secret-at-rest encryption configuration. EncryptionKey is
@@ -208,6 +217,9 @@ func setDefaults() {
 	viper.SetDefault("jwt.cookie_secure", true) // override to false for local http dev
 	viper.SetDefault("jwt.cookie_domain", "")
 	viper.SetDefault("jwt.cookie_same_site", "lax")
+
+	// Rate limit defaults (authenticated API, per tenant)
+	viper.SetDefault("rate_limit.requests_per_minute", 100)
 
 	// Log defaults
 	viper.SetDefault("log.level", "info")

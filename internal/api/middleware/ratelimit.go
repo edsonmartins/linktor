@@ -30,6 +30,16 @@ func DefaultRateLimiterConfig() *RateLimiterConfig {
 	}
 }
 
+// RateLimiterConfigPerMinute is the default config with requestsPerMinute per
+// window of one minute; zero or negative keeps the default.
+func RateLimiterConfigPerMinute(requestsPerMinute int) *RateLimiterConfig {
+	config := DefaultRateLimiterConfig()
+	if requestsPerMinute > 0 {
+		config.RequestsPerWindow = requestsPerMinute
+	}
+	return config
+}
+
 // RateLimiter implements token bucket rate limiting with Redis
 type RateLimiter struct {
 	redis  *redis.Client
