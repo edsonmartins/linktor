@@ -39,8 +39,11 @@ var nonPublicPrefixes = []*net.IPNet{
 	mustParseCIDR("203.0.113.0/24"),  // TEST-NET-3 RFC 5737
 	mustParseCIDR("240.0.0.0/4"),     // reserved for future use and limited broadcast
 	mustParseCIDR("100::/64"),        // discard-only RFC 6666
+	mustParseCIDR("2001::/32"),       // Teredo tunneling and IANA special use RFC 4380
 	mustParseCIDR("2001:db8::/32"),   // documentation RFC 3849
+	mustParseCIDR("2002::/16"),       // 6to4 RFC 3056
 	mustParseCIDR("fec0::/10"),       // deprecated site-local RFC 3879
+	mustParseCIDR("64:ff9b::/96"),    // NAT64 well-known prefix RFC 6052
 	mustParseCIDR("64:ff9b:1::/48"),  // local-use NAT64 RFC 8215
 }
 
