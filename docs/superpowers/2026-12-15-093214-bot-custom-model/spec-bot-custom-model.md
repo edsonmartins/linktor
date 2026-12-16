@@ -37,6 +37,7 @@ Request:
 { "base_url": "https://api.exemplo.com/v1", "api_key": "opcional", "bot_id": "opcional" }
 ```
 - Se `api_key` ausente e `bot_id` informado, usa o `custom_api_key` salvo do bot (busca tenant-scoped); permite **Ver modelos** em edição sem reenviar o token.
+- `api_key` fornecido explicitamente deve ter no mínimo 8 bytes após a normalização (espaços/tabs à direita removidos, a mesma do save) e não pode ficar em branco; senão retorna `400` sem chamar o endpoint. Tokens legados recuperados via `bot_id` não são revalidados. O mínimo evita falsos positivos do filtro de reflexão (ids de modelo ou respostas contendo o token como substring são descartados).
 - Valida `base_url` (`http` ou `https`, não vazia); retorna `400` se inválida.
 - Chama `GET {base_url}/models` (remove `/` final), timeout de 10s; resposta OpenAI-compatible `{ "data": [{ "id": "..." }] }` normalizada para:
 ```json
@@ -45,7 +46,7 @@ Request:
 - Erros externos (401/403, conexão recusada, timeout, JSON inválido) retornam erro legível (502 ou 400 conforme o caso) sem expor o token.
 
 **Create/Update de bot:** `CreateBotRequest` aceita `provider:"custom"` e os campos `custom_base_url`, `custom_api_key`; `UpdateBotRequest` aceita também `provider` e os mesmos campos custom; `UpdateBotConfigRequest` (`PUT /bots/:id/config`) aceita os mesmos campos custom (e `model` quando o formulário do detalhe salvar o modelo escolhido).
-- Quando `provider == "custom"`: exige `custom_base_url` válida (http/https) e `model` não vazio; token opcional. Senão `400`.
+- Quando `provider == "custom"`: exige `custom_base_url` válida (http/https) e `model` não vazio na criação, na alteração explícita do `model` e na conversão para `custom`; token opcional (mínimo de 8 bytes quando fornecido, vazio/`__redacted__` preserva o salvo). Edições não relacionadas de bots legados com `model` vazio/whitespace seguem permitidas. Senão `400`.
 - A resposta de bot (Get/List/Create/Update) redige `custom_api_key`.
 
 ### 3. Runtime de inferência

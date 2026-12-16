@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,7 +50,7 @@ func TestBotHandler_CustomModels_Success(t *testing.T) {
 	handler, _ := setupCustomModelsTest(t)
 	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
 		BaseURL: srv.URL,
-		APIKey:  "sk-test",
+		APIKey:  "sk-test-key",
 	})
 	c.Set("tenant_id", "tenant-1")
 
@@ -57,7 +58,7 @@ func TestBotHandler_CustomModels_Success(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "/models", gotPath)
-	assert.Equal(t, "Bearer sk-test", gotAuth)
+	assert.Equal(t, "Bearer sk-test-key", gotAuth)
 	models := decodeCustomModels(t, w.Body.Bytes())
 	require.Len(t, models, 2)
 	assert.Equal(t, "modelo-1", models[0].ID)
@@ -232,13 +233,13 @@ func TestBotHandler_CustomModels_UnavailableStoredCredentialRejected(t *testing.
 	w, c = newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
 		BaseURL: srv.URL + "/v1",
 		BotID:   "bot-1",
-		APIKey:  "sk-new",
+		APIKey:  "sk-new-key",
 	})
 	c.Set("tenant_id", "tenant-1")
 	handler.CustomModels(c)
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, int32(1), hits.Load())
-	assert.Equal(t, "Bearer sk-new", gotAuth)
+	assert.Equal(t, "Bearer sk-new-key", gotAuth)
 }
 
 func TestBotHandler_CustomModels_InvalidURL(t *testing.T) {
@@ -375,7 +376,7 @@ func TestBotHandler_CustomModels_TokenlessAndAPIKeyConflict(t *testing.T) {
 	handler, _ := setupCustomModelsTest(t)
 	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
 		BaseURL:   "https://api.exemplo.com/v1",
-		APIKey:    "sk-test",
+		APIKey:    "sk-test-key",
 		Tokenless: true,
 	})
 	c.Set("tenant_id", "tenant-1")
@@ -511,4 +512,78 @@ func TestBotHandler_CustomModels_RejectsBlankAPIKey(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 		assert.Zero(t, hits.Load(), "blank stored key must not trigger an unauthenticated call")
 	})
+}
+
+func TestBotHandler_CustomModels_RejectsShortExplicitAPIKey(t *testing.T) {
+	var hits atomic.Int32
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"modelo-1"}]}`))
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	shortKeys := []string{"sk-1", "1234567", "sk-1234 \t"} // below 8 bytes after normalization
+	for _, key := range shortKeys {
+		t.Run(fmt.Sprintf("%q", key), func(t *testing.T) {
+			w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+				BaseURL: srv.URL,
+				APIKey:  key,
+			})
+			c.Set("tenant_id", "tenant-1")
+			handler.CustomModels(c)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.NotContains(t, w.Body.String(), key)
+			assert.Zero(t, hits.Load(), "short api_key must not trigger an HTTP call")
+		})
+	}
+
+	// Exactly 8 bytes after trimming trailing whitespace is accepted and sent
+	// normalized (trimmed), the same credential the save path accepts.
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  "sk-12345 \t",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, int32(1), hits.Load())
+	assert.Equal(t, "Bearer sk-12345", gotAuth)
+}
+
+func TestBotHandler_CustomModels_BotIDDoesNotRevalidateLegacyShortToken(t *testing.T) {
+	const legacyToken = "sk-old" // 6 bytes: shorter than the save minimum
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"modelo-1"}]}`))
+	}))
+	defer srv.Close()
+
+	handler, botRepo := setupCustomModelsTest(t)
+	botRepo.Bots["bot-1"] = &entity.Bot{
+		ID:       "bot-1",
+		TenantID: "tenant-1",
+		Provider: entity.AIProviderCustom,
+		Config: entity.BotConfig{
+			CustomBaseURL: srv.URL + "/v1",
+			CustomAPIKey:  legacyToken,
+		},
+	}
+
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL + "/v1/",
+		BotID:   "bot-1",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "Bearer "+legacyToken, gotAuth)
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.Len(t, models, 1)
+	assert.Equal(t, "modelo-1", models[0].ID)
 }
