@@ -165,6 +165,7 @@ function ConversationItem({ conversation }: { conversation: Conversation }) {
 export default function DashboardPage() {
   const t = useTranslations('dashboard')
   const tBots = useTranslations('bots')
+  const tCommon = useTranslations('common')
 
   // Fetch analytics overview
   const { data: analytics, isLoading: analyticsLoading } = useQuery({
@@ -189,7 +190,7 @@ export default function DashboardPage() {
   })
 
   // Fetch active bots
-  const { data: botsData } = useQuery({
+  const { data: botsData, isLoading: botsLoading } = useQuery({
     queryKey: queryKeys.bots.list({ status: 'active' }),
     queryFn: () => api.get<PaginatedResponse<BotType>>('/bots', { status: 'active' }),
   })
@@ -201,7 +202,13 @@ export default function DashboardPage() {
   })
 
   const channels = channelsData || []
-  const activeBots = botsData?.pagination?.total || botsData?.data?.length || 0
+  const activeBotsTotal = botsData?.pagination?.total
+  const activeBotsValue =
+    activeBotsTotal !== undefined
+      ? activeBotsTotal.toLocaleString()
+      : botsLoading
+        ? tCommon('loading')
+        : tCommon('notAvailable')
   const totalContacts = contactsData?.meta?.total_items || contactsData?.data?.length || 0
 
   const statsLoading = analyticsLoading
@@ -261,7 +268,7 @@ export default function DashboardPage() {
                 />
                 <StatCard
                   title={tBots('activeBots')}
-                  value={activeBots.toLocaleString()}
+                  value={activeBotsValue}
                   icon={<Bot className="h-[17px] w-[17px]" />}
                   accent="teal"
                 />
