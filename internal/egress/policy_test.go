@@ -66,6 +66,12 @@ func TestIsBlockedIP(t *testing.T) {
 		"100::1", "2001:db8::1", "fec0::1", "64:ff9b:1::1",
 	}
 	alwaysBlocked := []string{"169.254.169.254", "fe80::1", "224.0.0.251", "239.255.255.250", "0.0.0.0", "::"}
+	// Transition prefixes embed IPv4 and can map to loopback/private IPv4.
+	transition := []string{
+		"64:ff9b::7f00:0001", // well-known NAT64 (RFC 6052) embedding 127.0.0.1
+		"2002:7f00:0001::",   // 6to4 (RFC 3056) embedding 127.0.0.1
+		"2001::1",            // Teredo (RFC 4380)
+	}
 
 	for _, addr := range local {
 		ip := net.ParseIP(addr)
@@ -77,6 +83,12 @@ func TestIsBlockedIP(t *testing.T) {
 		ip := net.ParseIP(addr)
 		require.NotNil(t, ip, addr)
 		assert.True(t, isBlockedIP(ip, false), "default policy must block non-public %s", addr)
+	}
+	for _, addr := range transition {
+		ip := net.ParseIP(addr)
+		require.NotNil(t, ip, addr)
+		assert.True(t, isBlockedIP(ip, false), "default policy must block transition %s", addr)
+		assert.False(t, isBlockedIP(ip, true), "AllowLocal must release %s", addr)
 	}
 	for _, addr := range alwaysBlocked {
 		ip := net.ParseIP(addr)
