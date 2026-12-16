@@ -70,6 +70,7 @@ coverage/
 
 # Local config
 config.local.yaml
+.opencode/
 
 # Secrets
 *.pem
