@@ -123,7 +123,9 @@ type TestBotRequest struct {
 // @Param        page_size query int false "Page size" default(20)
 // @Param        sort_by query string false "Sort field" default(created_at)
 // @Param        sort_dir query string false "Sort direction (asc, desc)" default(desc)
-// @Success      200 {object} Response{data=[]entity.Bot}
+// @Param        status query string false "Filter by bot status (active, inactive, training). Empty omits the filter" Enums(active, inactive, training)
+// @Success      200 {object} PaginatedResponse{data=[]entity.Bot}
+// @Failure      400 {object} Response
 // @Failure      401 {object} Response
 // @Router       /bots [get]
 func (h *BotHandler) List(c *gin.Context) {
@@ -136,11 +138,18 @@ func (h *BotHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 
+	status := c.Query("status")
+	if status != "" && !validBotStatus(status) {
+		RespondValidationError(c, "invalid status filter", nil)
+		return
+	}
+
 	params := &repository.ListParams{
 		Page:     page,
 		PageSize: pageSize,
 		SortBy:   c.DefaultQuery("sort_by", "created_at"),
 		SortDir:  c.DefaultQuery("sort_dir", "desc"),
+		Status:   status,
 	}
 
 	bots, total, err := h.botService.List(c.Request.Context(), tenantID, params)
@@ -148,8 +157,19 @@ func (h *BotHandler) List(c *gin.Context) {
 		RespondError(c, err)
 		return
 	}
+	if bots == nil {
+		bots = []*entity.Bot{}
+	}
 
 	RespondPaginated(c, bots, total, params.Page, params.PageSize)
+}
+
+func validBotStatus(s string) bool {
+	switch entity.BotStatus(s) {
+	case entity.BotStatusActive, entity.BotStatusInactive, entity.BotStatusTraining:
+		return true
+	}
+	return false
 }
 
 // Create godoc

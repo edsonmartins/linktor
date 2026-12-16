@@ -186,7 +186,7 @@ function BotCard({
                 <Settings className="h-4 w-4 mr-2" />
                 {t('configure')}
               </DropdownMenuItem>
-              {bot.is_active ? (
+              {bot.status === 'active' ? (
                 <DropdownMenuItem onClick={onDeactivate}>
                   <Pause className="h-4 w-4 mr-2" />
                   {t('deactivate')}
@@ -208,7 +208,7 @@ function BotCard({
       </CardHeader>
       <CardContent className="pt-0">
         <div className="flex items-center justify-between">
-          <StatusBadge isActive={bot.is_active} tCommon={tCommon} />
+          <StatusBadge isActive={bot.status === 'active'} tCommon={tCommon} />
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Badge variant="outline" className="font-mono text-xs">
               {bot.channel_ids?.length || 0} {t('channels')}

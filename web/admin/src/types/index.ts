@@ -650,6 +650,8 @@ export type BotType = 'customer_service' | 'sales' | 'faq' | 'custom'
 export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom'
 export type EscalationRuleType = 'low_confidence' | 'sentiment' | 'keyword' | 'intent' | 'user_request'
 
+export type BotStatus = 'active' | 'inactive' | 'training'
+
 export interface Bot {
   id: string
   tenant_id: string
@@ -658,7 +660,7 @@ export interface Bot {
   provider: AIProvider
   model: string
   config: BotConfig
-  is_active: boolean
+  status: BotStatus
   channel_ids: string[]
   created_at: string
   updated_at: string
