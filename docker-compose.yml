@@ -65,11 +65,13 @@ services:
       - linktor-network
 
   # MinIO - S3 Compatible Storage for Media
-  # NOTE: MinIO ended community Docker image publishing in Oct/2025; this is the
-  # last known-good pinned release. Migrating to an actively-maintained image
-  # (bitnami/minio, chainguard) is tracked as a follow-up decision.
+  # NOTE: silo is the MinIO-compatible replacement after MinIO ended community
+  # Docker image publishing in Oct/2025. `latest` is the operator's choice;
+  # Docker Compose's default pull policy re-fetches `latest`, so a plain
+  # `docker compose up` can upgrade the image automatically without an
+  # explicit `pull`.
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/silo:latest
     <<: *restart
     container_name: linktor-minio
     command: server /data --console-address ":9001"
