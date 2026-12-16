@@ -24,6 +24,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 
 	repo := NewBotRepository(db)
 	tenantID := seedTenant(t, ctx, db)
+	otherTenantID := seedTenant(t, ctx, db)
 
 	newBot := func(status entity.BotStatus) *entity.Bot {
 		b := &entity.Bot{
@@ -56,6 +57,18 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	if err := repo.Update(ctx, botI); err != nil {
 		t.Fatalf("rename i: %v", err)
 	}
+	otherBot := &entity.Bot{
+		ID:       uuid.New().String(),
+		TenantID: otherTenantID,
+		Name:     "bot-other-tenant-active",
+		Type:     entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI,
+		Model:    "gpt-4",
+		Status:   entity.BotStatusActive,
+	}
+	if err := repo.Create(ctx, otherBot); err != nil {
+		t.Fatalf("create other tenant bot: %v", err)
+	}
 
 	bots, total, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
 		Page: 1, PageSize: 20, SortBy: "created_at", SortDir: "desc", Status: "active",
@@ -72,6 +85,9 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		}
 		if b.ID == botT.ID {
 			t.Fatalf("active list included the training bot %s", botT.ID)
+		}
+		if b.ID == otherBot.ID {
+			t.Fatalf("active list included another tenant's bot %s", otherBot.ID)
 		}
 	}
 
@@ -103,6 +119,11 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 	}
 	if totalAll != 4 || len(allBots) != 4 {
 		t.Fatalf("unfiltered total = %d, want 4 (active x2, inactive, training)", totalAll)
+	}
+	for _, b := range allBots {
+		if b.ID == otherBot.ID {
+			t.Fatalf("unfiltered list included another tenant's bot %s", otherBot.ID)
+		}
 	}
 
 	emptyStatus, totalEmpty, err := repo.FindByTenant(ctx, tenantID, &repository.ListParams{
