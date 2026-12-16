@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route, type Locator } from '@playwright/test'
+import type { Bot } from '../src/types'
 import { setupAuth } from './helpers'
 
 // "Modelo custom por bot": the admin lets a bot point at an operator-owned
@@ -35,21 +36,21 @@ const baseConfig = {
   escalation_rules: [],
 }
 
-const customBot = (customBaseUrl: string) => ({
+const customBot = (customBaseUrl: string): Bot => ({
   id: 'bot-1',
   tenant_id: 'tenant-1',
   name: 'Bot Custom',
   type: 'customer_service',
   provider: 'custom',
   model: 'modelo-1',
-  is_active: true,
+  status: 'active',
   channel_ids: [],
   config: { ...baseConfig, custom_base_url: customBaseUrl, custom_api_key: '__redacted__' },
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-15T00:00:00Z',
 })
 
-const openaiBot = {
+const openaiBot: Bot = {
   ...customBot(''),
   provider: 'openai',
   model: 'gpt-4',
@@ -82,7 +83,7 @@ type DetailCaptures = { botPuts: Body[]; configPuts: Body[] }
 
 // The detail page loads: bot, channels, knowledge bases; saves go to
 // PUT /bots/:id (bot fields) and PUT /bots/:id/config (general config).
-async function mockBotDetail(page: Page, bot: unknown, caps: DetailCaptures) {
+async function mockBotDetail(page: Page, bot: Bot, caps: DetailCaptures) {
   // List first: Playwright matches the most recently registered route first,
   // so the specific routes below take precedence.
   await page.route('**/api/v1/bots**', (route) =>
@@ -324,6 +325,80 @@ test.describe('Bots — custom provider', () => {
           custom_api_key: 'nk-token-3',
         },
       ])
+    })
+
+    test('partial save keeps pending config and retry does not resend the credential', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1')
+      let saved: Bot = initial
+      let configRequests = 0
+      await mockBotDetail(page, initial, caps)
+      // Registered after mockBotDetail: newer routes take precedence.
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() === 'PUT') {
+          const body = JSON.parse(route.request().postData() ?? '{}') as Body
+          caps.botPuts.push(body)
+          saved = {
+            ...saved,
+            provider: (body.provider as Bot['provider'] | undefined) ?? saved.provider,
+            model: typeof body.model === 'string' ? body.model : saved.model,
+            config: {
+              ...saved.config,
+              custom_base_url:
+                typeof body.custom_base_url === 'string' ? body.custom_base_url : saved.config.custom_base_url,
+              // The API never echoes the token: the saved copy carries the redacted form.
+              custom_api_key:
+                typeof body.custom_api_key === 'string' ? '__redacted__' : saved.config.custom_api_key,
+            },
+          }
+        }
+        await fulfillJson(route, { success: true, data: saved })
+      })
+      await page.route('**/api/v1/bots/bot-1/config', async (route) => {
+        caps.configPuts.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        configRequests += 1
+        if (configRequests === 1) {
+          await fulfillJson(
+            route,
+            { success: false, error: { code: '500', message: 'config save failed' } },
+            500,
+          )
+          return
+        }
+        await fulfillJson(route, { success: true, data: {} })
+      })
+      await mockCustomModels(page, discovery)
+      await openBotDetail(page)
+
+      // Bot/credential change (first PUT) plus a pending general config change.
+      await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
+      await detailTokenInput(page).fill('nk-token-4')
+      await viewModelsButton(page).click()
+      await selectDiscoveredModel(page)
+      await page.locator('input[type="number"]').first().fill('2048')
+
+      await saveChangesButton(page).click()
+      await expect(
+        page.getByText('Model settings saved. Retry saving the remaining settings.'),
+      ).toBeVisible()
+      await expect(saveChangesButton(page)).toBeEnabled()
+      expect(caps.botPuts).toEqual([
+        { custom_base_url: 'https://novo.exemplo.com/v2', custom_api_key: 'nk-token-4' },
+      ])
+      expect(caps.configPuts).toEqual([{ max_tokens: 2048 }])
+
+      // Retry: only the pending config is sent; the already-applied model
+      // settings (including the credential) must not be resent.
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.configPuts.length).toBe(2)
+      await expect(saveChangesButton(page)).toBeDisabled()
+      expect(caps.botPuts).toHaveLength(1)
+      expect(caps.configPuts).toEqual([{ max_tokens: 2048 }, { max_tokens: 2048 }])
+      for (const payload of caps.configPuts) {
+        expect(payload).not.toHaveProperty('custom_api_key')
+        expect(payload).not.toHaveProperty('custom_base_url')
+      }
     })
   })
 
