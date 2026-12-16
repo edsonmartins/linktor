@@ -4061,252 +4061,6 @@ paths:
       summary: Get analytics overview
       tags:
       - analytics
-  /api/v1/vre/cache:
-    delete:
-      description: Invalidates all cached renders for the tenant
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Invalidate cache
-      tags:
-      - VRE
-  /api/v1/vre/config:
-    get:
-      description: Returns the brand configuration for the tenant
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/entity.TenantBrandConfig'
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Get brand configuration
-      tags:
-      - VRE
-    put:
-      consumes:
-      - application/json
-      description: Updates the brand configuration for the tenant
-      parameters:
-      - description: Brand configuration
-        in: body
-        name: config
-        required: true
-        schema:
-          $ref: '#/definitions/entity.TenantBrandConfig'
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/entity.TenantBrandConfig'
-        "400":
-          description: Bad Request
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Update brand configuration
-      tags:
-      - VRE
-  /api/v1/vre/render:
-    post:
-      consumes:
-      - application/json
-      description: Renders SVG content or a predefined SVG template to an image
-      parameters:
-      - description: Render request
-        in: body
-        name: request
-        required: true
-        schema:
-          $ref: '#/definitions/handlers.RenderRequest'
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/entity.RenderResponse'
-        "400":
-          description: Bad Request
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Render visual template to image
-      tags:
-      - VRE
-  /api/v1/vre/render-and-send:
-    post:
-      consumes:
-      - application/json
-      description: Renders SVG and sends the image directly to a recipient
-      parameters:
-      - description: Render request with send_to
-        in: body
-        name: request
-        required: true
-        schema:
-          $ref: '#/definitions/handlers.RenderRequest'
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/entity.RenderResponse'
-        "400":
-          description: Bad Request
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Render and send to channel
-      tags:
-      - VRE
-  /api/v1/vre/templates:
-    get:
-      description: Returns list of available template IDs for the tenant
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            additionalProperties:
-              items:
-                type: string
-              type: array
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: List available templates
-      tags:
-      - VRE
-  /api/v1/vre/templates/{id}:
-    post:
-      consumes:
-      - text/plain
-      description: Uploads a custom SVG template for the tenant
-      parameters:
-      - description: Template ID
-        in: path
-        name: id
-        required: true
-        type: string
-      - description: SVG template content
-        in: body
-        name: template
-        required: true
-        schema:
-          type: string
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "400":
-          description: Bad Request
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Upload custom template
-      tags:
-      - VRE
-  /api/v1/vre/templates/{id}/preview:
-    get:
-      description: Renders a template with sample data for preview
-      parameters:
-      - description: Template ID
-        in: path
-        name: id
-        required: true
-        type: string
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/entity.RenderResponse'
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      security:
-      - BearerAuth: []
-      summary: Preview a template
-      tags:
-      - VRE
   /auth/login:
     post:
       consumes:
@@ -9942,6 +9696,252 @@ paths:
       summary: Update user
       tags:
       - users
+  /vre/cache:
+    delete:
+      description: Invalidates all cached renders for the tenant
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Invalidate cache
+      tags:
+      - VRE
+  /vre/config:
+    get:
+      description: Returns the brand configuration for the tenant
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/entity.TenantBrandConfig'
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get brand configuration
+      tags:
+      - VRE
+    put:
+      consumes:
+      - application/json
+      description: Updates the brand configuration for the tenant
+      parameters:
+      - description: Brand configuration
+        in: body
+        name: config
+        required: true
+        schema:
+          $ref: '#/definitions/entity.TenantBrandConfig'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/entity.TenantBrandConfig'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Update brand configuration
+      tags:
+      - VRE
+  /vre/render:
+    post:
+      consumes:
+      - application/json
+      description: Renders SVG content or a predefined SVG template to an image
+      parameters:
+      - description: Render request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.RenderRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/entity.RenderResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Render visual template to image
+      tags:
+      - VRE
+  /vre/render-and-send:
+    post:
+      consumes:
+      - application/json
+      description: Renders SVG and sends the image directly to a recipient
+      parameters:
+      - description: Render request with send_to
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.RenderRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/entity.RenderResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Render and send to channel
+      tags:
+      - VRE
+  /vre/templates:
+    get:
+      description: Returns list of available template IDs for the tenant
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              items:
+                type: string
+              type: array
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: List available templates
+      tags:
+      - VRE
+  /vre/templates/{id}:
+    post:
+      consumes:
+      - text/plain
+      description: Uploads a custom SVG template for the tenant
+      parameters:
+      - description: Template ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: SVG template content
+        in: body
+        name: template
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Upload custom template
+      tags:
+      - VRE
+  /vre/templates/{id}/preview:
+    get:
+      description: Renders a template with sample data for preview
+      parameters:
+      - description: Template ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/entity.RenderResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Preview a template
+      tags:
+      - VRE
   /webhooks/calls/{channelId}:
     post:
       consumes:

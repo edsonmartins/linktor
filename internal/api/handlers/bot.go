@@ -121,6 +121,9 @@ func (h *BotHandler) List(c *gin.Context) {
 		RespondError(c, err)
 		return
 	}
+	if bots == nil {
+		bots = []*entity.Bot{}
+	}
 
 	RespondPaginated(c, bots, total, params.Page, params.PageSize)
 }

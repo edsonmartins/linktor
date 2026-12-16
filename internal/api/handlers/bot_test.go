@@ -520,6 +520,28 @@ func TestBotHandler_List_StatusFilter(t *testing.T) {
 	assert.Equal(t, "active", botRepo.LastListParams.Status)
 }
 
+func TestBotHandler_List_NoResultsReturnsEmptyArray(t *testing.T) {
+	handler, _, _ := setupBotTest(t)
+
+	w, c := newTestContext(http.MethodGet, "/bots", nil)
+	c.Set("tenant_id", "tenant-1")
+	c.Request.URL.RawQuery = "page=1&page_size=20&status=inactive"
+
+	handler.List(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var rawResp map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+	assert.JSONEq(t, `[]`, string(rawResp["data"]))
+
+	var pagination struct {
+		Total int64 `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal(rawResp["pagination"], &pagination))
+	assert.Equal(t, int64(0), pagination.Total)
+}
+
 func TestBotHandler_List_InvalidStatus(t *testing.T) {
 	handler, _, _ := setupBotTest(t)
 
