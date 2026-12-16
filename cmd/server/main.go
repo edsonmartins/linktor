@@ -105,6 +105,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/callsignal"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/gateway"
 	"github.com/msgfy/linktor/internal/infrastructure/config"
 	"github.com/msgfy/linktor/internal/infrastructure/database"
@@ -202,7 +203,7 @@ func main() {
 	contactRepo := database.NewContactRepository(db)
 	outboxRepo := database.NewOutboxRepository(db)
 	channelRepo := database.NewChannelRepository(db, encryptor)
-	botRepo := database.NewBotRepository(db)
+	botRepo := database.NewBotRepository(db, encryptor)
 	contextRepo := database.NewConversationContextRepository(db)
 	aiResponseRepo := database.NewAIResponseRepository(db)
 	kbRepo := database.NewKnowledgeBaseRepository(db)
@@ -234,6 +235,20 @@ func main() {
 	// Initialize AI services
 	logger.Info("Initializing AI services...")
 	aiFactory := service.GetAIProviderFactory()
+
+	// Outbound egress policy shared by custom discovery and per-bot inference.
+	// Local/private endpoints stay blocked unless the deployment explicitly
+	// opts in via the env var LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true. This is the
+	// only opt-in (env-only, it is not read from YAML config).
+	aiAllowLocalEndpoints := strings.EqualFold(strings.TrimSpace(os.Getenv("LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS")), "true")
+	aiEgressPolicy := egress.Policy{AllowLocal: aiAllowLocalEndpoints}
+
+	// Bots with provider "custom" run on their own OpenAI-compatible endpoint.
+	// The factory cannot import the adapter (openai imports service — that
+	// would be an import cycle), so the builder is injected here.
+	service.SetCustomProviderBuilder(func(bot *entity.Bot) service.AIProvider {
+		return buildCustomAIProvider(bot, aiAllowLocalEndpoints)
+	})
 
 	// Register OpenAI provider if configured
 	openAIKey := os.Getenv("OPENAI_API_KEY")
@@ -305,6 +320,9 @@ func main() {
 	var vreService *service.VREService
 	var redisClient *redis.Client
 	var rateLimiter *middleware.RateLimiter
+	// apiRateLimiter caps the authenticated API per tenant
+	// (LINKTOR_RATE_LIMIT_REQUESTS_PER_MINUTE); login and webhooks keep rateLimiter.
+	var apiRateLimiter *middleware.RateLimiter
 
 	// Connect to Redis if configured (for VRE caching)
 	redisURL := os.Getenv("REDIS_URL")
@@ -332,7 +350,10 @@ func main() {
 	} else {
 		defer rateRedis.Close()
 		rateLimiter = middleware.NewRateLimiter(rateRedis, nil)
-		logger.Info("Redis connected for HTTP rate limiting")
+		apiRateLimiter = middleware.NewRateLimiter(rateRedis,
+			middleware.RateLimiterConfigPerMinute(cfg.RateLimit.RequestsPerMinute))
+		logger.Info(fmt.Sprintf("Redis connected for HTTP rate limiting (API: %d requests/min per tenant)",
+			middleware.RateLimiterConfigPerMinute(cfg.RateLimit.RequestsPerMinute).RequestsPerWindow))
 	}
 
 	// Create VRE service
@@ -478,6 +499,8 @@ func main() {
 		contextService,
 		knowledgeService,
 		producer,
+		channelRepo,
+		conversationRepo,
 	)
 
 	// Initialize bot service
@@ -583,7 +606,7 @@ func main() {
 	webhookHandler := handlers.NewWebhookHandler(channelRepo, producer, templateService, requireWebhookSecrets, mediaStore)
 
 	// Create bot handler
-	botHandler := handlers.NewBotHandler(botService)
+	botHandler := handlers.NewBotHandlerWithEgressPolicy(botService, aiEgressPolicy)
 
 	// Create AI handler
 	aiHandler := handlers.NewAIHandler(
@@ -1300,8 +1323,8 @@ func main() {
 		// Protected routes
 		protected := api.Group("")
 		protected.Use(authMiddleware.Authenticate())
-		if rateLimiter != nil {
-			protected.Use(rateLimiter.Limit())
+		if apiRateLimiter != nil {
+			protected.Use(apiRateLimiter.Limit())
 		}
 		{
 			// User info
@@ -1529,6 +1552,7 @@ func main() {
 			ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
 			{
 				ai.GET("/providers", aiHandler.ListProviders)
+				ai.POST("/custom-models", botHandler.CustomModels)
 				ai.GET("/providers/:provider/models", aiHandler.GetModels)
 				ai.POST("/complete", aiHandler.Complete)
 				ai.POST("/classify-intent", aiHandler.ClassifyIntent)
@@ -2314,3 +2338,14 @@ func statusEventType(status string) string {
 
 // ListParams alias for database package
 type ListParams = database.ListParams
+
+// buildCustomAIProvider builds the per-bot OpenAI-compatible provider using the
+// deployment's outbound egress policy.
+func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AIProvider {
+	return openai.NewProvider(&openai.ProviderConfig{
+		APIKey:              bot.Config.CustomAPIKey,
+		BaseURL:             bot.Config.CustomBaseURL,
+		CustomEndpoint:      true,
+		AllowLocalEndpoints: allowLocalEndpoints,
+	})
+}

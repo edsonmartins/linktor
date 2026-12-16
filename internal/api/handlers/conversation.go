@@ -392,7 +392,7 @@ func (h *ConversationHandler) Reopen(c *gin.Context) {
 // @Produce      json
 // @Security     BearerAuth
 // @Param        id path string true "Conversation ID"
-// @Success      200 {object} Response{data=usecase.EscalationContext}
+// @Success      200 {object} Response{data=entity.EscalationContext}
 // @Failure      401 {object} Response
 // @Failure      404 {object} Response
 // @Router       /conversations/{id}/escalation-context [get]

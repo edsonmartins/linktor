@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState, type ReactNode } from 'react'
+import { useState, useRef, type ReactNode } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -47,6 +47,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Switch } from '@/components/ui/switch'
+import { useToast } from '@/hooks/use-toast'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
@@ -62,6 +64,7 @@ import type {
   EscalationRule,
   EscalationRuleType,
   AIProvider,
+  UpdateBotInput,
 } from '@/types'
 
 /**
@@ -80,6 +83,126 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
     label: 'Ollama (Local)',
     models: ['llama2', 'mistral', 'codellama'],
   },
+  custom: {
+    label: 'Custom',
+    models: [],
+  },
+}
+
+// Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
+// valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
+// escapes fail. Bytes map 1:1 to code units U+0000–U+00FF for the `..` check.
+const decodePathBytes = (path: string): string | null => {
+  let decoded = ''
+  for (let i = 0; i < path.length; i += 1) {
+    if (path[i] !== '%') {
+      decoded += path[i]
+      continue
+    }
+    const hex = path.slice(i + 1, i + 3)
+    if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null
+    decoded += String.fromCharCode(parseInt(hex, 16))
+    i += 2
+  }
+  return decoded
+}
+
+// Characters Go's url.validEncoded leaves literal in a valid RawPath:
+// unreserved (A-Za-z0-9 - . _ ~), reserved path set ($ & + , / : ; = @) and
+// the sub-delims/brackets it keeps (! ' ( ) * [ ]); non-ASCII, `?`, space,
+// `{}`, `^`, `|`, `"`, `` ` `` and `\` invalidate RawPath.
+const RAW_PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@!'()*\[\]]$/
+// Characters Go's escape() leaves literal when escaping a decoded path
+// (encodePath mode): unreserved + reserved path set; `!` and the other
+// sub-delims/brackets are percent-encoded in that branch.
+const DECODED_PATH_SAFE = /^[A-Za-z0-9\-._~$&+,/:;=@]$/
+const textEncoder = new TextEncoder()
+
+// Go's URL.EscapedPath uses RawPath only when it is validEncoded (all bytes
+// allowed, every `%` a valid escape); otherwise it re-escapes the decoded path.
+const isRawPathValidEscaped = (rawPath: string): boolean => {
+  for (let i = 0; i < rawPath.length; i += 1) {
+    const ch = rawPath[i]
+    if (ch === '%') {
+      if (!/^[0-9A-Fa-f]{2}$/.test(rawPath.slice(i + 1, i + 3))) return false
+      i += 2
+      continue
+    }
+    if (!RAW_PATH_SAFE.test(ch)) return false
+  }
+  return true
+}
+
+// Go url.PathUnescape + escape(encodePath) at byte level: raw non-`%` chars
+// contribute their UTF-8 bytes and each `%XX` its byte; allowed ASCII bytes
+// stay literal and every other byte is percent-encoded uppercase. Invalid
+// escapes return null (Go url.Parse rejects them).
+const escapeDecodedPath = (rawPath: string): string | null => {
+  let escaped = ''
+  const appendByte = (byte: number) => {
+    const ch = byte < 0x80 ? String.fromCharCode(byte) : ''
+    escaped += ch && DECODED_PATH_SAFE.test(ch)
+      ? ch
+      : '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+  }
+  for (let i = 0; i < rawPath.length; ) {
+    if (rawPath[i] === '%') {
+      const hex = rawPath.slice(i + 1, i + 3)
+      if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return null
+      appendByte(parseInt(hex, 16))
+      i += 3
+      continue
+    }
+    const char = String.fromCodePoint(rawPath.codePointAt(i) as number)
+    i += char.length
+    for (const byte of textEncoder.encode(char)) appendByte(byte)
+  }
+  return escaped
+}
+
+// Mirror Go's url.URL.EscapedPath: keep a valid RawPath verbatim (preserving
+// `%XX`, `!`, `'()*[]`), otherwise escape the decoded path bytes.
+const escapePath = (rawPath: string): string | null =>
+  isRawPathValidEscaped(rawPath) ? rawPath : escapeDecodedPath(rawPath)
+
+// Mirror of the backend egress.NormalizeBaseURL. The RAW input is validated
+// before parsing because the URL parser resolves `..` segments the backend
+// rejects. Returns the normalized URL (lowercase scheme, no trailing slash,
+// host case and explicit port preserved, path handled by escapePath like Go's
+// URL.EscapedPath) or '' when the backend would reject it.
+const normalizeBaseUrl = (value: string): string => {
+  const raw = value.trim()
+  const scheme = /^https?:\/\//i.exec(raw)
+  if (!scheme) return ''
+  const rest = raw.slice(scheme[0].length)
+  if (rest.includes('#') || rest.includes('?')) return ''
+  const slash = rest.indexOf('/')
+  const authority = slash === -1 ? rest : rest.slice(0, slash)
+  if (!authority || authority.includes('@')) return ''
+  const rawPath = slash === -1 ? '' : rest.slice(slash)
+  // The backend inspects the DECODED path for '..', decoding percent-encoding
+  // to bytes without a UTF-8 requirement (Go url.PathUnescape): `%2e%2e` — and
+  // `%2F`, which decodes to a separator — must be rejected here, before
+  // new URL would normalize the segment away, while `%FF` stays accepted.
+  const decodedPath = decodePathBytes(rawPath)
+  if (decodedPath === null) return ''
+  if (decodedPath.split('/').includes('..')) return ''
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return ''
+  }
+  if (!url.hostname) return ''
+  // Build from the raw authority and raw path: WHATWG URL lowercases the host,
+  // removes default ports (:443/:80) and rewrites dot segments (`.`) that the
+  // backend preserves, while the backend preserves host case, port and dots.
+  // Sending or comparing the transformed URL would look like a destination
+  // change or hide one.
+  const escapedPath = escapePath(rawPath)
+  if (escapedPath === null) return ''
+  const schemeName = scheme[0].slice(0, -3).toLowerCase()
+  return schemeName + '://' + authority + escapedPath.replace(/\/+$/, '')
 }
 
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
@@ -120,6 +243,22 @@ export default function BotDetailPage() {
   const [testMessage, setTestMessage] = useState('')
   const [testResult, setTestResult] = useState<BotTestResult | null>(null)
   const [hasChanges, setHasChanges] = useState(false)
+  const { toast } = useToast()
+  const [selectedProvider, setSelectedProvider] = useState<AIProvider | null>(null)
+  const [customToken, setCustomToken] = useState('')
+  const [customTokenless, setCustomTokenless] = useState(false)
+  const [customModels, setCustomModels] = useState<string[] | null>(null)
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [selectedModel, setSelectedModel] = useState<string | null>(null)
+  const modelsRequestRef = useRef(0)
+
+  // Invalidate listed models and discard in-flight responses tied to previous
+  // endpoint/token inputs.
+  const invalidateCustomModels = () => {
+    modelsRequestRef.current += 1
+    setCustomModels(null)
+    setModelsLoading(false)
+  }
 
   // Fetch bot
   const { data: bot, isLoading } = useQuery({
@@ -142,26 +281,98 @@ export default function BotDetailPage() {
   const channels = channelsData || []
   const knowledgeBases = kbData?.data || []
 
+  const activeProvider: AIProvider = selectedProvider ?? bot?.provider ?? 'openai'
+  const modelForSelection = (selected: string | null): string =>
+    selected ?? (bot && activeProvider === bot.provider ? bot.model : '')
+  const activeModel = modelForSelection(selectedModel)
+  // Sem consulta (null) o modelo salvo vale; com consulta, só modelo listado ([] desabilita).
+  const activeCustomModel =
+    activeProvider === 'custom' && (customModels === null || customModels.includes(activeModel))
+      ? activeModel
+      : ''
+  const customModelOptions = customModels === null ? (activeCustomModel ? [activeCustomModel] : []) : customModels
+
   // Local state for editing
   const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [selectedChannels, setSelectedChannels] = useState<string[]>([])
-  const [escalationRules, setEscalationRules] = useState<EscalationRule[]>([])
+  const [draftRules, setEscalationRules] = useState<EscalationRule[] | null>(null)
+  const escalationRules = draftRules ?? bot?.config?.escalation_rules ?? []
+
+  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
+  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  const effectiveCustomBaseUrl = normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrlRaw)
+  const sameCustomDestination =
+    Boolean(effectiveCustomBaseUrl) && effectiveCustomBaseUrl === savedCustomBaseUrl
+  // Send the stored URL verbatim when the destination did not change; only the
+  // backend knows the exact persisted form (host case, default port, etc.).
+  const discoveryCustomBaseUrl =
+    sameCustomDestination && savedCustomBaseUrlRaw ? savedCustomBaseUrlRaw : effectiveCustomBaseUrl
+  const customUrlValid = Boolean(effectiveCustomBaseUrl)
+  const customDiscoveryReady =
+    customUrlValid &&
+    (customTokenless || customToken.trim() !== '' || sameCustomDestination)
+  const canSaveModel = activeProvider === 'custom'
+    ? Boolean(activeCustomModel.trim()) && customUrlValid
+    : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 
   // Initialize state when bot loads
   useState(() => {
     if (bot) {
-      setConfig(bot.config || {})
       setSelectedChannels(bot.channels || [])
-      setEscalationRules(bot.config?.escalation_rules || [])
     }
   })
 
-  // Update config mutation
+  const resetModelDraft = () => {
+    setSelectedProvider(null)
+    setSelectedModel(null)
+    setCustomToken('')
+    setCustomTokenless(false)
+    invalidateCustomModels()
+  }
+
   const updateConfigMutation = useMutation({
-    mutationFn: (data: Partial<BotConfig>) => api.put(`/bots/${botId}/config`, data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
-      setHasChanges(false)
+    mutationFn: async (data: { config: Partial<BotConfig>; bot: UpdateBotInput }) => {
+      const savedBot = Object.keys(data.bot).length
+        ? await api.put<Bot>(`/bots/${botId}`, data.bot)
+        : null
+      if (Object.keys(data.config).length) {
+        try {
+          await api.put(`/bots/${botId}/config`, data.config)
+        } catch (err) {
+          if (!savedBot) throw err
+          return { savedBot, remaining: data.config, error: err }
+        }
+      }
+      return null
+    },
+    onSuccess: async (partial) => {
+      const key = queryKeys.bots.detail(botId)
+      resetModelDraft()
+      if (partial) {
+        // Rebase on the first PUT: a retry must not resend the applied credentials.
+        queryClient.setQueryData(key, partial.savedBot)
+        const { escalation_rules, ...remaining } = partial.remaining
+        setConfig(remaining)
+        setEscalationRules(escalation_rules ?? null)
+        toast({
+          title: t('partialSave'),
+          description: partial.error instanceof Error ? partial.error.message : String(partial.error),
+          variant: 'error',
+        })
+      } else {
+        await queryClient.invalidateQueries({ queryKey: key })
+        setConfig({})
+        setEscalationRules(null)
+        setHasChanges(false)
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.bots.all })
+    },
+    onError: (err) => {
+      toast({
+        title: tCommon('error'),
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'error',
+      })
     },
   })
 
@@ -170,6 +381,7 @@ export default function BotDetailPage() {
     mutationFn: () => api.post(`/bots/${botId}/activate`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
     },
   })
 
@@ -177,6 +389,7 @@ export default function BotDetailPage() {
     mutationFn: () => api.post(`/bots/${botId}/deactivate`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.detail(botId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bots.lists() })
     },
   })
 
@@ -213,10 +426,75 @@ export default function BotDetailPage() {
   })
 
   const handleSave = () => {
-    updateConfigMutation.mutate({
-      ...config,
-      escalation_rules: escalationRules,
-    })
+    if (!bot || !canSaveModel) return
+    const { custom_base_url, ...generalConfig } = config
+    const botPayload: UpdateBotInput = {}
+    if (activeProvider !== bot.provider) botPayload.provider = activeProvider
+    if (activeModel !== bot.model) botPayload.model = activeModel
+    if (activeProvider === 'custom') {
+      // Mesma URL validada/normalizada da descoberta; o backend rejeita a forma bruta.
+      const baseUrl = normalizeBaseUrl(custom_base_url ?? '')
+      // Compare against the saved URL normalized like the backend (host case
+      // and default port preserved): a trailing-slash edit is the same
+      // destination and isn't resent; any real change is sent in the
+      // canonical form without lowering the host or dropping the port.
+      if (baseUrl && baseUrl !== savedCustomBaseUrl) {
+        botPayload.custom_base_url = baseUrl
+      }
+      if (customTokenless) {
+        botPayload.tokenless = true
+      } else if (customToken.trim()) {
+        botPayload.custom_api_key = customToken.trim()
+      }
+    }
+    const draft = { ...generalConfig, escalation_rules: draftRules ?? undefined }
+    const configPayload: Partial<BotConfig> = Object.fromEntries(
+      Object.entries(draft).filter(([key, value]) => value !== undefined &&
+        JSON.stringify(value) !== JSON.stringify(
+          bot.config?.[key as keyof BotConfig] ?? (key === 'escalation_rules' ? [] : undefined),
+        )),
+    )
+    updateConfigMutation.mutate({ config: configPayload, bot: botPayload })
+  }
+
+  // Ver modelos: em edição, o token em branco usa o token salvo do bot
+  // (bot_id) apenas quando a URL não mudou; URL nova exige token novo ou o
+  // modo explícito sem autenticação.
+  const handleViewModels = async () => {
+    if (!bot) return
+    const baseUrl = discoveryCustomBaseUrl
+    if (!baseUrl) return
+    const requestId = ++modelsRequestRef.current
+    setModelsLoading(true)
+    try {
+      const body: Record<string, string | boolean> = { base_url: baseUrl }
+      if (customTokenless) {
+        body.tokenless = true
+      } else if (customToken.trim()) {
+        body.api_key = customToken.trim()
+      } else if (sameCustomDestination) {
+        // URL salva: o backend só envia o token salvo quando a URL confere.
+        body.bot_id = botId
+      } else {
+        // URL nova exige token novo ou modo explícito sem autenticação.
+        return
+      }
+      const data = await api.post<{ models: { id: string }[] }>('/ai/custom-models', body)
+      if (requestId !== modelsRequestRef.current) return
+      const models = (data.models ?? []).map((m) => m.id)
+      setCustomModels(models)
+      // A selection not served by the current query is dropped, even when the list is empty.
+      setSelectedModel((prev) => (models.includes(modelForSelection(prev)) ? prev : ''))
+    } catch (err) {
+      if (requestId !== modelsRequestRef.current) return
+      toast({
+        title: tCommon('error'),
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'error',
+      })
+    } finally {
+      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+    }
   }
 
   const handleTest = () => {
@@ -296,7 +574,7 @@ export default function BotDetailPage() {
               <TestTube className="h-4 w-4 mr-2" />
               {tBots('testBot')}
             </Button>
-            {bot.is_active ? (
+            {bot.status === 'active' ? (
               <Button variant="outline" onClick={() => deactivateMutation.mutate()}>
                 <Pause className="h-4 w-4 mr-2" />
                 {tBots('deactivate')}
@@ -307,7 +585,7 @@ export default function BotDetailPage() {
                 {tBots('activate')}
               </Button>
             )}
-            <Button onClick={handleSave} disabled={!hasChanges || updateConfigMutation.isPending}>
+            <Button onClick={handleSave} disabled={!hasChanges || !canSaveModel || updateConfigMutation.isPending}>
               <Save className="h-4 w-4 mr-2" />
               {updateConfigMutation.isPending ? t('saving') : t('saveChanges')}
             </Button>
@@ -329,14 +607,15 @@ export default function BotDetailPage() {
                   </p>
                 </div>
               </div>
-              <Badge variant={bot.is_active ? 'success' : 'secondary'} className="text-sm">
-                {bot.is_active ? t('active') : t('inactive')}
+              <Badge variant={bot.status === 'active' ? 'success' : 'secondary'} className="text-sm">
+                {bot.status === 'active' ? t('active') : t('inactive')}
               </Badge>
             </div>
           </CardContent>
         </Card>
 
         {/* Configuration Tabs */}
+        <div inert={updateConfigMutation.isPending}>
         <Tabs value={activeTab} onValueChange={setActiveTab}>
           <TabsList className="grid w-full grid-cols-5">
             <TabsTrigger value="general" className="gap-2">
@@ -373,7 +652,15 @@ export default function BotDetailPage() {
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label>{t('aiProvider')}</Label>
-                    <Select value={bot.provider} disabled>
+                    <Select
+                      value={activeProvider}
+                      onValueChange={(value: AIProvider) => {
+                        setSelectedProvider(value)
+                         setSelectedModel(null)
+                        invalidateCustomModels()
+                        setHasChanges(true)
+                      }}
+                    >
                       <SelectTrigger>
                         <SelectValue />
                       </SelectTrigger>
@@ -384,19 +671,25 @@ export default function BotDetailPage() {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-2">
-                    <Label>{t('model')}</Label>
-                    <Select value={bot.model} disabled>
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {providerConfigs[bot.provider]?.models.map((m) => (
-                          <SelectItem key={m} value={m}>{m}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                  {activeProvider !== 'custom' && (
+                    <div className="space-y-2">
+                      <Label>{t('model')}</Label>
+                      <Select
+                        value={activeModel}
+                        disabled={activeProvider === bot.provider}
+                        onValueChange={(value) => { setSelectedModel(value); setHasChanges(true) }}
+                      >
+                        <SelectTrigger>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {providerConfigs[activeProvider]?.models.map((m) => (
+                            <SelectItem key={m} value={m}>{m}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-2">
@@ -445,6 +738,90 @@ export default function BotDetailPage() {
                 </div>
               </CardContent>
               </Card>
+
+              {activeProvider === 'custom' && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle>{t('customModelTitle')}</CardTitle>
+                    <CardDescription>{t('customModelDesc')}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="space-y-2">
+                      <Label>{t('customBaseUrl')}</Label>
+                      <Input
+                        type="url"
+                        placeholder="https://api.exemplo.com/v1"
+                        value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
+                        onChange={(e) => {
+                          invalidateCustomModels()
+                          setSelectedModel('')
+                          setConfig({ ...config, custom_base_url: e.target.value })
+                          setHasChanges(true)
+                        }}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t('customApiKey')}</Label>
+                      <Input
+                        type="password"
+                        placeholder={t('customApiKeyKeepPlaceholder')}
+                        value={customToken}
+                        disabled={customTokenless}
+                        onChange={(e) => {
+                          invalidateCustomModels()
+                          setSelectedModel('')
+                          setCustomToken(e.target.value)
+                          setHasChanges(true)
+                        }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border p-3">
+                      <Label>{t('customTokenless')}</Label>
+                      <Switch
+                        checked={customTokenless}
+                        onCheckedChange={(checked) => {
+                          setCustomTokenless(checked)
+                          if (checked) setCustomToken('')
+                          invalidateCustomModels()
+                          setSelectedModel('')
+                          setHasChanges(true)
+                        }}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t('model')}</Label>
+                      <div className="flex gap-2">
+                        <Select
+                          value={activeCustomModel}
+                          onValueChange={(value) => {
+                            setSelectedModel(value)
+                            setHasChanges(true)
+                          }}
+                        >
+                          <SelectTrigger className="flex-1">
+                            <SelectValue placeholder={t('customNoModels')} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {customModelOptions.map((m) => (
+                              <SelectItem key={m} value={m}>
+                                {m}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={handleViewModels}
+                          disabled={modelsLoading || !customDiscoveryReady}
+                        >
+                          {t('customViewModels')}
+                        </Button>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
             </TabScrollContent>
           </TabsContent>
 
@@ -719,6 +1096,7 @@ export default function BotDetailPage() {
             </TabScrollContent>
           </TabsContent>
         </Tabs>
+        </div>
 
         {/* Danger Zone */}
         <Card className="border-destructive/50">

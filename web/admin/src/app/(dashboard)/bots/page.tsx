@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslations } from 'next-intl'
 import {
@@ -106,6 +106,10 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
     label: 'Ollama (Local)',
     models: ['llama2', 'mistral', 'codellama'],
   },
+  custom: {
+    label: 'Custom',
+    models: [],
+  },
 }
 
 /**
@@ -182,7 +186,7 @@ function BotCard({
                 <Settings className="h-4 w-4 mr-2" />
                 {t('configure')}
               </DropdownMenuItem>
-              {bot.is_active ? (
+              {bot.status === 'active' ? (
                 <DropdownMenuItem onClick={onDeactivate}>
                   <Pause className="h-4 w-4 mr-2" />
                   {t('deactivate')}
@@ -204,7 +208,7 @@ function BotCard({
       </CardHeader>
       <CardContent className="pt-0">
         <div className="flex items-center justify-between">
-          <StatusBadge isActive={bot.is_active} tCommon={tCommon} />
+          <StatusBadge isActive={bot.status === 'active'} tCommon={tCommon} />
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Badge variant="outline" className="font-mono text-xs">
               {bot.channels?.length || 0} {t('channels')}
@@ -246,24 +250,122 @@ function CreateBotDialog({
 
   const queryClient = useQueryClient()
 
+  const { toast } = useToast()
+  const [customModels, setCustomModels] = useState<string[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const modelsRequestRef = useRef(0)
+
+  // Any change to the inputs used by discovery invalidates the listed models
+  // and any in-flight response bound to the previous destination/credential.
+  const invalidateCustomModels = () => {
+    modelsRequestRef.current += 1
+    setCustomModels([])
+    setModelsLoading(false)
+  }
+
+  // Only absolute http(s) endpoints with an explicit host are accepted, as the
+  // backend normalizes the URL: the browser parser infers a host from
+  // `https:///example.com`, which the backend rejects for missing host.
+  const isCustomUrl = (value: string) => {
+    const raw = value.trim()
+    // The host must start right after :// and end at /, ? or #.
+    if (!/^https?:\/\/[^\/?#\s]+($|[\/?#])/i.test(raw)) return false
+    try {
+      return new URL(raw).hostname !== ''
+    } catch {
+      return false
+    }
+  }
+
+  // shortcut: generic error toast, no validation i18n key yet; switch to specific keys when the locale adds them.
+  const showValidationError = () =>
+    toast({ title: tCommon('error'), description: tCommon('error'), variant: 'error' })
+
+  // Ver modelos: lista os modelos do endpoint digitado com o token digitado.
+  // A resposta atrasada de uma consulta anterior é descartada pelo request id.
+  const handleViewModels = async () => {
+    const baseUrl = (formData.custom_base_url ?? '').trim()
+    if (!isCustomUrl(baseUrl)) {
+      showValidationError()
+      return
+    }
+    const apiKey = formData.custom_api_key ?? ''
+    const requestId = ++modelsRequestRef.current
+    setModelsLoading(true)
+    try {
+      const data = await api.post<{ models: { id: string }[] }>('/ai/custom-models', {
+        base_url: baseUrl,
+        api_key: apiKey,
+      })
+      if (requestId !== modelsRequestRef.current) return
+      const ids = (data.models ?? []).map((m) => m.id)
+      setCustomModels(ids)
+      // Keep the selection only while it still belongs to the discovered list.
+      setFormData((prev) => (ids.includes(prev.model) ? prev : { ...prev, model: ids[0] ?? '' }))
+    } catch (err) {
+      if (requestId !== modelsRequestRef.current) return
+      toast({
+        title: tCommon('error'),
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'error',
+      })
+    } finally {
+      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+    }
+  }
+
   const createMutation = useMutation({
     mutationFn: (data: CreateBotInput) => api.post<Bot>('/bots', data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.all })
       onOpenChange(false)
+      modelsRequestRef.current += 1
+      setCustomModels([])
+      setModelsLoading(false)
       setFormData({
         name: '',
         type: 'customer_service',
         provider: 'openai',
         model: 'gpt-4',
+        custom_base_url: '',
+        custom_api_key: '',
       })
       onSuccess()
     },
   })
 
+  // Custom credentials only travel with the custom provider; the hidden
+  // fields stay out of the payload for the built-in providers.
+  const buildCreatePayload = (): CreateBotInput => {
+    const payload: CreateBotInput = {
+      name: formData.name,
+      type: formData.type,
+      provider: formData.provider,
+      model: formData.model,
+    }
+    if (formData.provider !== 'custom') return payload
+    return {
+      ...payload,
+      custom_base_url: (formData.custom_base_url ?? '').trim(),
+      custom_api_key: formData.custom_api_key ?? '',
+    }
+  }
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    createMutation.mutate(formData)
+    if (formData.provider === 'custom') {
+      const model = formData.model
+      // trim() only detects blank; the ID is compared and sent verbatim.
+      if (
+        !isCustomUrl((formData.custom_base_url ?? '').trim()) ||
+        !model.trim() ||
+        !customModels.includes(model)
+      ) {
+        showValidationError()
+        return
+      }
+    }
+    createMutation.mutate(buildCreatePayload())
   }
 
   const availableModels = providerConfigs[formData.provider]?.models || []
@@ -326,6 +428,7 @@ function CreateBotDialog({
                   value={formData.provider}
                   onValueChange={(value: AIProvider) => {
                     const newModels = providerConfigs[value]?.models || []
+                    invalidateCustomModels()
                     setFormData({
                       ...formData,
                       provider: value,
@@ -346,25 +449,85 @@ function CreateBotDialog({
                 </Select>
               </div>
 
-              <div className="grid gap-2">
-                <Label htmlFor="model">{t('model')}</Label>
-                <Select
-                  value={formData.model}
-                  onValueChange={(value) => setFormData({ ...formData, model: value })}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableModels.map((model) => (
-                      <SelectItem key={model} value={model}>
-                        {model}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              {formData.provider !== 'custom' && (
+                <div className="grid gap-2">
+                  <Label htmlFor="model">{t('model')}</Label>
+                  <Select
+                    value={formData.model}
+                    onValueChange={(value) => setFormData({ ...formData, model: value })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {availableModels.map((model) => (
+                        <SelectItem key={model} value={model}>
+                          {model}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
             </div>
+            {formData.provider === 'custom' && (
+              <div className="grid gap-4 rounded-lg border p-4">
+                <div className="grid gap-2">
+                  <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
+                  <Input
+                    id="custom-base-url"
+                    type="url"
+                    placeholder="https://api.exemplo.com/v1"
+                    value={formData.custom_base_url ?? ''}
+                    onChange={(e) => {
+                      invalidateCustomModels()
+                      setFormData((prev) => ({ ...prev, custom_base_url: e.target.value, model: '' }))
+                    }}
+                    required
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="custom-api-key">{t('customApiKey')}</Label>
+                  <Input
+                    id="custom-api-key"
+                    type="password"
+                    value={formData.custom_api_key ?? ''}
+                    onChange={(e) => {
+                      invalidateCustomModels()
+                      setFormData((prev) => ({ ...prev, custom_api_key: e.target.value, model: '' }))
+                    }}
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="custom-model">{t('model')}</Label>
+                  <div className="flex gap-2">
+                    <Select
+                      value={formData.model}
+                      onValueChange={(value) => setFormData({ ...formData, model: value })}
+                    >
+                      <SelectTrigger className="flex-1">
+                        <SelectValue placeholder={t('customNoModels')} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {customModels.map((model) => (
+                          <SelectItem key={model} value={model}>
+                            {model}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleViewModels}
+                      disabled={modelsLoading || !formData.custom_base_url}
+                    >
+                      {t('customViewModels')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <DialogFooter>
