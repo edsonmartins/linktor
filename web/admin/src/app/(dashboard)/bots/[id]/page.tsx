@@ -318,7 +318,7 @@ export default function BotDetailPage() {
   // Initialize state when bot loads
   useState(() => {
     if (bot) {
-      setSelectedChannels(bot.channel_ids || [])
+      setSelectedChannels(bot.channels || [])
     }
   })
 
@@ -897,7 +897,7 @@ export default function BotDetailPage() {
               <CardContent>
                 <div className="space-y-3">
                   {channels.map((channel) => {
-                    const isAssigned = bot.channel_ids?.includes(channel.id)
+                    const isAssigned = bot.channels?.includes(channel.id)
                     return (
                       <div
                         key={channel.id}

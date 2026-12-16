@@ -211,7 +211,7 @@ function BotCard({
           <StatusBadge isActive={bot.status === 'active'} tCommon={tCommon} />
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Badge variant="outline" className="font-mono text-xs">
-              {bot.channel_ids?.length || 0} {t('channels')}
+              {bot.channels?.length || 0} {t('channels')}
             </Badge>
           </div>
         </div>
