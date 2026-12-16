@@ -104,6 +104,29 @@ func TestAIProviderFactory_GetForBot(t *testing.T) {
 	assert.Equal(t, entity.AIProviderOpenAI, provider.Name())
 }
 
+func TestAIProviderFactory_GetForBot_BlocksUnavailableCustomCredential(t *testing.T) {
+	factory := NewAIProviderFactory()
+	builderCalled := false
+	SetCustomProviderBuilder(func(*entity.Bot) AIProvider {
+		builderCalled = true
+		return &testAIProvider{name: entity.AIProviderCustom, available: true, models: []string{"modelo-1"}}
+	})
+	t.Cleanup(func() { SetCustomProviderBuilder(nil) })
+
+	bot := &entity.Bot{
+		Provider: entity.AIProviderCustom,
+		Config: entity.BotConfig{
+			CustomBaseURL:           "https://api.exemplo.com/v1",
+			CustomAPIKeyUnavailable: true,
+		},
+	}
+	provider, err := factory.GetForBot(bot)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unavailable")
+	assert.Nil(t, provider)
+	assert.False(t, builderCalled, "unavailable credential must block building the custom provider")
+}
+
 func TestAIProviderFactory_ListAvailable(t *testing.T) {
 	factory := NewAIProviderFactory()
 

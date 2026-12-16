@@ -38,7 +38,7 @@ func TestBotRepository_TenantIsolation_DefenseInDepth(t *testing.T) {
 		t.Fatalf("migrate: %v", err)
 	}
 
-	repo := NewBotRepository(db)
+	repo := NewBotRepository(db, nil)
 	owner := seedBareTenant(t, ctx, db)
 	attacker := seedBareTenant(t, ctx, db)
 

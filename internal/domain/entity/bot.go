@@ -1,6 +1,7 @@
 package entity
 
 import (
+	"encoding/json"
 	"time"
 )
 
@@ -13,6 +14,9 @@ const (
 	BotTypeHybrid    BotType = "hybrid"
 )
 
+// MaxBotModelLength matches the bots.model column size (VARCHAR(100)).
+const MaxBotModelLength = 100
+
 // AIProviderType represents the AI provider
 type AIProviderType string
 
@@ -20,6 +24,7 @@ const (
 	AIProviderOpenAI    AIProviderType = "openai"
 	AIProviderAnthropic AIProviderType = "anthropic"
 	AIProviderOllama    AIProviderType = "ollama"
+	AIProviderCustom    AIProviderType = "custom" // OpenAI-compatible endpoint configured per bot
 )
 
 // BotStatus represents the status of a bot
@@ -90,6 +95,29 @@ type BotConfig struct {
 	Tools               []*Tool          `json:"tools,omitempty"`       // Custom tools available to the bot
 	EnableVRETools      bool             `json:"enable_vre_tools"`      // Enable built-in VRE visual tools
 	ToolChoice          string           `json:"tool_choice,omitempty"` // auto, none, required
+	// Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured
+	// per bot. CustomAPIKey is encrypted at rest by BotRepository (when an
+	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
+	CustomBaseURL string `json:"custom_base_url,omitempty"`
+	CustomAPIKey  string `json:"custom_api_key,omitempty"`
+	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
+	// when true the stored custom_api_key is removed instead of preserved.
+	// It is never serialized.
+	ClearCustomAPIKey bool `json:"-"`
+	// CustomAPIKeyUnavailable is a transient marker set when a persisted
+	// ciphertext cannot be decrypted. It distinguishes an unavailable stored
+	// credential from a deliberately tokenless endpoint so inference and
+	// discovery refuse to send unauthenticated requests until the key is
+	// replaced. Never serialized.
+	CustomAPIKeyUnavailable bool `json:"-"`
+	// OriginalCustomBaseURL carries the previously stored custom_base_url into
+	// BotRepository.Update so the UPDATE can verify the destination atomically
+	// without duplicating NormalizeBaseURL in SQL.
+	OriginalCustomBaseURL string `json:"-"`
+	// OriginalCustomBaseURLSet tells whether OriginalCustomBaseURL carries a
+	// snapshot loaded by the caller. It distinguishes "no snapshot supplied"
+	// (false) from "previous custom_base_url was empty" (true, empty value).
+	OriginalCustomBaseURLSet bool `json:"-"`
 }
 
 // Bot represents an AI chatbot configuration
@@ -98,13 +126,25 @@ type Bot struct {
 	TenantID  string         `json:"tenant_id"`
 	Name      string         `json:"name"`
 	Type      BotType        `json:"type"`     // ai, rule_based, hybrid
-	Provider  AIProviderType `json:"provider"` // openai, anthropic, ollama
+	Provider  AIProviderType `json:"provider"` // openai, anthropic, ollama, custom
 	Model     string         `json:"model"`    // gpt-4, claude-3, llama3
 	Config    BotConfig      `json:"config"`
 	Status    BotStatus      `json:"status"`   // active, inactive, training
 	Channels  []string       `json:"channels"` // channel IDs assigned to this bot
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
+}
+
+// MarshalJSON redacts Config.CustomAPIKey from any serialized Bot so the token
+// never leaks through API responses. It operates on a copy: the in-memory
+// struct keeps the real value, so inference (AIProviderFactory.GetForBot) and
+// persistence (BotRepository marshals Config itself) are unaffected.
+func (b Bot) MarshalJSON() ([]byte, error) {
+	type botAlias Bot
+	if b.Config.CustomAPIKey != "" {
+		b.Config.CustomAPIKey = RedactedSecret
+	}
+	return json.Marshal(botAlias(b))
 }
 
 // NewBot creates a new bot with default configuration
