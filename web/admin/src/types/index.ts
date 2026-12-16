@@ -661,11 +661,12 @@ export interface Bot {
   model: string
   config: BotConfig
   status: BotStatus
-  channel_ids: string[]
+  // Assigned channel IDs. Backend contract: `channels` (a nil Go slice
+  // serializes as null), so consumers guard with optional chaining / `|| []`.
+  channels?: string[]
   created_at: string
   updated_at: string
   // Expanded relations
-  channels?: Channel[]
   knowledge_bases?: KnowledgeBase[]
 }
 

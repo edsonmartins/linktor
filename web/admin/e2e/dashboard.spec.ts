@@ -158,7 +158,7 @@ test.describe('Dashboard', () => {
                 provider: 'openai',
                 model: 'gpt-4',
                 status: 'inactive',
-                channel_ids: [],
+                channels: [],
                 created_at: '2024-01-01T00:00:00Z',
                 updated_at: '2024-01-15T00:00:00Z',
               },
