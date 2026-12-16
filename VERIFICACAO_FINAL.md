@@ -29,6 +29,13 @@ O teste de integração inclui um bot `active` em um segundo tenant e valida que
 aparece nas linhas retornadas nem no `total` das listagens do primeiro tenant (com filtro
 `status=active`, filtro vazio e sem filtro).
 
+### Testes E2E (Playwright)
+```bash
+npx playwright test e2e/dashboard.spec.ts -g "shows not available"
+```
+**Resultado:** ✅ 1 passed — carrega o dashboard com 2 bots ativos em cache, ativa um bot e
+invalida a query, faz o refresh falhar e verifica que o card exibe "Not available" em vez de `2`.
+
 ---
 
 ## 2. Testes de API (Live)
@@ -74,6 +81,17 @@ GET /api/v1/bots
 ```
 **Resultado:** ✅ Retorna `401`
 
+#### 2.7 Swagger servido
+```bash
+GET /swagger/doc.json
+GET /swagger/index.html
+```
+**Resultado:** ✅ `doc.json` HTTP 200 com 128 paths; `GET /bots` presente com parâmetro query
+`status` (`active`, `inactive`, `training`) e resposta `400`; `index.html` HTTP 200.
+Spec regenerado com `swag init -g cmd/server/main.go -o docs --parseInternal --templateDelims '[[,]]'`
+e overrides em `.swaggo` (`json.RawMessage`, `time.Duration`), commitando `docs/docs.go`,
+`docs/swagger.json` e `docs/swagger.yaml`.
+
 ---
 
 ## 3. Testes de UI (agent-browser)
@@ -86,6 +104,9 @@ GET /api/v1/bots
 - Com 2 bots `active`, 1 `inactive` e 1 `training`: exibe `2` ✅ (apenas `active` conta)
 - Com requisição `GET /api/v1/bots?status=active` falhando (network route abortada): exibe
   "Não disponível" em vez de `0` ✅
+- Cache populado com `3` (após ativar Bot Inativo Teste), depois desativação invalida a query e
+  o refresh de `GET /api/v1/bots?status=active` é abortado: exibe "Não disponível" em vez do
+  valor antigo `3` ✅
 - Após remover o bloqueio e recarregar: exibe `2` novamente ✅
 
 ### 3.2 Lista de Bots - Badges de Status
@@ -140,7 +161,8 @@ A rede registrada confirma `GET /api/v1/bots?status=active` reexecutado após ca
 - StatCard "Bots Ativos" usa `GET /bots?status=active` e `pagination.total`
 - Contagem reflete apenas bots com status "active"
 - Training e inactive não contam
-- Enquanto pendente exibe "Carregando..."; em erro exibe "Não disponível" em vez de `0`
+- Enquanto pendente exibe "Carregando..."; em erro (inclusive refresh falho com valor em
+  cache) exibe "Não disponível"
 
 ### ✅ CA-4: Filtro ?status= funciona na API
 - status=active retorna apenas bots ativos

@@ -190,7 +190,7 @@ export default function DashboardPage() {
   })
 
   // Fetch active bots
-  const { data: botsData, isLoading: botsLoading } = useQuery({
+  const { data: botsData, isLoading: botsLoading, isError: botsError } = useQuery({
     queryKey: queryKeys.bots.list({ status: 'active' }),
     queryFn: () => api.get<PaginatedResponse<BotType>>('/bots', { status: 'active' }),
   })
@@ -203,8 +203,9 @@ export default function DashboardPage() {
 
   const channels = channelsData || []
   const activeBotsTotal = botsData?.pagination?.total
-  const activeBotsValue =
-    activeBotsTotal !== undefined
+  const activeBotsValue = botsError
+    ? tCommon('notAvailable')
+    : activeBotsTotal !== undefined
       ? activeBotsTotal.toLocaleString()
       : botsLoading
         ? tCommon('loading')
