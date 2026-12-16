@@ -82,28 +82,44 @@ func (r *BotRepository) FindByID(ctx context.Context, id string) (*entity.Bot, e
 func (r *BotRepository) FindByTenant(ctx context.Context, tenantID string, params *repository.ListParams) ([]*entity.Bot, int64, error) {
 	// Count total
 	countQuery := `SELECT COUNT(*) FROM bots WHERE tenant_id = $1`
+	countArgs := []interface{}{tenantID}
+	if params.Status != "" {
+		countQuery += " AND status = $2"
+		countArgs = append(countArgs, params.Status)
+	}
 	var total int64
-	if err := r.db.Pool.QueryRow(ctx, countQuery, tenantID).Scan(&total); err != nil {
+	if err := r.db.Pool.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
 		return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to count bots")
 	}
 
 	// Get bots
+	statusClause := ""
+	limitArg, offsetArg := 2, 3
+	if params.Status != "" {
+		statusClause = " AND status = $2"
+		limitArg, offsetArg = 3, 4
+	}
 	query := fmt.Sprintf(`
 		SELECT id, tenant_id, name, type, provider, model, config,
 		       status, COALESCE(channels::text[], ARRAY[]::text[]), created_at, updated_at
 		FROM bots
-		WHERE tenant_id = $1
+		WHERE tenant_id = $1%s
 		ORDER BY %s %s
-		LIMIT $2 OFFSET $3
-	`, sanitizeBotColumn(params.SortBy), sanitizeDirection(params.SortDir))
+		LIMIT $%d OFFSET $%d
+	`, statusClause, sanitizeBotColumn(params.SortBy), sanitizeDirection(params.SortDir), limitArg, offsetArg)
 
-	rows, err := r.db.Pool.Query(ctx, query, tenantID, params.Limit(), params.Offset())
+	queryArgs := []interface{}{tenantID}
+	if params.Status != "" {
+		queryArgs = append(queryArgs, params.Status)
+	}
+	queryArgs = append(queryArgs, params.Limit(), params.Offset())
+	rows, err := r.db.Pool.Query(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to query bots")
 	}
 	defer rows.Close()
 
-	var bots []*entity.Bot
+	bots := make([]*entity.Bot, 0)
 	for rows.Next() {
 		bot, err := r.scanBotFromRows(rows)
 		if err != nil {
