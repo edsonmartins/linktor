@@ -83,3 +83,6 @@ references/
 # whatsmeow SQLite WAL sidecars from adapter tests
 internal/adapters/whatsapp/storages/*.db-wal
 internal/adapters/whatsapp/storages/*.db-shm
+
+# Runtime WhatsApp session DBs created at repo root when server runs on host
+/storages/
