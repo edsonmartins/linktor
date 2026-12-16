@@ -42,7 +42,7 @@ resposta vai rejeitar essas chamadas — trate pelo status HTTP.
 
 | Método | Caminho | O que faz |
 |---|---|---|
-| `GET` | `/bots` | Lista (`page`, `page_size` — padrão 20, `sort_by`, `sort_dir`) |
+| `GET` | `/bots` | Lista (`page`, `page_size` — padrão 20, `sort_by`, `sort_dir`, `status`) |
 | `POST` | `/bots` | Cria — `201` |
 | `GET` | `/bots/:id` | Obtém |
 | `PUT` | `/bots/:id` | Atualiza nome, modelo e mensagens |
@@ -54,6 +54,13 @@ resposta vai rejeitar essas chamadas — trate pelo status HTTP.
 | `PUT` | `/bots/:id/config` | Atualiza a configuração completa |
 | `POST` | `/bots/:id/escalation-rules` | Acrescenta uma regra de transbordo |
 | `POST` | `/bots/:id/test` | Envia uma mensagem de teste e devolve a resposta do bot |
+
+### Listar e filtrar bots
+
+`GET /bots` aceita o parâmetro opcional `status` com os valores `active`, `inactive` ou `training`.
+Ausente ou vazio (`?status=`) retorna bots de todos os status. Qualquer outro valor responde `400` com
+`error.code == "VALIDATION_ERROR"`. A resposta é paginada e `pagination.total` reflete o total de bots do
+tenant que atendem ao filtro, não apenas os itens da página.
 
 ### Criar um bot, vincular a um canal e ativar
 

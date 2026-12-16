@@ -55,7 +55,7 @@ type RenderRequest struct {
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/render [post]
+// @Router /vre/render [post]
 func (h *VREHandler) Render(c *gin.Context) {
 	var req RenderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -112,7 +112,7 @@ func (h *VREHandler) Render(c *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/render-and-send [post]
+// @Router /vre/render-and-send [post]
 func (h *VREHandler) RenderAndSend(c *gin.Context) {
 	var req RenderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -203,7 +203,7 @@ func (h *VREHandler) RenderAndSend(c *gin.Context) {
 // @Success 200 {object} map[string][]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/templates [get]
+// @Router /vre/templates [get]
 func (h *VREHandler) ListTemplates(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 
@@ -225,7 +225,7 @@ func (h *VREHandler) ListTemplates(c *gin.Context) {
 // @Success 200 {object} entity.RenderResponse
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/templates/{id}/preview [get]
+// @Router /vre/templates/{id}/preview [get]
 func (h *VREHandler) PreviewTemplate(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 	templateID := c.Param("id")
@@ -247,7 +247,7 @@ func (h *VREHandler) PreviewTemplate(c *gin.Context) {
 // @Success 200 {object} entity.TenantBrandConfig
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/config [get]
+// @Router /vre/config [get]
 func (h *VREHandler) GetBrandConfig(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 
@@ -271,7 +271,7 @@ func (h *VREHandler) GetBrandConfig(c *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/config [put]
+// @Router /vre/config [put]
 func (h *VREHandler) UpdateBrandConfig(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 
@@ -303,7 +303,7 @@ func (h *VREHandler) UpdateBrandConfig(c *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/templates/{id} [post]
+// @Router /vre/templates/{id} [post]
 func (h *VREHandler) UploadTemplate(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 	templateID := c.Param("id")
@@ -331,7 +331,7 @@ func (h *VREHandler) UploadTemplate(c *gin.Context) {
 // @Success 200 {object} map[string]string
 // @Failure 500 {object} map[string]string
 // @Security BearerAuth
-// @Router /api/v1/vre/cache [delete]
+// @Router /vre/cache [delete]
 func (h *VREHandler) InvalidateCache(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 
