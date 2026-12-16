@@ -165,7 +165,7 @@ test.describe('Bots — custom provider', () => {
 
       // The create dialog sends the trimmed input verbatim; the backend
       // normalizes it before storing (…/v1/ → …/v1, verified in Go).
-      await expect(discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1/', api_key: 'nk-token-4' }])
+      await expect.poll(() => discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1/', api_key: 'nk-token-4' }])
       // Discovery landed: pick the model explicitly. The closed Select trigger
       // keeps showing the placeholder for programmatically set values, so the
       // dropdown is the only deterministic signal — and picking it commits
@@ -174,7 +174,7 @@ test.describe('Bots — custom provider', () => {
       await page.getByRole('option', { name: 'modelo-1' }).click()
       await expect(page.getByRole('option', { name: 'modelo-1' })).toHaveCount(0)
       await dialog.getByRole('button', { name: 'Create Bot' }).click()
-      await expect(created).toEqual([
+      await expect.poll(() => created).toEqual([
         {
           name: 'Bot Custom Novo',
           type: 'customer_service',
@@ -217,10 +217,10 @@ test.describe('Bots — custom provider', () => {
         await dialog.locator('#custom-base-url').fill(bad)
         await dialog.getByRole('button', { name: 'View models' }).click()
         // Capture first (no race with a still-visible earlier toast), then toast.
-        await expect(discovery).toHaveLength(i + 1)
+        await expect.poll(() => discovery).toHaveLength(i + 1)
         await expect(page.getByText(/invalid base_url/).first()).toBeVisible()
       }
-      await expect(discovery).toEqual(
+      await expect.poll(() => discovery).toEqual(
         backendRejected.map((base_url) => ({ base_url, api_key: '' })),
       )
 
@@ -246,7 +246,7 @@ test.describe('Bots — custom provider', () => {
       await expect(viewModelsButton(page)).toBeEnabled()
       await viewModelsButton(page).click()
       await selectDiscoveredModel(page)
-      await expect(discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1/', bot_id: 'bot-1' }])
+      await expect.poll(() => discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1/', bot_id: 'bot-1' }])
 
       await saveChangesButton(page).click()
       // Save completes (button re-disabled); no bot PUT carries URL/token.
@@ -270,7 +270,7 @@ test.describe('Bots — custom provider', () => {
       await viewModelsButton(page).click()
       await selectDiscoveredModel(page)
       // No bot_id: the stored token may not travel to a new destination.
-      await expect(discovery).toEqual([{ base_url: 'https://novo.exemplo.com/v2', api_key: 'nk-token-2' }])
+      await expect.poll(() => discovery).toEqual([{ base_url: 'https://novo.exemplo.com/v2', api_key: 'nk-token-2' }])
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -313,7 +313,7 @@ test.describe('Bots — custom provider', () => {
       await detailTokenInput(page).fill('nk-token-3')
       await viewModelsButton(page).click()
       await selectDiscoveredModel(page)
-      await expect(discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1', api_key: 'nk-token-3' }])
+      await expect.poll(() => discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1', api_key: 'nk-token-3' }])
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -383,10 +383,10 @@ test.describe('Bots — custom provider', () => {
         page.getByText('Model settings saved. Retry saving the remaining settings.'),
       ).toBeVisible()
       await expect(saveChangesButton(page)).toBeEnabled()
-      expect(caps.botPuts).toEqual([
+      await expect.poll(() => caps.botPuts).toEqual([
         { custom_base_url: 'https://novo.exemplo.com/v2', custom_api_key: 'nk-token-4' },
       ])
-      expect(caps.configPuts).toEqual([{ max_tokens: 2048 }])
+      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 2048 }])
 
       // Retry: only the pending config is sent; the already-applied model
       // settings (including the credential) must not be resent.
@@ -430,7 +430,7 @@ test.describe('Bots — custom provider', () => {
         await detailTokenInput(page).fill('nk-token-1')
         await viewModelsButton(page).click()
         await selectDiscoveredModel(page)
-        await expect(discovery).toEqual([{ base_url: expected, api_key: 'nk-token-1' }])
+        await expect.poll(() => discovery).toEqual([{ base_url: expected, api_key: 'nk-token-1' }])
 
         await saveChangesButton(page).click()
         await expect(saveChangesButton(page)).toBeDisabled()
