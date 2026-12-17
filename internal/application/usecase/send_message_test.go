@@ -913,3 +913,76 @@ func TestBuildInteractiveFromQuickReplies(t *testing.T) {
 		assert.Equal(t, longTitle[:24], row["title"])
 	})
 }
+
+func TestSendMessageUseCase_AttachmentsPositionsAndOutboundIDs(t *testing.T) {
+	msgRepo, convRepo, chRepo, contactRepo, producer, uc := setupSendMessageTest()
+	convRepo.Conversations["conv1"] = &entity.Conversation{
+		ID: "conv1", TenantID: "t1", ChannelID: "ch1", ContactID: "c1",
+		Status: entity.ConversationStatusOpen,
+	}
+	chRepo.Channels["ch1"] = activeWhatsAppChannel("t1", "ch1")
+	contactRepo.Contacts["c1"] = &entity.Contact{ID: "c1", TenantID: "t1", Phone: "5511999"}
+
+	out, err := uc.Execute(context.Background(), &SendMessageInput{
+		TenantID:       "t1",
+		ConversationID: "conv1",
+		SenderType:     entity.SenderTypeUser,
+		ContentType:    entity.ContentTypeImage,
+		Content:        "duas fotos",
+		Attachments: []*AttachmentInput{
+			{Type: "image", URL: "https://cdn/1.png", Filename: "1.png", MimeType: "image/png", SizeBytes: 10},
+			{Type: "image", URL: "https://cdn/2.png", Filename: "2.png", MimeType: "image/png", SizeBytes: 10},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Message.Attachments, 2)
+	assert.Equal(t, 0, out.Message.Attachments[0].Position)
+	assert.Equal(t, 1, out.Message.Attachments[1].Position)
+	require.Len(t, msgRepo.Attachments[out.Message.ID], 2)
+
+	require.Len(t, producer.OutboundMessages, 1)
+	outboundMsg := producer.OutboundMessages[0]
+	require.Len(t, outboundMsg.Attachments, 2)
+	assert.Equal(t, out.Message.Attachments[0].ID, outboundMsg.Attachments[0].ID)
+	assert.Equal(t, out.Message.Attachments[1].ID, outboundMsg.Attachments[1].ID)
+}
+
+func TestSendMessageUseCase_RejectsUnsupportedAttachment(t *testing.T) {
+	msgRepo, convRepo, chRepo, contactRepo, producer, uc := setupSendMessageTest()
+	convRepo.Conversations["conv1"] = &entity.Conversation{
+		ID: "conv1", TenantID: "t1", ChannelID: "ch1", ContactID: "c1",
+		Status: entity.ConversationStatusOpen,
+	}
+	chRepo.Channels["ch1"] = &entity.Channel{
+		ID: "ch1", TenantID: "t1", Type: entity.ChannelTypeWhatsAppOfficial,
+		Name: "wa", Enabled: true, ConnectionStatus: entity.ConnectionStatusConnected,
+	}
+	contactRepo.Contacts["c1"] = &entity.Contact{ID: "c1", TenantID: "t1", Phone: "5511999"}
+
+	_, err := uc.Execute(context.Background(), &SendMessageInput{
+		TenantID:       "t1",
+		ConversationID: "conv1",
+		SenderType:     entity.SenderTypeUser,
+		ContentType:    entity.ContentTypeImage,
+		Attachments: []*AttachmentInput{
+			{Type: "image", URL: "https://cdn/bad.gif", Filename: "bad.gif", MimeType: "image/gif", SizeBytes: 10},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "image/gif")
+	assert.Empty(t, msgRepo.Messages)
+	assert.Empty(t, producer.OutboundMessages)
+
+	chRepo.Channels["ch1"].Type = entity.ChannelType("whatsapp_remote")
+	_, err = uc.Execute(t.Context(), &SendMessageInput{
+		TenantID: "t1", ConversationID: "conv1",
+		SenderType: entity.SenderTypeUser, ContentType: entity.ContentTypeImage,
+		Attachments: []*AttachmentInput{
+			{Type: "image", URL: "https://cdn/big.png", Filename: "big.png", MimeType: "image/png", SizeBytes: 65 << 20},
+		},
+	})
+	require.ErrorContains(t, err, "64 MB")
+	require.ErrorContains(t, err, "WhatsApp Bridge")
+	assert.Empty(t, msgRepo.Messages)
+	assert.Empty(t, producer.OutboundMessages)
+}
