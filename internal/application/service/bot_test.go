@@ -1044,6 +1044,26 @@ func TestBotService_Create_RejectsUnsupportedProvider(t *testing.T) {
 	}
 }
 
+func TestBotService_Create_AcceptsDedicatedProviders(t *testing.T) {
+	ctx := context.Background()
+	for _, provider := range []entity.AIProviderType{
+		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen,
+	} {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		bot, err := svc.Create(ctx, &CreateBotInput{
+			TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+			Provider: provider, Model: "modelo-1",
+		})
+		if err != nil {
+			t.Fatalf("provider %q: expected no error, got %v", provider, err)
+		}
+		if botRepo.Bots[bot.ID].Provider != provider {
+			t.Fatalf("provider %q: not persisted with the right provider", provider)
+		}
+	}
+}
+
 func TestBotService_Update_UnsupportedProviderRejected(t *testing.T) {
 	botRepo := NewMockBotRepository()
 	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
@@ -1058,6 +1078,26 @@ func TestBotService_Update_UnsupportedProviderRejected(t *testing.T) {
 		}
 		if botRepo.Bots["bot-1"].Provider != entity.AIProviderOpenAI {
 			t.Fatalf("provider %q must not persist", provider)
+		}
+	}
+}
+
+func TestBotService_Update_AcceptsDedicatedProviders(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+	svc := newTestBotService(botRepo, nil, nil)
+
+	for _, provider := range []entity.AIProviderType{
+		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen,
+	} {
+		p := provider
+		if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{Provider: &p}); err != nil {
+			t.Fatalf("provider %q: expected no error, got %v", provider, err)
+		}
+		if botRepo.Bots["bot-1"].Provider != provider {
+			t.Fatalf("provider %q: not persisted with the right provider", provider)
 		}
 	}
 }
