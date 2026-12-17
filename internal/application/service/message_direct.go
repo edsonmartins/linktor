@@ -156,6 +156,10 @@ func (s *MessageService) SendDirect(ctx context.Context, input *DirectSendInput)
 		return nil, errors.New(errors.ErrCodeChannelDisconnected, "channel is not connected")
 	}
 
+	if err := validateOutboundAttachments(string(channel.Type), input.Attachments, input.Content, input.Metadata["html_body"]); err != nil {
+		return nil, err
+	}
+
 	metadata := copyMetadata(input.Metadata)
 	idempotencyKey := strings.TrimSpace(metadata[MetadataIdempotencyKey])
 	if len(idempotencyKey) > MaxIdempotencyKeyLength {
