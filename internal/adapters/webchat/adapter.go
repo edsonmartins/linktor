@@ -44,30 +44,7 @@ func NewAdapter() *Adapter {
 		Description: "Real-time web chat widget for websites",
 		Version:     "1.0.0",
 		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeDocument,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        false,
-			SupportsTemplates:       false,
-			SupportsInteractive:     true,
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: true,
-			SupportsReactions:       false,
-			SupportsReplies:         true,
-			SupportsForwarding:      false,
-			MaxMessageLength:        4096,
-			MaxMediaSize:            10 * 1024 * 1024, // 10MB
-			MaxAttachments:          5,
-			SupportedMediaTypes: []string{
-				"image/jpeg", "image/png", "image/gif", "image/webp",
-				"application/pdf", "application/msword",
-				"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-			},
-		},
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWebChat)),
 	}
 
 	return &Adapter{
