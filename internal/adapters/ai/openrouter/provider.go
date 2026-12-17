@@ -1,0 +1,338 @@
+// Package openrouter implements the AIProvider interface for the OpenRouter
+// gateway, reusing the OpenAI-compatible client with normalized key redaction,
+// attribution headers and a dynamic model catalog.
+package openrouter
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
+	"github.com/msgfy/linktor/internal/adapters/ai/openai"
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/pkg/logger"
+)
+
+const (
+	defaultBaseURL       = "https://openrouter.ai/api/v1"
+	defaultModelFallback = "openai/gpt-4o-mini"
+)
+
+// Provider implements the AIProvider interface for OpenRouter.
+type Provider struct {
+	client       *openai.Client
+	catalog      *modelcatalog.Catalog
+	defaultModel string
+	apiKey       string
+}
+
+// ProviderConfig holds configuration for the OpenRouter provider.
+// baseURL is an unexported test override; production uses defaultBaseURL.
+type ProviderConfig struct {
+	APIKey       string
+	DefaultModel string // OPENROUTER_DEFAULT_MODEL; falls back to defaultModelFallback
+	SiteURL      string // → HTTP-Referer (OpenRouter attribution ranking header)
+	AppTitle     string // → X-Title (OpenRouter attribution ranking header)
+	Timeout      time.Duration
+	baseURL      string // test-only override (in-package)
+}
+
+// NewProvider creates a new OpenRouter provider. The API key is normalized once
+// (net/http trims trailing spaces/tabs) and the effective value is reused for
+// sending and for redaction. The model catalog is refreshed best-effort; a
+// failure leaves the provider usable with an empty catalog.
+func NewProvider(config *ProviderConfig) *Provider {
+	baseURL := config.baseURL
+	if baseURL == "" {
+		baseURL = defaultBaseURL
+	}
+
+	apiKey := egress.NormalizeAPIKey(config.APIKey)
+
+	// Attribution headers are added only when set; a nil map keeps requests
+	// byte-identical (no-op). Values are copied, never sharing a mutable map.
+	var extraHeaders map[string]string
+	if config.SiteURL != "" || config.AppTitle != "" {
+		extraHeaders = make(map[string]string, 2)
+		if config.SiteURL != "" {
+			extraHeaders["HTTP-Referer"] = config.SiteURL
+		}
+		if config.AppTitle != "" {
+			extraHeaders["X-Title"] = config.AppTitle
+		}
+	}
+
+	client := openai.NewClient(&openai.ClientConfig{
+		APIKey:             apiKey,
+		BaseURL:            baseURL,
+		Timeout:            config.Timeout,
+		ExtraHeaders:       extraHeaders,
+		ErrorBodyReadLimit: upstreamerr.MaxErrorBodyBytes,
+	})
+
+	defaultModel := config.DefaultModel
+	if defaultModel == "" {
+		defaultModel = defaultModelFallback
+	}
+
+	catalog := modelcatalog.NewCatalog(baseURL+"/models", "")
+	if err := catalog.Refresh(context.Background()); err != nil {
+		logger.Warn("openrouter: model catalog refresh failed; starting with an empty catalog: " + err.Error())
+	}
+
+	return &Provider{
+		client:       client,
+		catalog:      catalog,
+		defaultModel: defaultModel,
+		apiKey:       apiKey,
+	}
+}
+
+// Name returns the provider name.
+func (p *Provider) Name() entity.AIProviderType {
+	return entity.AIProviderOpenRouter
+}
+
+// Models returns the models exposed by the gateway catalog.
+func (p *Provider) Models() []string {
+	return p.catalog.Models()
+}
+
+// DefaultModel returns the default model.
+func (p *Provider) DefaultModel() string {
+	return p.defaultModel
+}
+
+// IsAvailable reports whether the provider is configured with an API key.
+func (p *Provider) IsAvailable() bool {
+	return p.client.IsConfigured()
+}
+
+// Complete generates a completion from messages.
+func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
+	startTime := time.Now()
+
+	messages := make([]openai.ChatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		messages = append(messages, openai.ChatMessage{
+			Role:    "system",
+			Content: req.SystemPrompt,
+		})
+	}
+	for _, msg := range req.Messages {
+		messages = append(messages, openai.ChatMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
+	}
+
+	model := req.Model
+	if model == "" {
+		model = p.defaultModel
+	}
+
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = 1024
+	}
+
+	temperature := req.Temperature
+	if temperature == 0 {
+		temperature = 0.7
+	}
+
+	chatReq := &openai.ChatCompletionRequest{
+		Model:       model,
+		Messages:    messages,
+		MaxTokens:   maxTokens,
+		Temperature: temperature,
+	}
+
+	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
+	if err != nil {
+		return nil, fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err, p.apiKey))
+	}
+
+	if len(resp.Choices) == 0 {
+		return nil, fmt.Errorf("no choices in OpenRouter response")
+	}
+
+	return &service.CompletionResponse{
+		Content:      resp.Choices[0].Message.Content,
+		Model:        resp.Model,
+		TokensUsed:   resp.Usage.TotalTokens,
+		PromptTokens: resp.Usage.PromptTokens,
+		CompTokens:   resp.Usage.CompletionTokens,
+		FinishReason: resp.Choices[0].FinishReason,
+		LatencyMs:    time.Since(startTime).Milliseconds(),
+	}, nil
+}
+
+// Embed generates embeddings for text. The model is delegated as-is (no default
+// substitution) per spec decision 11.
+func (p *Provider) Embed(ctx context.Context, req *service.EmbeddingRequest) (*service.EmbeddingResponse, error) {
+	embedReq := &openai.EmbeddingRequest{
+		Model: req.Model,
+		Input: req.Text,
+	}
+
+	resp, err := p.client.CreateEmbedding(ctx, embedReq)
+	if err != nil {
+		return nil, upstreamerr.Wrap(err, p.apiKey)
+	}
+
+	if len(resp.Data) == 0 {
+		return nil, fmt.Errorf("no embedding data in response")
+	}
+
+	return &service.EmbeddingResponse{
+		Embedding:  resp.Data[0].Embedding,
+		Model:      resp.Model,
+		TokensUsed: resp.Usage.TotalTokens,
+	}, nil
+}
+
+// ClassifyIntent classifies message intent using the LLM.
+func (p *Provider) ClassifyIntent(ctx context.Context, req *service.IntentClassificationRequest) (*entity.IntentResult, error) {
+	intentsJSON, _ := json.Marshal(req.Intents)
+	systemPrompt := fmt.Sprintf(`You are an intent classifier. Given a user message, classify it into one of these intents: %s
+
+Respond with a JSON object containing:
+- "intent": the classified intent name (must be one from the list)
+- "confidence": a number between 0 and 1 indicating confidence
+- "entities": an object with any extracted entities
+
+If the message doesn't clearly match any intent, use "unknown" as the intent.
+Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
+
+	model := req.Model
+	if model == "" {
+		model = p.defaultModel
+	}
+
+	chatReq := &openai.ChatCompletionRequest{
+		Model: model,
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: req.Message},
+		},
+		MaxTokens:      256,
+		Temperature:    0.3,
+		ResponseFormat: &openai.ResponseFormat{Type: "json_object"},
+	}
+
+	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
+	if err != nil {
+		return nil, upstreamerr.Wrap(err, p.apiKey)
+	}
+
+	if len(resp.Choices) == 0 {
+		return nil, fmt.Errorf("no choices in response")
+	}
+
+	var result struct {
+		Intent     string            `json:"intent"`
+		Confidence float64           `json:"confidence"`
+		Entities   map[string]string `json:"entities"`
+	}
+
+	if err := json.Unmarshal([]byte(resp.Choices[0].Message.Content), &result); err != nil {
+		content := strings.ToLower(resp.Choices[0].Message.Content)
+		for _, intent := range req.Intents {
+			if strings.Contains(content, strings.ToLower(intent)) {
+				result.Intent = intent
+				result.Confidence = 0.6
+				break
+			}
+		}
+		if result.Intent == "" {
+			result.Intent = "unknown"
+			result.Confidence = 0.3
+		}
+	}
+
+	intent := entity.NewIntent(result.Intent, result.Confidence)
+	if result.Entities != nil {
+		for k, v := range result.Entities {
+			intent.AddEntity(k, v)
+		}
+	}
+
+	return &entity.IntentResult{
+		Intent: intent,
+	}, nil
+}
+
+// AnalyzeSentiment analyzes message sentiment.
+func (p *Provider) AnalyzeSentiment(ctx context.Context, req *service.SentimentAnalysisRequest) (*entity.SentimentResult, error) {
+	systemPrompt := `You are a sentiment analyzer. Given a message, analyze its sentiment.
+
+Respond with a JSON object containing:
+- "sentiment": one of "positive", "neutral", or "negative"
+- "score": a number from -1 (very negative) to 1 (very positive)
+- "confidence": a number between 0 and 1 indicating confidence
+
+Respond ONLY with the JSON object, no other text.`
+
+	model := req.Model
+	if model == "" {
+		model = p.defaultModel
+	}
+
+	chatReq := &openai.ChatCompletionRequest{
+		Model: model,
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: req.Message},
+		},
+		MaxTokens:      128,
+		Temperature:    0.3,
+		ResponseFormat: &openai.ResponseFormat{Type: "json_object"},
+	}
+
+	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
+	if err != nil {
+		return nil, upstreamerr.Wrap(err, p.apiKey)
+	}
+
+	if len(resp.Choices) == 0 {
+		return nil, fmt.Errorf("no choices in response")
+	}
+
+	var result struct {
+		Sentiment  string  `json:"sentiment"`
+		Score      float64 `json:"score"`
+		Confidence float64 `json:"confidence"`
+	}
+
+	if err := json.Unmarshal([]byte(resp.Choices[0].Message.Content), &result); err != nil {
+		result.Sentiment = "neutral"
+		result.Score = 0
+		result.Confidence = 0.5
+	}
+
+	var sentiment entity.Sentiment
+	switch strings.ToLower(result.Sentiment) {
+	case "positive":
+		sentiment = entity.SentimentPositive
+	case "negative":
+		sentiment = entity.SentimentNegative
+	default:
+		sentiment = entity.SentimentNeutral
+	}
+
+	return &entity.SentimentResult{
+		Sentiment:  sentiment,
+		Score:      result.Score,
+		Confidence: result.Confidence,
+	}, nil
+}
+
+// Ensure Provider implements the AIProvider interface.
+var _ service.AIProvider = (*Provider)(nil)
