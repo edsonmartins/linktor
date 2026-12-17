@@ -476,10 +476,13 @@ canal. O recado gravado chega assim:
       "contentType": "audio",
       "content": {
         "text": "Voice recording",
-        "media": {
-          "url": "https://linktor.suaempresa.com/media/recado.mp3",
-          "mimeType": "audio/mpeg"
-        }
+        "attachments": [
+          {
+            "url": "https://linktor.suaempresa.com/media/recado.mp3",
+            "type": "audio",
+            "mimeType": "audio/mpeg"
+          }
+        ]
       },
       "senderId": "+5511999999999",
       "senderType": "contact",
