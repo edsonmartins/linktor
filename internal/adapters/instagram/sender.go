@@ -67,6 +67,31 @@ func (s *igSender) Send(ctx context.Context, msg *outbound.Message) (*outbound.R
 		}
 		return receiptOrErr(s.client.SendAttachmentAs(ctx, msg.To, igAttachmentType(c.Type), c.URL, mt, tag))
 
+	case outbound.MediaGroup:
+		if len(c.Items) == 0 {
+			return nil, outbound.Permanentf("empty media group")
+		}
+		for _, item := range c.Items {
+			if item.URL == "" {
+				return nil, outbound.Permanentf("media requires a URL")
+			}
+		}
+		if c.Caption != "" {
+			if _, err := receiptOrErr(s.client.SendTextMessageAs(ctx, msg.To, c.Caption, mt, tag)); err != nil {
+				return nil, err
+			}
+		}
+		atts := make([]meta.MessageAttachment, 0, len(c.Items))
+		for _, item := range c.Items {
+			atts = append(atts, meta.MessageAttachment{
+				Type: igAttachmentType(item.Type),
+				Payload: meta.MessageAttachmentPayload{
+					URL: item.URL,
+				},
+			})
+		}
+		return receiptOrErr(s.client.SendAttachmentsAs(ctx, msg.To, atts, mt, tag))
+
 	default:
 		return nil, outbound.Permanentf("unsupported content kind %q", msg.Content.Kind())
 	}
