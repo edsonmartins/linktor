@@ -131,19 +131,32 @@ type ReactionPayload struct {
 	TargetChannelMessageID string `json:"targetChannelMessageId,omitempty"`
 }
 
-// MessageContent carries text and/or a single media attachment.
+// MessageContent carries text and/or the ordered attachment list.
 type MessageContent struct {
-	Text  string        `json:"text,omitempty"`
-	Media *MediaPayload `json:"media,omitempty"`
+	Text string `json:"text,omitempty"`
+	// Deprecated: kept temporarily so dispatcher/tests migrate in separate
+	// tasks; the cleanup task removes this field and MediaPayload.
+	Media       *MediaPayload       `json:"media,omitempty"`
+	Attachments []AttachmentPayload `json:"attachments,omitempty"`
 }
 
-// MediaPayload describes an attachment by URL.
+// MediaPayload describes a legacy single attachment by URL (deprecated).
 type MediaPayload struct {
 	URL      string `json:"url"`
 	MimeType string `json:"mimeType,omitempty"`
 	Filename string `json:"filename,omitempty"`
 	Size     int64  `json:"size,omitempty"`
 	Caption  string `json:"caption,omitempty"`
+}
+
+// AttachmentPayload describes one attachment by URL. The array order is the
+// persisted attachment order (position); url is required.
+type AttachmentPayload struct {
+	URL      string `json:"url"`
+	Type     string `json:"type,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	Size     int64  `json:"size,omitempty"`
 }
 
 // ContactData is the `data` payload for `contact.created`. ChannelID is the
