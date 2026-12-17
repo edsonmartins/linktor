@@ -351,12 +351,62 @@ func TestOpencodeProvider_Complete_RejectsKeyEcho(t *testing.T) {
 	}
 }
 
+func TestOpencodeProvider_Complete_RejectsURLEncodedKeyEcho(t *testing.T) {
+	const effectiveKey = "sk-oc-secret"
+	encodedForms := map[string]string{
+		"percent dashes":      "sk%2Doc%2Dsecret",
+		"percent first chars": "%73%6B-oc-secret",
+	}
+	builders := map[string]func(baseURL string) *Provider{
+		"Go": func(baseURL string) *Provider {
+			return NewGoProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: baseURL})
+		},
+		"Zen": func(baseURL string) *Provider {
+			return NewZenProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: baseURL})
+		},
+	}
+	for builderName, build := range builders {
+		for encodingName, encoded := range encodedForms {
+			for _, field := range []string{"content", "model"} {
+				t.Run(builderName+"/"+encodingName+"/"+field, func(t *testing.T) {
+					srv := newOpencodeServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+						content, model := "pong", "modelo"
+						if field == "content" {
+							content = encoded
+						} else {
+							model = encoded
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(chatCompletionJSONWithModel(content, model))
+					})
+
+					p := build(srv.URL)
+					resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+						Messages: []service.Message{{Role: "user", Content: "Hi"}},
+					})
+
+					require.Error(t, err)
+					assert.Nil(t, resp)
+					for _, forbidden := range []string{effectiveKey, encoded} {
+						assert.NotContains(t, err.Error(), forbidden)
+					}
+					var diag interface{ SanitizedUpstreamDiagnostic() string }
+					require.ErrorAs(t, err, &diag)
+					assert.Equal(t, "response contains the API key", diag.SanitizedUpstreamDiagnostic())
+				})
+			}
+		}
+	}
+}
+
 func TestOpencodeProvider_ClassifyIntent_RejectsDecodedKey(t *testing.T) {
 	const key = "sk-oc-test"
 	for name, content := range map[string]string{
-		"intent":       `{"intent":"\u0073\u006b-oc-test"}`,
-		"entity key":   `{"intent":"question","entities":{"\u0073\u006b-oc-test":"value"}}`,
-		"entity value": `{"intent":"question","entities":{"field":"\u0073\u006b-oc-test"}}`,
+		"intent":                       `{"intent":"\u0073\u006b-oc-test"}`,
+		"entity key":                   `{"intent":"question","entities":{"\u0073\u006b-oc-test":"value"}}`,
+		"entity value":                 `{"intent":"question","entities":{"field":"\u0073\u006b-oc-test"}}`,
+		"intent percent-encoded":       `{"intent":"%73k-oc-test"}`,
+		"entity value percent-encoded": `{"intent":"question","entities":{"field":"sk%2Doc-test"}}`,
 		"partial decode": `{"intent":"question","entities":{"field":"\u0073\u006b-oc-test"},` +
 			`"confidence":"invalid"}`,
 	} {
@@ -467,6 +517,27 @@ func TestOpencodeProvider_ModelsOmitEffectiveKey(t *testing.T) {
 
 	p := NewGoProvider(&ProviderConfig{APIKey: "sk-oc/fixture \t", baseURL: srv.URL})
 	assert.Equal(t, []string{"public-model"}, p.Models())
+}
+
+func TestOpencodeProvider_ModelsOmitURLEncodedKey(t *testing.T) {
+	srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-oc%2Ffixture"},{"id":"%73k-oc/fixture"},{"id":"sk%2Doc%2Ffixture"},{"id":"public-model"}]}`)
+	}, failHandler)
+
+	builders := map[string]func(baseURL string) *Provider{
+		"Go": func(baseURL string) *Provider {
+			return NewGoProvider(&ProviderConfig{APIKey: "sk-oc/fixture \t", baseURL: baseURL})
+		},
+		"Zen": func(baseURL string) *Provider {
+			return NewZenProvider(&ProviderConfig{APIKey: "sk-oc/fixture \t", baseURL: baseURL})
+		},
+	}
+	for name, build := range builders {
+		t.Run(name, func(t *testing.T) {
+			p := build(srv.URL)
+			assert.Equal(t, []string{"public-model"}, p.Models())
+		})
+	}
 }
 
 func TestOpencodeProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {

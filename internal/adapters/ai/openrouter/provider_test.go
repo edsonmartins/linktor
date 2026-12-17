@@ -386,6 +386,16 @@ func TestOpenRouterProvider_ModelsOmitEffectiveKey(t *testing.T) {
 	assert.Equal(t, []string{"public/model"}, p.Models())
 }
 
+func TestOpenRouterProvider_ModelsOmitURLEncodedKey(t *testing.T) {
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-or%2Ffixture"},{"id":"%73k-or/fixture"},{"id":"sk%2Dor%2Ffixture"},{"id":"public/model"}]}`)
+	}, failHandler)
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or/fixture \t", baseURL: server.URL})
+	assert.Equal(t, []string{"public/model"}, p.Models())
+}
+
 func TestOpenRouterProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -534,6 +544,61 @@ func TestOpenRouterProvider_Complete_RejectsKeyEcho(t *testing.T) {
 			assert.NotContains(t, sanitizedDiagnostic(t, err), effectiveKey)
 		})
 	}
+}
+
+func TestOpenRouterProvider_Complete_RejectsURLEncodedKeyEcho(t *testing.T) {
+	const effectiveKey = "sk-or-secret"
+	encodedForms := map[string]string{
+		"percent dashes":      "sk%2Dor%2Dsecret",
+		"percent first chars": "%73%6B-or-secret",
+	}
+	for encodingName, encoded := range encodedForms {
+		for _, field := range []string{"content", "model"} {
+			t.Run(encodingName+"/"+field, func(t *testing.T) {
+				server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+					content, model := "pong", "openai/gpt-4o-mini"
+					if field == "content" {
+						content = encoded
+					} else {
+						model = encoded
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(chatCompletionJSON(content, model))
+				})
+				defer server.Close()
+
+				p := NewProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: server.URL})
+				resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+					Messages: []service.Message{{Role: "user", Content: "Hi"}},
+				})
+
+				require.Error(t, err)
+				assert.Nil(t, resp)
+				for _, forbidden := range []string{effectiveKey, encoded} {
+					assert.NotContains(t, err.Error(), forbidden)
+				}
+				assert.Equal(t, "response contains the API key", sanitizedDiagnostic(t, err))
+			})
+		}
+	}
+
+	t.Run("embedding model", func(t *testing.T) {
+		const encoded = "%73k-or-secret"
+		server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","embedding":[0.1],"index":0}],"model":"` + encoded + `","usage":{"prompt_tokens":1,"total_tokens":1}}`))
+		})
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: effectiveKey, baseURL: server.URL})
+		resp, err := p.Embed(context.Background(), &service.EmbeddingRequest{Text: "Hi"})
+
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.NotContains(t, err.Error(), effectiveKey)
+		assert.NotContains(t, err.Error(), encoded)
+		assert.Equal(t, "response contains the API key", sanitizedDiagnostic(t, err))
+	})
 }
 
 func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
@@ -907,9 +972,11 @@ func TestOpenRouterProvider_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 func TestOpenRouterProvider_ClassifyIntent_RejectsDecodedKey(t *testing.T) {
 	const key = "sk-or-test"
 	for name, content := range map[string]string{
-		"intent":       `{"intent":"\u0073\u006b-or-test"}`,
-		"entity key":   `{"intent":"question","entities":{"\u0073\u006b-or-test":"value"}}`,
-		"entity value": `{"intent":"question","entities":{"field":"\u0073\u006b-or-test"}}`,
+		"intent":                       `{"intent":"\u0073\u006b-or-test"}`,
+		"entity key":                   `{"intent":"question","entities":{"\u0073\u006b-or-test":"value"}}`,
+		"entity value":                 `{"intent":"question","entities":{"field":"\u0073\u006b-or-test"}}`,
+		"intent percent-encoded":       `{"intent":"%73k-or-test"}`,
+		"entity value percent-encoded": `{"intent":"question","entities":{"field":"sk%2Dor-test"}}`,
 		"partial decode": `{"intent":"question","entities":{"field":"\u0073\u006b-or-test"},` +
 			`"confidence":"invalid"}`,
 	} {

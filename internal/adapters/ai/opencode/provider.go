@@ -198,8 +198,9 @@ func (p *Provider) responseEchoesKey(values ...string) bool {
 	if p.apiKey == "" {
 		return false
 	}
+	keyForms := upstreamerr.NewKeyForms(p.apiKey)
 	for _, value := range values {
-		if upstreamerr.ContainsKey(value, p.apiKey) {
+		if keyForms.Contains(value) {
 			return true
 		}
 	}
