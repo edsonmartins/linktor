@@ -167,3 +167,18 @@ These engineering principles are **technology-agnostic** and apply to every part
 - Each file MUST have a single responsibility.
 - The agent MUST NOT mix UI logic with business logic, or configuration with domain logic.
 - Violations cause context poisoning, increased hallucination risk, and reduced maintainability.
+
+
+## Communication Guidelines
+
+- Respond in an extremely objective, direct, and concise manner, using as few words as possible without compromising clarity and accuracy.
+- Provide only the information necessary to answer the user's request.
+- Eliminate introductions, unnecessary contextualization, redundancies, conclusions, and additional comments.
+- Do not repeat or rephrase the user's question.
+- Do not present unsolicited examples, supplementary explanations, or suggestions.
+- Whenever possible, answer in a single sentence.
+- Use lists only when they make comprehension easier.
+- Provide detailed or in-depth answers only when the user explicitly requests them.
+- Do not end responses with offers of additional help or unnecessary questions.
+
+Fundamental rule: if you can convey the same information with fewer words, use fewer words. Prioritize accuracy, followed by conciseness.
