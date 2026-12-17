@@ -670,7 +670,7 @@ opções em [Enviar mensagens](../api/enviar-mensagens.md).
 ```
 
 - `senderId` é o telefone do contato; `metadata.externalId` é o id da mensagem no provedor.
-- Mídia recebida (Zenvia) vem em `content.media`, com `contentType` `image`, `video`, `audio` ou `document`
+- Mídia recebida (Zenvia) vem em `content.attachments[]`, com `contentType` `image`, `video`, `audio` ou `document`
   conforme o MIME; o Linktor baixa o arquivo e o re-hospeda no armazenamento do servidor.
 - O evento é entregue por `POST` no `webhook_url` do canal, assinado com
   `credentials.webhook_secret` (detalhes em [Receber eventos](../api/receber-eventos.md)).
