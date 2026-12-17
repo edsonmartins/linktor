@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/egress"
@@ -174,15 +175,35 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		return nil, fmt.Errorf("no choices in opencode response")
 	}
 
+	choice := resp.Choices[0]
+	if p.responseEchoesKey(choice.Message.Content, resp.Model, choice.FinishReason) {
+		return nil, fmt.Errorf("%s completion failed: %w", p.providerType,
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
+	}
+
 	return &service.CompletionResponse{
-		Content:      resp.Choices[0].Message.Content,
+		Content:      choice.Message.Content,
 		Model:        resp.Model,
 		TokensUsed:   resp.Usage.TotalTokens,
 		PromptTokens: resp.Usage.PromptTokens,
 		CompTokens:   resp.Usage.CompletionTokens,
-		FinishReason: resp.Choices[0].FinishReason,
+		FinishReason: choice.FinishReason,
 		LatencyMs:    time.Since(startTime).Milliseconds(),
 	}, nil
+}
+
+// responseEchoesKey reports whether any caller-visible response value reflects
+// the effective API key.
+func (p *Provider) responseEchoesKey(values ...string) bool {
+	if p.apiKey == "" {
+		return false
+	}
+	for _, value := range values {
+		if upstreamerr.ContainsKey(value, p.apiKey) {
+			return true
+		}
+	}
+	return false
 }
 
 // Embed returns an error: the Opencode gateway exposes no embeddings endpoint.
@@ -226,6 +247,10 @@ Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
 
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in response")
+	}
+	if p.responseEchoesKey(resp.Choices[0].Message.Content) {
+		return nil, fmt.Errorf("intent classification failed: %w",
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
 	}
 
 	var result struct {
@@ -296,6 +321,10 @@ Respond ONLY with the JSON object, no other text.`
 
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in response")
+	}
+	if p.responseEchoesKey(resp.Choices[0].Message.Content) {
+		return nil, fmt.Errorf("sentiment analysis failed: %w",
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
 	}
 
 	var result struct {

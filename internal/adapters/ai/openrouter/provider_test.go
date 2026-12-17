@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -426,6 +427,227 @@ func TestOpenRouterProvider_Embed_Delegates(t *testing.T) {
 		assert.Contains(t, diag, "[redacted]")
 		assert.NotContains(t, diag, "sk-or-secret")
 	})
+}
+
+func TestOpenRouterProvider_BlocksCrossOriginRedirect(t *testing.T) {
+	const key = "sk-or-secret"
+	var targetHits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON("OK", "openai/gpt-4o-mini"))
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			emptyCatalogHandler(w, r)
+			return
+		}
+		http.Redirect(w, r, target.URL+"/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: key, baseURL: origin.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+	assert.Zero(t, atomic.LoadInt32(&targetHits), "redirect target must not receive the request")
+	assert.NotContains(t, err.Error(), key)
+	diag := sanitizedDiagnostic(t, err)
+	assert.Contains(t, diag, "redirect outside the original origin")
+	assert.NotContains(t, diag, key)
+}
+
+func TestOpenRouterProvider_Complete_RejectsKeyEcho(t *testing.T) {
+	const effectiveKey = "sk-or-secret"
+	for _, field := range []string{"content", "model"} {
+		t.Run(field, func(t *testing.T) {
+			server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+				key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				content, model := "pong", "openai/gpt-4o-mini"
+				if field == "content" {
+					content = key
+				} else {
+					model = key
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(chatCompletionJSON(content, model))
+			})
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: server.URL})
+			resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages: []service.Message{{Role: "user", Content: "Hi"}},
+			})
+
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.NotContains(t, err.Error(), effectiveKey)
+			assert.NotContains(t, sanitizedDiagnostic(t, err), effectiveKey)
+		})
+	}
+}
+
+func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
+	tests := []struct {
+		name         string
+		buildChoices func(key string) []any
+		wantRedacted bool
+	}{
+		{
+			name: "choice error object",
+			buildChoices: func(key string) []any {
+				return []any{map[string]any{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "partial"},
+					"finish_reason": "stop",
+					"error":         map[string]any{"code": 502, "message": "upstream failed for key " + key},
+				}}
+			},
+			wantRedacted: true,
+		},
+		{
+			name: "choice error string",
+			buildChoices: func(key string) []any {
+				return []any{map[string]any{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "partial"},
+					"finish_reason": "stop",
+					"error":         "bad key " + key,
+				}}
+			},
+			wantRedacted: true,
+		},
+		{
+			name: "finish reason error with error object",
+			buildChoices: func(key string) []any {
+				return []any{map[string]any{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "partial"},
+					"finish_reason": "error",
+					"error":         map[string]any{"code": 502, "message": "provider failed for key " + key},
+				}}
+			},
+			wantRedacted: true,
+		},
+		{
+			name: "finish reason error only",
+			buildChoices: func(_ string) []any {
+				return []any{map[string]any{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "partial"},
+					"finish_reason": "error",
+				}}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const effectiveKey = "sk-or-secret"
+			server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+				key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				payload, err := json.Marshal(map[string]any{
+					"id":      "gen-test",
+					"object":  "chat.completion",
+					"model":   "openai/gpt-4o-mini",
+					"choices": tt.buildChoices(key),
+					"usage":   map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+				})
+				require.NoError(t, err)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(payload)
+			})
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: server.URL})
+			resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages: []service.Message{{Role: "user", Content: "Hi"}},
+			})
+
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.NotContains(t, err.Error(), effectiveKey)
+			diag := sanitizedDiagnostic(t, err)
+			assert.NotContains(t, diag, effectiveKey)
+			if tt.wantRedacted {
+				assert.Contains(t, diag, "[redacted]")
+			}
+		})
+	}
+}
+
+func TestOpenRouterProvider_ParsedErrorRedactsDecodedKey(t *testing.T) {
+	const key = `sk-"esc"`
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		payload, err := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 401, "message": "bad key " + key},
+		})
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(payload)
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: key, baseURL: server.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), key)
+
+	diag := sanitizedDiagnostic(t, err)
+	assert.Contains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, key)
+}
+
+func TestOpenRouterProvider_FallbackRedactsJSONEscapedKey(t *testing.T) {
+	const key = `sk-"esc"`
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"detail":"bad key sk-\"esc\""}`))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: key, baseURL: server.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+
+	diag := sanitizedDiagnostic(t, err)
+	assert.Contains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, `sk-\"esc\"`)
+	assert.NotContains(t, diag, key)
+}
+
+func TestOpenRouterProvider_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
+	const key = "sk-or-midsecret"
+	partial := []byte(`{"error":{"message":"bad key ` + key[:len(key)-3])
+
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", strconv.Itoa(len(partial)+64))
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write(partial)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		panic(http.ErrAbortHandler)
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: key, baseURL: server.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+
+	diag := sanitizedDiagnostic(t, err)
+	assert.Contains(t, diag, "API error (402)")
+	assert.Contains(t, diag, "bad key")
+	assert.NotContains(t, diag, key[:len(key)-3])
 }
 
 func TestOpenRouterProvider_ClassifyIntent_AnalyzeSentiment(t *testing.T) {

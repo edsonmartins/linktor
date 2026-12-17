@@ -74,6 +74,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		Timeout:            config.Timeout,
 		ExtraHeaders:       extraHeaders,
 		ErrorBodyReadLimit: upstreamerr.MaxErrorBodyBytes,
+		RestrictRedirects:  true,
 	})
 
 	defaultModel := config.DefaultModel
@@ -162,16 +163,58 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in OpenRouter response")
 	}
+	for _, choice := range resp.Choices {
+		if choiceErr := p.choiceError(choice); choiceErr != nil {
+			return nil, fmt.Errorf("OpenRouter completion failed: %w", choiceErr)
+		}
+	}
+	choice := resp.Choices[0]
+	if p.responseEchoesKey(choice.Message.Content, resp.Model, choice.FinishReason) {
+		return nil, fmt.Errorf("OpenRouter completion failed: %w",
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
+	}
 
 	return &service.CompletionResponse{
-		Content:      resp.Choices[0].Message.Content,
+		Content:      choice.Message.Content,
 		Model:        resp.Model,
 		TokensUsed:   resp.Usage.TotalTokens,
 		PromptTokens: resp.Usage.PromptTokens,
 		CompTokens:   resp.Usage.CompletionTokens,
-		FinishReason: resp.Choices[0].FinishReason,
+		FinishReason: choice.FinishReason,
 		LatencyMs:    time.Since(startTime).Milliseconds(),
 	}, nil
+}
+
+// choiceError returns a sanitized failure when a 200 response carries an
+// in-band error inside a choice (OpenRouter reports some failures this way).
+func (p *Provider) choiceError(choice openai.Choice) *upstreamerr.UpstreamError {
+	if choice.FinishReason != "error" && choice.Error == nil {
+		return nil
+	}
+	message := "OpenRouter choice reported an error"
+	if choice.Error != nil {
+		switch {
+		case choice.Error.Message != "":
+			message = choice.Error.Message
+		case choice.Error.Code != nil:
+			message = fmt.Sprintf("OpenRouter choice error code %v", choice.Error.Code)
+		}
+	}
+	return upstreamerr.New(0, message, p.apiKey)
+}
+
+// responseEchoesKey reports whether any caller-visible response value reflects
+// the effective API key.
+func (p *Provider) responseEchoesKey(values ...string) bool {
+	if p.apiKey == "" {
+		return false
+	}
+	for _, value := range values {
+		if upstreamerr.ContainsKey(value, p.apiKey) {
+			return true
+		}
+	}
+	return false
 }
 
 // Embed generates embeddings for text. The model is delegated as-is (no default
@@ -189,6 +232,10 @@ func (p *Provider) Embed(ctx context.Context, req *service.EmbeddingRequest) (*s
 
 	if len(resp.Data) == 0 {
 		return nil, fmt.Errorf("no embedding data in response")
+	}
+	if p.responseEchoesKey(resp.Model) {
+		return nil, fmt.Errorf("OpenRouter embedding failed: %w",
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
 	}
 
 	return &service.EmbeddingResponse{
@@ -234,6 +281,12 @@ Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
 
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in response")
+	}
+	if choiceErr := p.choiceError(resp.Choices[0]); choiceErr != nil {
+		return nil, choiceErr
+	}
+	if p.responseEchoesKey(resp.Choices[0].Message.Content) {
+		return nil, upstreamerr.New(0, "response contains the API key", p.apiKey)
 	}
 
 	var result struct {
@@ -303,6 +356,12 @@ Respond ONLY with the JSON object, no other text.`
 
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in response")
+	}
+	if choiceErr := p.choiceError(resp.Choices[0]); choiceErr != nil {
+		return nil, choiceErr
+	}
+	if p.responseEchoesKey(resp.Choices[0].Message.Content) {
+		return nil, upstreamerr.New(0, "response contains the API key", p.apiKey)
 	}
 
 	var result struct {
