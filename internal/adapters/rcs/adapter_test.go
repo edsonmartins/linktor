@@ -61,7 +61,7 @@ func TestNewAdapter_Capabilities_MaxMediaSize(t *testing.T) {
 	adapter := NewAdapter()
 	info := adapter.GetChannelInfo()
 	require.NotNil(t, info.Capabilities)
-	assert.Equal(t, int64(10*1024*1024), info.Capabilities.MaxMediaSize) // 10MB
+	assert.Equal(t, int64(64*1024*1024), info.Capabilities.MaxMediaSize)
 }
 
 func TestNewAdapter_Capabilities_Flags(t *testing.T) {
