@@ -313,4 +313,3 @@ func (c *Client) postBytes(ctx context.Context, uploadURL, filename string, data
 	}
 	return nil
 }
-

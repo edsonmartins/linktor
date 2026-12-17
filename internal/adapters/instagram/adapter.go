@@ -25,11 +25,11 @@ type Adapter struct {
 // NewAdapter creates a new Instagram DM adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeInstagram,
-		Name:        "Instagram Direct Messages",
-		Description: "Instagram DM via Meta Graph API",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeInstagram,
+		Name:         "Instagram Direct Messages",
+		Description:  "Instagram DM via Meta Graph API",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeInstagram)),
 	}
 

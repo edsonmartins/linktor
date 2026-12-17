@@ -110,7 +110,7 @@ var (
 
 	capEmail = &ChannelCapabilities{
 		SupportedContentTypes: []ContentType{ContentTypeText, ContentTypeDocument},
-		SupportsMedia: true, SupportsTemplates: true, SupportsReplies: true,
+		SupportsMedia:         true, SupportsTemplates: true, SupportsReplies: true,
 		MaxMessageLength:  0,
 		MaxMediaSize:      18 * mib, // teto bruto por arquivo
 		MaxAttachments:    10,
@@ -133,12 +133,12 @@ var (
 
 	capSMS = &ChannelCapabilities{
 		SupportedContentTypes: []ContentType{ContentTypeText, ContentTypeImage},
-		SupportsMedia: true,
-		MaxMessageLength:  1600,
-		MaxMediaSize:      5 * mib,
-		MaxAttachments:    10,
-		MaxTotalMediaSize: 5 * mib, // corpo + anexos na mesma MMS
-		SupportedMediaTypes: []string{"image/jpeg", "image/png", "image/gif"},
+		SupportsMedia:         true,
+		MaxMessageLength:      1600,
+		MaxMediaSize:          5 * mib,
+		MaxAttachments:        10,
+		MaxTotalMediaSize:     5 * mib, // corpo + anexos na mesma MMS
+		SupportedMediaTypes:   []string{"image/jpeg", "image/png", "image/gif"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 0, "image/jpeg", "image/png", "image/gif"),
 		},
@@ -152,9 +152,9 @@ var (
 		SupportsMedia: true, SupportsLocation: true, SupportsTemplates: false,
 		SupportsInteractive: true, SupportsReadReceipts: true, SupportsTypingIndicator: true,
 		SupportsReactions: false, SupportsReplies: true, SupportsForwarding: false,
-		MaxMessageLength: 3072,
-		MaxMediaSize:     64 * mib,
-		MaxAttachments:   1,
+		MaxMessageLength:  3072,
+		MaxMediaSize:      64 * mib,
+		MaxAttachments:    1,
 		MaxTotalMediaSize: 64 * mib,
 		SupportedMediaTypes: []string{
 			"image/jpeg", "image/png", "image/gif",
@@ -242,9 +242,9 @@ var (
 		SupportedContentTypes: []ContentType{
 			ContentTypeText, ContentTypeImage, ContentTypeVideo, ContentTypeAudio, ContentTypeDocument,
 		},
-		SupportsMedia: true,
-		MaxMediaSize:   64 * mib,
-		MaxAttachments: 10,
+		SupportsMedia:       true,
+		MaxMediaSize:        64 * mib,
+		MaxAttachments:      10,
 		SupportedMediaTypes: []string{"*/*"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 64*mib), rule(ContentTypeVideo, 64*mib),
@@ -256,9 +256,9 @@ var (
 		SupportedContentTypes: []ContentType{
 			ContentTypeText, ContentTypeImage, ContentTypeVideo, ContentTypeAudio, ContentTypeDocument,
 		},
-		SupportsMedia: true,
-		MaxMediaSize:   64 * mib,
-		MaxAttachments: 10,
+		SupportsMedia:       true,
+		MaxMediaSize:        64 * mib,
+		MaxAttachments:      10,
 		SupportedMediaTypes: []string{"*/*"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 64*mib), rule(ContentTypeVideo, 64*mib),
@@ -270,9 +270,9 @@ var (
 		SupportedContentTypes: []ContentType{
 			ContentTypeText, ContentTypeImage, ContentTypeVideo, ContentTypeAudio, ContentTypeDocument,
 		},
-		SupportsMedia: true,
-		MaxMediaSize:   64 * mib,
-		MaxAttachments: 10,
+		SupportsMedia:       true,
+		MaxMediaSize:        64 * mib,
+		MaxAttachments:      10,
 		SupportedMediaTypes: []string{"*/*"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 64*mib), rule(ContentTypeVideo, 64*mib),
@@ -284,9 +284,9 @@ var (
 		SupportedContentTypes: []ContentType{
 			ContentTypeText, ContentTypeImage, ContentTypeVideo, ContentTypeAudio, ContentTypeDocument,
 		},
-		SupportsMedia: true,
-		MaxMediaSize:   25 * mib,
-		MaxAttachments: 1,
+		SupportsMedia:       true,
+		MaxMediaSize:        25 * mib,
+		MaxAttachments:      1,
 		SupportedMediaTypes: []string{"*/*"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 25*mib), rule(ContentTypeVideo, 25*mib),
@@ -302,11 +302,11 @@ var (
 		SupportedContentTypes: []ContentType{
 			ContentTypeText, ContentTypeImage, ContentTypeVideo, ContentTypeAudio, ContentTypeDocument,
 		},
-		SupportsMedia:        true,
-		MaxMessageLength:     65536,
-		MaxMediaSize:         64 * mib,
-		MaxAttachments:       1,
-		SupportedMediaTypes:  []string{"*/*"},
+		SupportsMedia:       true,
+		MaxMessageLength:    65536,
+		MaxMediaSize:        64 * mib,
+		MaxAttachments:      1,
+		SupportedMediaTypes: []string{"*/*"},
 		MediaRules: []MediaRule{
 			rule(ContentTypeImage, 64*mib), rule(ContentTypeVideo, 64*mib),
 			rule(ContentTypeAudio, 64*mib), rule(ContentTypeDocument, 64*mib),

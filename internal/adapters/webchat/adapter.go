@@ -39,11 +39,11 @@ type Config struct {
 // NewAdapter creates a new WebChat adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeWebChat,
-		Name:        "Web Chat",
-		Description: "Real-time web chat widget for websites",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeWebChat,
+		Name:         "Web Chat",
+		Description:  "Real-time web chat widget for websites",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWebChat)),
 	}
 

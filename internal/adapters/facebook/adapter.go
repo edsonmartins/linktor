@@ -25,11 +25,11 @@ type Adapter struct {
 // NewAdapter creates a new Facebook Messenger adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeFacebook,
-		Name:        "Facebook Messenger",
-		Description: "Facebook Messenger via Meta Graph API",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeFacebook,
+		Name:         "Facebook Messenger",
+		Description:  "Facebook Messenger via Meta Graph API",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeFacebook)),
 	}
 

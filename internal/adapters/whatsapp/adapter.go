@@ -55,11 +55,11 @@ type Adapter struct {
 // NewAdapter creates a new WhatsApp unofficial adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeWhatsApp,
-		Name:        "WhatsApp (Unofficial)",
-		Description: "WhatsApp via whatsmeow multi-device protocol",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeWhatsApp,
+		Name:         "WhatsApp (Unofficial)",
+		Description:  "WhatsApp via whatsmeow multi-device protocol",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWhatsApp)),
 	}
 

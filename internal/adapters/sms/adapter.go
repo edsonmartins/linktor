@@ -30,11 +30,11 @@ type Adapter struct {
 // NewAdapter creates a new SMS/Twilio adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeSMS,
-		Name:        "SMS (Twilio)",
-		Description: "SMS messaging via Twilio",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeSMS,
+		Name:         "SMS (Twilio)",
+		Description:  "SMS messaging via Twilio",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeSMS)),
 	}
 

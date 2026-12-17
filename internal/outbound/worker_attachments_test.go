@@ -385,9 +385,9 @@ func TestWorker_StatusPublishFailureRetriesWithoutResending(t *testing.T) {
 
 func TestWorker_PreludeOutcomeAndHTMLSurviveRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name                            string
 		buttons, failPrelude, failMedia bool
-		wantStatus, wantID string
+		wantStatus, wantID              string
 	}{
 		{"audio text success", false, false, false, "sent", "p-body"},
 		{"buttons success", true, false, false, "sent", "p-body"},

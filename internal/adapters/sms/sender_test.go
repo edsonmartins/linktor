@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	twilioclient "github.com/twilio/twilio-go/client"
 	"github.com/msgfy/linktor/internal/outbound"
+	twilioclient "github.com/twilio/twilio-go/client"
 )
 
 func TestIsPermanentTwilioError(t *testing.T) {

@@ -32,11 +32,11 @@ type Adapter struct {
 // NewAdapter creates a new WhatsApp Official adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeWhatsAppOfficial,
-		Name:        "WhatsApp Business Cloud API",
-		Description: "Official WhatsApp Business Cloud API integration (Meta)",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeWhatsAppOfficial,
+		Name:         "WhatsApp Business Cloud API",
+		Description:  "Official WhatsApp Business Cloud API integration (Meta)",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWhatsAppOfficial)),
 	}
 

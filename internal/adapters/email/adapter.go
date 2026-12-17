@@ -26,11 +26,11 @@ type Adapter struct {
 // NewAdapter creates a new Email adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeEmail,
-		Name:        "Email",
-		Description: "Email channel with multi-provider support (SMTP, SendGrid, Mailgun, SES, Postmark)",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeEmail,
+		Name:         "Email",
+		Description:  "Email channel with multi-provider support (SMTP, SendGrid, Mailgun, SES, Postmark)",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeEmail)),
 	}
 

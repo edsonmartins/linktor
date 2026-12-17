@@ -25,11 +25,11 @@ type Adapter struct {
 // NewAdapter creates a new Telegram adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeTelegram,
-		Name:        "Telegram",
-		Description: "Telegram Bot API integration",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeTelegram,
+		Name:         "Telegram",
+		Description:  "Telegram Bot API integration",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeTelegram)),
 	}
 

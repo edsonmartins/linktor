@@ -24,11 +24,11 @@ type Adapter struct {
 // NewAdapter creates a new RCS adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeRCS,
-		Name:        "RCS Business Messaging",
-		Description: "Rich Communication Services integration",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
+		Type:         plugin.ChannelTypeRCS,
+		Name:         "RCS Business Messaging",
+		Description:  "Rich Communication Services integration",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
 		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeRCS)),
 	}
 
