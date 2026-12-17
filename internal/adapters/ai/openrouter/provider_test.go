@@ -1,0 +1,491 @@
+package openrouter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// chatRequestBody mirrors the OpenAI-shaped chat request on the wire for assertions.
+type chatRequestBody struct {
+	Model       string            `json:"model"`
+	Messages    []chatMessageBody `json:"messages"`
+	MaxTokens   int               `json:"max_tokens"`
+	Temperature float64           `json:"temperature"`
+}
+
+type chatMessageBody struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type embeddingRequestBody struct {
+	Model string `json:"model"`
+	Input string `json:"input"`
+}
+
+const embeddingResponseJSON = `{"object":"list","data":[{"object":"embedding","embedding":[0.1,0.2,0.3],"index":0}],"model":"openai/text-embedding-3-small","usage":{"prompt_tokens":5,"total_tokens":5}}`
+
+// newOpenRouterServer starts an httptest server routing GET /models to
+// modelsHandler and every other path to apiHandler, keeping provider
+// construction hermetic.
+func newOpenRouterServer(t *testing.T, modelsHandler, apiHandler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			modelsHandler(w, r)
+			return
+		}
+		apiHandler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// emptyCatalogHandler answers the catalog fetch with an empty catalog.
+func emptyCatalogHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"data":[]}`))
+}
+
+// failHandler answers any unexpected API request with a 500 so stray requests
+// fail the calling test loudly.
+func failHandler(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+// chatCompletionJSON builds an OpenAI-shaped completion response carrying the
+// given assistant content.
+func chatCompletionJSON(content, model string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"id":     "gen-test",
+		"object": "chat.completion",
+		"model":  model,
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": content},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return payload
+}
+
+// completionServer returns a server whose /chat/completions answers with a
+// completion carrying the given assistant content.
+func completionServer(t *testing.T, content string) *httptest.Server {
+	t.Helper()
+	return newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON(content, "openai/gpt-4o-mini"))
+	})
+}
+
+// sanitizedDiagnostic extracts the sanitized upstream diagnostic from err;
+// it fails the test when the error chain exposes none.
+func sanitizedDiagnostic(t *testing.T, err error) string {
+	t.Helper()
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.True(t, errors.As(err, &diag), "error chain must expose SanitizedUpstreamDiagnostic() string")
+	return diag.SanitizedUpstreamDiagnostic()
+}
+
+func TestNewProvider_Defaults(t *testing.T) {
+	server := newOpenRouterServer(t, emptyCatalogHandler, failHandler)
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+	assert.Equal(t, "openai/gpt-4o-mini", p.DefaultModel())
+	assert.Equal(t, entity.AIProviderOpenRouter, p.Name())
+	assert.True(t, p.IsAvailable())
+
+	noKey := NewProvider(&ProviderConfig{baseURL: server.URL})
+	assert.False(t, noKey.IsAvailable())
+
+	// B5-1/R6-4: a key of only spaces/tabs normalizes to empty -> unavailable.
+	blankKey := NewProvider(&ProviderConfig{APIKey: " \t ", baseURL: server.URL})
+	assert.False(t, blankKey.IsAvailable())
+}
+
+func TestOpenRouterProvider_AttributionHeadersWhenConfigured(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/chat/completions", r.URL.Path)
+		captured <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON("OK", "openai/gpt-4o-mini"))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey:   "sk-or-test",
+		SiteURL:  "https://linktor.example",
+		AppTitle: "Linktor",
+		baseURL:  server.URL,
+	})
+
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Equal(t, "https://linktor.example", h.Get("HTTP-Referer"))
+	assert.Equal(t, "Linktor", h.Get("X-Title"))
+}
+
+func TestOpenRouterProvider_AttributionHeadersAbsentWhenNotSet(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/chat/completions", r.URL.Path)
+		captured <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON("OK", "openai/gpt-4o-mini"))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Empty(t, h.Values("HTTP-Referer"))
+	assert.Empty(t, h.Values("X-Title"))
+}
+
+func TestOpenRouterProvider_RedactsEchoedEffectiveKey(t *testing.T) {
+	captured := make(chan string, 1)
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		captured <- auth
+		// Echo the received key back in the 401 body, as a gateway echoing a
+		// bad credential would.
+		key := strings.TrimPrefix(auth, "Bearer ")
+		payload, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 401, "message": "bad key " + key},
+		})
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(payload)
+	})
+	defer server.Close()
+
+	// B5-1: trailing spaces/tabs are trimmed by net/http on the wire; the
+	// effective key must be used both to send and to redact.
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret \t ", baseURL: server.URL})
+
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+
+	assert.Equal(t, "Bearer sk-or-secret", <-captured)
+
+	var ue *upstreamerr.UpstreamError
+	require.ErrorAs(t, err, &ue)
+	diag := ue.SanitizedUpstreamDiagnostic()
+	assert.Contains(t, diag, "API error (401)")
+	assert.Contains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, "sk-or-secret")
+}
+
+func TestOpenRouterProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/chat/completions", r.URL.Path)
+		var got chatRequestBody
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		assert.Equal(t, "openai/gpt-4o-mini", got.Model)
+		assert.Equal(t, 1024, got.MaxTokens)
+		assert.Equal(t, 0.7, got.Temperature)
+		require.Len(t, got.Messages, 2)
+		assert.Equal(t, "system", got.Messages[0].Role)
+		assert.Equal(t, "Be helpful", got.Messages[0].Content)
+		assert.Equal(t, "user", got.Messages[1].Role)
+		assert.Equal(t, "Hi", got.Messages[1].Content)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON("Hello from OpenRouter", "openai/gpt-4o-mini"))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+
+	resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages:     []service.Message{{Role: "user", Content: "Hi"}},
+		SystemPrompt: "Be helpful",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "Hello from OpenRouter", resp.Content)
+	assert.Equal(t, "openai/gpt-4o-mini", resp.Model)
+	assert.Equal(t, 20, resp.TokensUsed)
+	assert.Equal(t, 12, resp.PromptTokens)
+	assert.Equal(t, 8, resp.CompTokens)
+	assert.Equal(t, "stop", resp.FinishReason)
+}
+
+func TestOpenRouterProvider_Complete_SanitizesUpstreamError(t *testing.T) {
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"code":402,"message":"credits exhausted for key sk-or-secret"}}`))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+
+	diag := sanitizedDiagnostic(t, err)
+	assert.Contains(t, diag, "API error (402)")
+	assert.Contains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, "sk-or-secret")
+}
+
+func TestOpenRouterProvider_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
+	const (
+		apiKey = "sk-or-secret"
+		marker = "unauthorized key"
+	)
+
+	tests := []struct {
+		name   string
+		status int
+		invoke func(p *Provider) error
+	}{
+		{
+			name:   "chat completion",
+			status: http.StatusPaymentRequired,
+			invoke: func(p *Provider) error {
+				_, err := p.Complete(context.Background(), &service.CompletionRequest{
+					Messages: []service.Message{{Role: "user", Content: "Hi"}},
+				})
+				return err
+			},
+		},
+		{
+			name:   "embedding",
+			status: http.StatusUnauthorized,
+			invoke: func(p *Provider) error {
+				_, err := p.Embed(context.Background(), &service.EmbeddingRequest{
+					Text:  "Hi",
+					Model: "openai/text-embedding-3-small",
+				})
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := []byte(`{"error":{"message":"` + marker + ` ` + apiKey + ` trailing detail` + strings.Repeat("x", 32) + `"}}`)
+			partial := full[:64] // contains the key; smaller than the read limit
+			require.Less(t, len(partial), upstreamerr.MaxErrorBodyBytes)
+
+			captured := make(chan http.Header, 1)
+			server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+				captured <- r.Header.Clone()
+				_, _ = io.Copy(io.Discard, r.Body) // drain so the abort closes cleanly
+				w.Header().Set("Content-Length", strconv.Itoa(len(partial)+64))
+				w.WriteHeader(tt.status)
+				_, _ = w.Write(partial)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			})
+			defer server.Close()
+
+			// No SiteURL/AppTitle: the read limit is opt-in even without
+			// attribution headers.
+			p := NewProvider(&ProviderConfig{APIKey: apiKey, baseURL: server.URL})
+			err := tt.invoke(p)
+			require.Error(t, err)
+
+			h := <-captured
+			assert.Empty(t, h.Values("HTTP-Referer"))
+			assert.Empty(t, h.Values("X-Title"))
+
+			diag := sanitizedDiagnostic(t, err)
+			assert.Contains(t, diag, "API error ("+strconv.Itoa(tt.status)+")")
+			assert.Contains(t, diag, "[redacted]")
+			assert.Contains(t, diag, marker)
+			assert.NotContains(t, diag, apiKey)
+		})
+	}
+}
+
+func TestOpenRouterProvider_OversizedBodyKeepsStatusAndRedacts(t *testing.T) {
+	const apiKey = "sk-or-secret"
+	body := []byte(`{"error":{"code":429,"message":"rate limited for key ` + apiKey + ` ` +
+		strings.Repeat("x", upstreamerr.MaxErrorBodyBytes+1024) + `"}}`)
+
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write(body)
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: apiKey, baseURL: server.URL})
+
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages: []service.Message{{Role: "user", Content: "Hi"}},
+	})
+	require.Error(t, err)
+
+	var ue *upstreamerr.UpstreamError
+	require.ErrorAs(t, err, &ue)
+	assert.Equal(t, http.StatusTooManyRequests, ue.StatusCode)
+	assert.Contains(t, ue.Body, "[redacted]")
+	assert.NotContains(t, ue.Body, apiKey)
+	assert.Equal(t, upstreamerr.MaxDiagnosticRunes, utf8.RuneCountInString(ue.Body))
+}
+
+func TestOpenRouterProvider_ModelsFromCatalog(t *testing.T) {
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-4o-mini"},{"id":"deepseek/deepseek-v4.1-flash-1214"}]}`))
+	}, failHandler)
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+	assert.ElementsMatch(t, []string{"openai/gpt-4o-mini", "deepseek/deepseek-v4.1-flash-1214"}, p.Models())
+}
+
+func TestOpenRouterProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}, failHandler)
+	defer server.Close()
+
+	// Construction must not panic when the catalog fetch fails.
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+	assert.Empty(t, p.Models())
+	assert.True(t, p.IsAvailable())
+}
+
+func TestOpenRouterProvider_Embed_Delegates(t *testing.T) {
+	t.Run("success maps the response", func(t *testing.T) {
+		server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/embeddings", r.URL.Path)
+			var got embeddingRequestBody
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+			assert.Equal(t, "openai/text-embedding-3-small", got.Model) // delegated, no default substitution
+			assert.Equal(t, "Hello world", got.Input)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(embeddingResponseJSON))
+		})
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+		resp, err := p.Embed(context.Background(), &service.EmbeddingRequest{
+			Text:  "Hello world",
+			Model: "openai/text-embedding-3-small",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, []float64{0.1, 0.2, 0.3}, resp.Embedding)
+		assert.Equal(t, "openai/text-embedding-3-small", resp.Model)
+		assert.Equal(t, 5, resp.TokensUsed)
+	})
+
+	t.Run("401 with the key in the body is sanitized", func(t *testing.T) {
+		server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"bad key sk-or-secret"}}`))
+		})
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+		_, err := p.Embed(context.Background(), &service.EmbeddingRequest{Text: "Hi"})
+		require.Error(t, err)
+
+		var ue *upstreamerr.UpstreamError
+		require.ErrorAs(t, err, &ue)
+		diag := ue.SanitizedUpstreamDiagnostic()
+		assert.Contains(t, diag, "API error (401)")
+		assert.Contains(t, diag, "[redacted]")
+		assert.NotContains(t, diag, "sk-or-secret")
+	})
+}
+
+func TestOpenRouterProvider_ClassifyIntent_AnalyzeSentiment(t *testing.T) {
+	t.Run("intent parsed", func(t *testing.T) {
+		server := completionServer(t, `{"intent":"question","confidence":0.9}`)
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+		result, err := p.ClassifyIntent(context.Background(), &service.IntentClassificationRequest{
+			Message: "How do I reset my password?",
+			Intents: []string{"question", "greeting"},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, result.Intent)
+		assert.Equal(t, "question", result.Intent.Name)
+		assert.InDelta(t, 0.9, result.Intent.Confidence, 1e-9)
+	})
+
+	t.Run("intent fallback on invalid body", func(t *testing.T) {
+		server := completionServer(t, "the answer is 42")
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+		result, err := p.ClassifyIntent(context.Background(), &service.IntentClassificationRequest{
+			Message: "How do I reset my password?",
+			Intents: []string{"question", "greeting"},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, result.Intent)
+		assert.Equal(t, "unknown", result.Intent.Name)
+		assert.InDelta(t, 0.3, result.Intent.Confidence, 1e-9)
+	})
+
+	t.Run("sentiment parsed", func(t *testing.T) {
+		server := completionServer(t, `{"sentiment":"positive","score":0.8,"confidence":0.9}`)
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+		result, err := p.AnalyzeSentiment(context.Background(), &service.SentimentAnalysisRequest{
+			Message: "I love this product!",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, entity.SentimentPositive, result.Sentiment)
+		assert.InDelta(t, 0.8, result.Score, 1e-9)
+		assert.InDelta(t, 0.9, result.Confidence, 1e-9)
+	})
+
+	t.Run("sentiment fallback on invalid body", func(t *testing.T) {
+		server := completionServer(t, "not a json at all")
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+		result, err := p.AnalyzeSentiment(context.Background(), &service.SentimentAnalysisRequest{
+			Message: "I love this product!",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, entity.SentimentNeutral, result.Sentiment)
+		assert.InDelta(t, 0, result.Score, 1e-9)
+		assert.InDelta(t, 0.5, result.Confidence, 1e-9)
+	})
+}
+
+var _ service.AIProvider = (*Provider)(nil)
