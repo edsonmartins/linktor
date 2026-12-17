@@ -356,6 +356,8 @@ func TestOpencodeProvider_Complete_RejectsURLEncodedKeyEcho(t *testing.T) {
 	encodedForms := map[string]string{
 		"percent dashes":      "sk%2Doc%2Dsecret",
 		"percent first chars": "%73%6B-oc-secret",
+		"double encoded":      "sk%252Doc%252Dsecret",
+		"invalid escape":      "50% off sk%2Doc%2Dsecret",
 	}
 	builders := map[string]func(baseURL string) *Provider{
 		"Go": func(baseURL string) *Provider {
@@ -521,7 +523,8 @@ func TestOpencodeProvider_ModelsOmitEffectiveKey(t *testing.T) {
 
 func TestOpencodeProvider_ModelsOmitURLEncodedKey(t *testing.T) {
 	srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"id":"sk-oc%2Ffixture"},{"id":"%73k-oc/fixture"},{"id":"sk%2Doc%2Ffixture"},{"id":"public-model"}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-oc%2Ffixture"},{"id":"%73k-oc/fixture"},{"id":"sk%2Doc%2Ffixture"},
+			{"id":"sk%252Doc%252Ffixture"},{"id":"%zz/sk%2Doc%2Ffixture"},{"id":"public-model"}]}`)
 	}, failHandler)
 
 	builders := map[string]func(baseURL string) *Provider{

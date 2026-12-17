@@ -5,6 +5,7 @@ package upstreamerr
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -259,18 +260,17 @@ func containsKeyForms(text string, forms []string) bool {
 }
 
 // urlDecodedVariants returns the path- and query-decoded candidates (including
-// repeated decodes, so double-encoded forms are caught). Invalid escapes yield
-// no variant for that flavor.
+// repeated decodes, so double-encoded forms are caught).
 func urlDecodedVariants(text string) []string {
 	if !strings.ContainsAny(text, "%+") {
 		return nil
 	}
 	var variants []string
-	for _, unescape := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
+	for _, query := range []bool{false, true} {
 		current := text
 		for range 3 {
-			decoded, err := unescape(current)
-			if err != nil || decoded == current {
+			decoded := unescapeValidURLBytes(current, query)
+			if decoded == current {
 				break
 			}
 			variants = append(variants, decoded)
@@ -278,6 +278,28 @@ func urlDecodedVariants(text string) []string {
 		}
 	}
 	return variants
+}
+
+// unescapeValidURLBytes keeps malformed escapes literal so they cannot mask
+// valid escapes elsewhere in the field.
+func unescapeValidURLBytes(text string, query bool) string {
+	var decoded strings.Builder
+	decoded.Grow(len(text))
+	var b [1]byte
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case c == '%' && i+2 < len(text):
+			if _, err := hex.Decode(b[:], []byte(text[i+1:i+3])); err == nil {
+				c = b[0]
+				i += 2
+			}
+		case c == '+' && query:
+			c = ' '
+		}
+		decoded.WriteByte(c)
+	}
+	return decoded.String()
 }
 
 // sanitize redacts the effective API key from text (raw, JSON-escaped and
