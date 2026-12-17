@@ -83,6 +83,15 @@ func setupPreservingBotHandler(t *testing.T) (*BotHandler, *preservingBotReposit
 	contextRepo := &mockConversationContextRepository{}
 	contextService := service.NewConversationContextService(contextRepo, nil)
 	aiFactory := service.NewAIProviderFactory()
+	// Fixture env credential for the required-policy providers: tests that do
+	// not target the credential policy must not be blocked by it.
+	aiFactory.SetEnvCredentials(map[entity.AIProviderType]string{
+		entity.AIProviderOpenAI:      "test-key-fixture",
+		entity.AIProviderAnthropic:   "test-key-fixture",
+		entity.AIProviderOpenRouter:  "test-key-fixture",
+		entity.AIProviderOpenCodeGo:  "test-key-fixture",
+		entity.AIProviderOpenCodeZen: "test-key-fixture",
+	})
 	flowEngine := service.NewFlowEngineService(newMockFlowRepository(), contextRepo)
 	botService := service.NewBotService(repo, channelRepo, contextRepo, contextService, aiFactory, flowEngine)
 	return NewBotHandler(botService), repo
