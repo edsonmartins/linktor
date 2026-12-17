@@ -4,7 +4,7 @@
 
 **Goal:** Adicionar três provedores de IA dedicados — `openrouter`, `opencode-go` e `opencode-zen` — com credenciais globais via env, catálogo dinâmico de modelos, sessão por conversa no Opencode Go e diagnósticos upstream sanitizados.
 
-**Architecture:** Novos valores em `entity.AIProviderType` aceitos por `validateProvider`; `service.CompletionRequest` ganha `ConversationID` (preenchido nos call sites com conversa); o OpenRouter **reutiliza `openai.Client`** com `ExtraHeaders` para atribuição (nil = no-op, fixos reservados) e opt-in independente para leitura limitada e best-effort em respostas não-200; o Opencode tem **client dedicado** em `internal/adapters/ai/opencode` (sessão `x-opencode-session` por request, timeout configurável com default 60s, UA `linktor/1.0` no chat e no GET público do catálogo, envelope de erro próprio com tipo retido); um helper compartilhado `internal/adapters/ai/modelcatalog` faz o `GET /models` (cache + retry guard atômico de 1 min, UA opcional) e um package folha `internal/adapters/ai/upstreamerr` constrói erros tipados com `SanitizedUpstreamDiagnostic() string`, propagados no `TestBot` via duck-typing (≈8 linhas, portado conceitualmente da branch `fix/custom-provider-headers` — **sem cherry-pick**). Registro condicional à key em `cmd/server/main.go`, allowlist em `internal/api/handlers/ai.go`, admin/MCP e docs alinhados.
+**Architecture:** Novos valores em `entity.AIProviderType` aceitos por `validateProvider`; `service.CompletionRequest` ganha `ConversationID` (preenchido nos call sites com conversa); o OpenRouter **reutiliza `openai.Client`** com `ExtraHeaders` para atribuição (nil = no-op, fixos reservados) e opt-in independente para leitura limitada e best-effort em respostas não-200; o Opencode tem **client dedicado** em `internal/adapters/ai/opencode` (sessão `x-opencode-session` por request, timeout configurável com default 60s, UA `linktor/1.0` no chat e no GET público do catálogo, envelope de erro próprio com tipo retido); as chaves dos caminhos dedicados são normalizadas (`egress.NormalizeAPIKey`, trim de espaços/tabs) para envio **e** redação; um helper compartilhado `internal/adapters/ai/modelcatalog` faz o `GET /models` (cache + retry guard atômico de 1 min, UA opcional) e um package folha `internal/adapters/ai/upstreamerr` constrói erros tipados com `SanitizedUpstreamDiagnostic() string`, propagados no `TestBot` via duck-typing (≈8 linhas, portado conceitualmente da branch `fix/custom-provider-headers` — **sem cherry-pick**). Registro condicional à key em `cmd/server/main.go`, allowlist em `internal/api/handlers/ai.go`, admin/MCP e docs alinhados.
 
 **Tech Stack:** Go 1.26 + Gin + zap (`pkg/logger`) + `github.com/google/uuid` (backend); Next.js + TypeScript (`web/admin`); TypeScript (`mcp/linktor-mcp-server`); `github.com/stretchr/testify` nos testes.
 
@@ -14,34 +14,36 @@
 
 - Valores exatos dos novos providers: `openrouter`, `opencode-go`, `opencode-zen` (hífens seguem os nomes de produto/URL do gateway).
 - Credenciais **globais via env** (sem `BotConfig` novo): `OPENROUTER_API_KEY` (+ `OPENROUTER_DEFAULT_MODEL`, `OPENROUTER_SITE_URL`, `OPENROUTER_APP_TITLE`); `OPENCODE_API_KEY` registra os **dois** providers Opencode (mesma chave; `OPENCODE_GO_DEFAULT_MODEL`, `OPENCODE_ZEN_DEFAULT_MODEL`). Key ausente → warn no log, provider não registrado (padrão OpenAI).
+- **Chave efetiva nos dedicados (B5-1):** `net/http` remove espaços/tabs finais do valor do header (`internal/egress/policy.go:82–88` documenta o helper existente `egress.NormalizeAPIKey`). Nos caminhos dedicados (OpenRouter e Opencode), a chave é normalizada com `egress.NormalizeAPIKey` (trim de espaços/tabs finais) **uma vez** e o mesmo valor efetivo é usado no header `Authorization` **e** na redação do diagnóstico (`upstreamerr.New`/`Wrap` também normalizam a key recebida antes do `ReplaceAll`). O legado não muda: `openai.Client` não-custom continua com a key bruta; `custom` já normaliza via `egress.NormalizeAPIKey` (`openai/client.go:64–71`); os testes cobrem o gateway ecoando a chave efetiva.
 - Base URLs: OpenRouter `https://openrouter.ai/api/v1`; Opencode Go `https://opencode.ai/zen/go/v1`; Opencode Zen `https://opencode.ai/zen/v1`. Overrides de base URL existem **apenas** como campo não exportado para testes in-package.
 - Atribuição OpenRouter: `HTTP-Referer` ← `OPENROUTER_SITE_URL`; `X-Title` ← `OPENROUTER_APP_TITLE`; enviados somente quando configurados.
 - `x-opencode-session` obrigatório em todo chat completion do Go: = `ConversationID` quando há conversa; senão UUID aleatório por request (godoc documenta: "sem conversa, cada chamada é sua própria sessão no gateway"). Zen: omite sem conversa, envia com conversa (cache affinity). Decisions/embeddings não precisam do header.
 - User-Agent `linktor/1.0` em toda request do adapter Opencode — tanto o chat quanto o `GET {base}/models` público (default `Go-http-client/1.1` é desencorajado pela doc do Go). Sem rate limiter client-side no Opencode (limites do gateway viram erro upstream).
 - Envelope de erro Opencode: `{"type":"error","error":{"type":"<Tipo>","message":"..."}}` (fallback: corpo bruto); o diagnóstico retém o tipo (`MissingSessionID`, `EntitlementError`). Casos documentados: 400 `MissingSessionID`, 401, 403 `EntitlementError`, limites de uso.
-- Diagnóstico sanitizado: em não-200 dos clientes dedicados, ler no máximo 8 KiB (best-effort, mantendo status e bytes já lidos). Substituir ocorrências da API key por `[redacted]` antes de truncar o texto a ~512 runas; expor via `SanitizedUpstreamDiagnostic() string` no `TestBot` e no log.
+- Diagnóstico sanitizado: em não-200 dos clientes dedicados, ler no máximo 8 KiB (best-effort, mantendo status e bytes já lidos). Substituir ocorrências da API key **efetiva** por `[redacted]` antes de truncar o texto a ~512 runas; expor via `SanitizedUpstreamDiagnostic() string` no `TestBot` e no log.
 - Catálogo: `GET {base}/models` público (sem auth; UA `linktor/1.0` no Opencode via `NewCatalog(..., userAgent)`); parse `{"data":[{"id":...}]}`, ids não vazios; fetch no registro (startup, timeout 5s, warn no log se falhar) + retry preguiçoso em `Models()` com guard de 1 min (reserva atômica da tentativa; GET fora do mutex); cache **só de sucesso**; falha → lista vazia, `/ai/complete` rejeita modelos (fail-closed), dropdown do admin usa fallback estático. Bots continuam aceitando qualquer string de modelo (validação só por tamanho).
 - `ExtraHeaders` nil = no-op **byte a byte** para os providers atuais; nomes fixos (`Content-Type`, `Authorization`, `OpenAI-Organization`) vencem colisão e ficam reservados mesmo quando o fixo é omitido (ex.: `OpenAI-Organization` sem `OrgID`). Providers atuais (openai, anthropic, ollama, custom) inchangados; testes de regressão existentes passam **sem alteração de asserção**.
-- `allowedProviders` (`POST /ai/complete`): + os três novos; guardas existentes mantidos (modelo ∈ `provider.Models()`, teto `max_tokens` 4096).
+- `allowedProviders` (`POST /ai/complete`): + os três novos; guardas existentes mantidos (modelo ∈ `provider.Models()`, teto `max_tokens` 4096). Catálogo vazio nos dedicados = fail-closed escopado aos três; Ollama/legado mantêm o escape hatch de lista vazia.
 - Embed no Opencode: erro explícito "não suportado" (upgrade path: implementar quando o caminho `/openai/v1/embeddings` for validado). RAG continua no provider default OpenAI.
 - Embed no OpenRouter: delega ao `openai.Client` (endpoint `/embeddings` existe).
 - `service.CompletionRequest.ConversationID string` com `json:"conversation_id,omitempty"` — providers atuais ignoram (nenhum wire change).
-- `internal/application/service` **não importa** `internal/adapters/ai/*` (ciclo: adapters importam service). `upstreamerr` e `modelcatalog` são packages folha importados apenas pelos adapters.
+- `internal/application/service` **não importa** `internal/adapters/ai/*` (ciclo: adapters importam service). `upstreamerr` e `modelcatalog` são packages folha importados apenas pelos adapters (`upstreamerr` pode importar `internal/egress` para `NormalizeAPIKey`; `egress` só importa a stdlib).
 - Duplicação aceita nos métodos de provider (Complete/ClassifyIntent/AnalyzeSentiment espelham o adapter OpenAI com prompts próprios) em vez de refatorar o adapter OpenAI (decisão 11 da spec; extração futura se um terceiro provider OpenAI-dialect aparecer).
 - Fora de escopo (spec): streaming; retry/backoff automático (429/`Retry-After`); parâmetros de routing OpenRouter (`provider`, `models[]`, `route`, plugins); `/usage` e decisions do Opencode; embeddings do Opencode; dialectos Anthropic/Google do Zen; `custom_headers` (PR #7 descartado); cadeia de fallback do resumo de escalonamento; testes de UI (repo sem infra de componentes); criptografia/redação de novas credenciais além do padrão existente (env only).
+- **Gate do índice de código (B5-3; AGENTS.md:7–9):** antes de **cada** `git commit`, na raiz do repositório, rodar `code-review-graph update`; se a saída informar que o índice foi construído em outra branch, rodar `code-review-graph build`; só então `git add`/`git commit`. O gate está replicado na seção Setup e em **todos** os passos de Commit das tasks.
 - AGENTS.md: TDD obrigatório (teste falha primeiro, verificado); DRY/KISS/YAGNI; mudanças cirúrgicas; arquivos ≤150–300 linhas; godoc/código em **inglês** (código existente é inglês); commits seguem o padrão do repo `Task N: <descrição>` (histórico da branch em português); cada task commita **apenas** os arquivos listados em `Files:`.
 - Nada é cherry-picked da branch `fix/custom-provider-headers` — apenas o padrão conceitual (duck-typing ≈8 linhas do `TestBot`) é portado.
-- Frontend/MCP sem testes de runtime: verificação = typecheck (`tsc --noEmit` / `npm run typecheck`).
+- Frontend/MCP sem testes de runtime: verificação = typecheck (`tsc --noEmit` / `npm run typecheck`) + roteiro manual quando aplicável (executado após a Task 17, que registra os providers no backend).
 
 ## Review Focus
 
 As cinco classes de entrada/falha mais prováveis de morder um usuário, e onde cada uma fica pinada:
 
-1. **Gateway fora do ar no startup** (os três): registro não pode falhar nem travar; `Models()` vazio; retry preguiçoso recupera sem restart e dispara **um único GET** sob concorrência. → pinado em `TestCatalog_Refresh_ErrorOnNonOK`, `TestCatalog_Models_LazyRetryGuard`, `TestCatalog_Models_ConcurrentRetrySingleFetch` (Task 4) e nos testes de construção com catálogo quebrado das Tasks 9/10.
-2. **Chamada sem conversa no Opencode Go** (`TestBot`, ClassifyIntent/AnalyzeSentiment): header `x-opencode-session` sempre presente com UUID **aleatório por request** (ausência = 400 `MissingSessionID` do gateway). → pinado em `TestGoProvider_SessionPolicy` (Task 10).
-3. **Corpo de erro upstream enorme, interrompido ou ecoando a API key** (401/402/403/429): limitar a leitura nos dedicados e preservar status e diagnóstico redigido; a key não aparece no `TestBot`, no log nem em `EscalateReason`. → pinado em testes de leitura limitada, interrupção e regressão legada (Task 3), truncamento/redação (Tasks 2, 9, 10) e `TestBotService_TestBot_PropagatesSanitizedDiagnostic` (Task 7).
+1. **Gateway fora do ar no startup** (os três): registro não pode falhar nem travar; `Models()` vazio; retry preguiçoso recupera sem restart e dispara **um único GET** sob concorrência. → pinado em `TestCatalog_Refresh_ErrorOnNonOK`, `TestCatalog_Models_LazyRetryGuard`, `TestCatalog_Models_ConcurrentRetrySingleFetch` (Task 5) e nos testes de construção com catálogo quebrado das Tasks 14/16.
+2. **Chamada sem conversa no Opencode Go** (`TestBot`, ClassifyIntent/AnalyzeSentiment): header `x-opencode-session` sempre presente com UUID **aleatório por request** (ausência = 400 `MissingSessionID` do gateway). → pinado em `TestGoProvider_SessionPolicy` (Task 16).
+3. **Corpo de erro upstream enorme, interrompido ou ecoando a API key** (401/402/403/429): limitar a leitura nos dedicados, normalizar a chave efetiva (`egress.NormalizeAPIKey`) para envio e redação, e preservar status e diagnóstico redigido; a key não aparece no `TestBot`, no log nem em `EscalateReason`. → pinado em testes de leitura limitada, interrupção e regressão legada (Task 4), truncamento/redação e eco da chave efetiva (`TestUpstreamError_New_RedactsEffectiveKey` na Task 2; `TestOpenRouterProvider_RedactsEchoedEffectiveKey` na Task 14; `TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho` na Task 15; Tasks 16 e `TestBotService_TestBot_PropagatesSanitizedDiagnostic` na Task 11).
 4. **Colisão/nil de `ExtraHeaders`**: fixos vencem colisão — nomes fixos reservados mesmo quando omitidos; nil = requests idênticas ao baseline equivalente (`nil` vs `{}`) para openai/anthropic/ollama/custom. → pinado nos testes da Task 3.
-5. **Fetch dinâmico do catálogo falhando/vazio/atrasado no admin**: fallback estático mantém o formulário utilizável; resposta obsoleta é descartada (request id). Escolha feita durante a carga fica visível e não é trocada; só pode ser enviada se válida ao concluir a carga (exceção: modelo salvo inalterado). → typecheck + roteiro manual da Task 5 (critério 10).
+5. **Fetch dinâmico do catálogo falhando/vazio/atrasado no admin**: fallback estático mantém o formulário utilizável; resposta obsoleta é descartada (request id). Escolha feita durante a carga fica visível e não é trocada; só pode ser enviada se válida ao concluir a carga (exceção: modelo salvo inalterado). No detalhe, o modelo salvo é preservado/editável sem trocar de provider e o catálogo carregado **não é perdido após salvar sem alteração efetiva** (B5-2). → typecheck + roteiros manuais das Tasks 7 (criação) e 8 (detalhe, incluindo o caso B5-2).
 
 ## Decisões do plano
 
@@ -60,6 +62,9 @@ Decisões que a spec delegou ao plano (YAGNI — nada além do pedido):
 11. **Embed do OpenRouter**: delega `req.Model` ao `openai.Client` sem default de embedding (RAG continua no OpenAI, decisão 8 da spec) — um default inventado seria requisito fora da spec.
 12. **Opt-in de diagnóstico no `openai.Client`** (decisão 3/§3 da spec): `ErrorBodyReadLimit` positivo habilita leitura limitada e best-effort em não-200 de chat/embedding. Só o OpenRouter ativa, mesmo sem atribuição. Sem opt-in, falha de leitura continua `read response: %w`; 200, `postCustom` e requests inalterados. O teto compartilhado de 8 KiB dá margem ao JSON/UTF-8 antes do corte do diagnóstico em 512 runas e não depende de `Content-Length`.
 13. **UA no catálogo compartilhado**: `modelcatalog.NewCatalog(modelsURL, userAgent)` envia `User-Agent` apenas quando `userAgent != ""`, nunca credenciais; o Opencode passa `linktor/1.0` (decisão 10 exige UA em toda request do adapter, inclusive o `GET /models` público) e o OpenRouter passa `""` (sem exigência de UA próprio).
+14. **Normalização da chave efetiva nos dedicados (B5-1)**: reusar `egress.NormalizeAPIKey` (já existente; `internal/egress/policy.go:82–88`; mesmo helper usado pelo caminho `custom`). O OpenRouter normaliza `config.APIKey` em `NewProvider` antes de passar ao `openai.Client` e guarda a chave efetiva para `upstreamerr.Wrap`; o client Opencode normaliza em `newClient` e usa a chave efetiva no `Authorization` e em `upstreamerr.New`; `upstreamerr.New`/`Wrap` normalizam a key recebida antes do `ReplaceAll` (defesa em profundidade). Justificativa: `net/http` remove espaços/tabs finais do header; sem isso, uma key configurada com espaço/tab final e ecoada pelo gateway não seria encontrada pela redação. Nenhum caminho legado é alterado (OpenAI não-custom continua com a key bruta; `custom` já normaliza).
+15. **Catálogo preservado no detalhe em save sem troca de provider (B5-2)**: `resetModelDraft` (`bots/[id]/page.tsx`) só chama `invalidateCustomModels()` quando o provider efetivo mudou (`activeProvider !== bot?.provider`) ou quando o provider não é dinâmico (fluxo custom preservado). Quando o provider dedicado é o mesmo, um save sem alterações efetivas (payloads vazios, sem PUT) invalida a query mas o React Query devolve o mesmo objeto `bot`; o efeito de carga (`[bot, activeProvider]`) não roda de novo, então preservar `customModels` evita cair só no fallback. Alternativa rejeitada: refazer o GET dentro do `onSuccess` (poderia buscar o provider antigo durante o refetch do bot). Coberto no roteiro manual da Task 8.
+16. **Reescrita em subtasks de responsabilidade única (r5)**: o design aprovado não mudou; o plano foi reparticionado em 20 tasks pequenas com write sets disjuntos/serializados e DAG sem ciclos. Mapa das tasks antigas (13) → novas (20): 1→1; 2→2; 3→3+4 (ExtraHeaders / opt-in ErrorBodyReadLimit); 4→5; 5→6+7+8 (tipos+fallback / criação / detalhe+B5-2); 6→9+10 (service / usecase); 7→11; 8→12+13 (allowlist+fail-closed / pin GetModels); 9→14; 10→15+16 (client / providers Go-Zen); 11→17; 12→18+19 (docs markdown / Swagger); 13→20. O gate `code-review-graph` (B5-3) aparece em todos os passos de commit.
 
 ## File Structure
 
@@ -67,27 +72,32 @@ Decisões que a spec delegou ao plano (YAGNI — nada além do pedido):
 |---|---|---|
 | `internal/domain/entity/bot.go` | constantes `AIProviderOpenRouter/OpenCodeGo/OpenCodeZen` + comentário do campo `Provider` | 1 |
 | `internal/api/handlers/bot.go` | comentário do campo `Provider` de `CreateBotRequest` (somente comentário) | 1 |
-| `internal/application/service/bot.go` | `validateProvider` (+3); `processAIMessage` preenche `ConversationID`; `TestBot` duck-typing do diagnóstico e causa pública de provider dedicado ausente | 1, 6, 7 |
-| `internal/application/service/bot_test.go` | testes de validação, `ConversationID`, diagnóstico do `TestBot` | 1, 6, 7 |
-| `internal/application/service/ai_provider.go` | `CompletionRequest.ConversationID` | 6 |
-| `internal/application/usecase/generate_ai_response.go` | preenche `ConversationID` no `completionReq` | 6 |
-| `internal/application/usecase/generate_ai_response_conversation_test.go` | teste do `Execute` (ConversationID propagado, fixtures completos) | 6 |
-| `internal/adapters/ai/upstreamerr/upstreamerr.go` + `_test.go` | erro tipado com diagnóstico sanitizado (`Wrap` recupera status) | 2 |
-| `internal/adapters/ai/openai/client.go` + `client_test.go` | `ExtraHeaders` (fixos reservados), opt-in de leitura limitada/best-effort em não-200 e regressão legada | 3 |
-| `internal/adapters/ai/modelcatalog/modelcatalog.go` + `_test.go` | fetch/cache/retry guard atômico do catálogo (UA opcional) | 4 |
-| `web/admin/src/types/index.ts` | union `AIProvider` += 3 | 5 |
-| `web/admin/src/app/(dashboard)/bots/page.tsx` | criação: `providerConfigs` + dropdown dinâmico | 5 |
-| `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | detalhe: `providerConfigs`, catálogo do provider dedicado na abertura, preserva modelo salvo e permite editar sem trocar provider | 5 |
-| `mcp/linktor-mcp-server/src/api/types.ts` | union `AIProviderType` += 3 | 5 |
-| `internal/api/handlers/ai.go` + `ai_test.go` | `allowedProviders` += 3, godoc, matriz de testes dos três dedicados + regressão Ollama | 8 |
-| `internal/adapters/ai/openrouter/provider.go` + `provider_test.go` | adapter OpenRouter | 9 |
-| `internal/adapters/ai/opencode/client.go` + `provider.go` + `_test.go`s | adapter Opencode (Go/Zen): sessão, UA (chat + catálogo), timeout configurável, envelope com tipo | 10 |
-| `cmd/server/main.go` | `registerDedicatedAIProviders` + chamada no `main()` | 11 |
-| `cmd/server/dedicated_providers_test.go` | teste do registro por env (inclui `GetForBot` com/sem key) | 11 |
-| `.env.example` | novas vars documentadas + nota do repasse no Compose de produção | 11 |
-| `web/docs/docs/api/bots-e-ia.md` | lista de providers aceita | 12 |
-| `web/docs/docs/implantar/producao.md` | tabela de variáveis não repassadas pelo Compose: novos provedores | 12 |
-| `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` | artefatos Swagger regenerados; gate separa drift conhecido da base de `entity.Bot.provider`, `CreateBotRequest.provider` e `entity.AIProviderType` da feature | 12 |
+| `internal/application/service/bot.go` | `validateProvider` (+3); `processAIMessage` preenche `ConversationID`; `TestBot` duck-typing do diagnóstico e causa pública de provider dedicado ausente | 1, 9, 11 |
+| `internal/application/service/bot_test.go` | testes de validação, `ConversationID`, diagnóstico do `TestBot` | 1, 9, 11 |
+| `internal/application/service/ai_provider.go` | `CompletionRequest.ConversationID` | 9 |
+| `internal/application/usecase/generate_ai_response.go` | preenche `ConversationID` no `completionReq` | 10 |
+| `internal/application/usecase/generate_ai_response_conversation_test.go` | teste do `Execute` (ConversationID propagado, fixtures completos) | 10 |
+| `internal/adapters/ai/upstreamerr/upstreamerr.go` + `_test.go` | erro tipado com diagnóstico sanitizado (`Wrap` recupera status; key efetiva normalizada na redação) | 2 |
+| `internal/adapters/ai/openai/client.go` + `client_test.go` | `ExtraHeaders` (fixos reservados) | 3 |
+| `internal/adapters/ai/openai/client.go` + `client_test.go` | opt-in de leitura limitada/best-effort em não-200 e regressão legada | 4 |
+| `internal/adapters/ai/modelcatalog/modelcatalog.go` + `_test.go` | fetch/cache/retry guard atômico do catálogo (UA opcional) | 5 |
+| `web/admin/src/types/index.ts` | union `AIProvider` += 3 | 6 |
+| `mcp/linktor-mcp-server/src/api/types.ts` | union `AIProviderType` += 3 | 6 |
+| `web/admin/src/app/(dashboard)/bots/page.tsx` | `providerConfigs` (fallback estático) | 6 |
+| `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | `providerConfigs` (fallback estático) | 6 |
+| `web/admin/src/app/(dashboard)/bots/page.tsx` | criação: dropdown dinâmico + regras de seleção/envio | 7 |
+| `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | detalhe: catálogo do dedicado na abertura/troca, preserva modelo salvo, edita sem trocar provider, preserva catálogo em save sem alteração efetiva (B5-2) | 8 |
+| `internal/api/handlers/ai.go` + `ai_test.go` | `allowedProviders` += 3, godoc, fail-closed escopado em `modelAllowed`, matriz dos três dedicados + regressão Ollama | 12 |
+| `internal/api/handlers/ai_test.go` | pin de `GetModels` para os três dedicados (sem mudança de produção) | 13 |
+| `internal/adapters/ai/openrouter/provider.go` + `provider_test.go` | adapter OpenRouter (chave efetiva normalizada, atribuição, catálogo, diagnóstico sanitizado) | 14 |
+| `internal/adapters/ai/opencode/client.go` + `client_test.go` | client HTTP dedicado: sessão, UA, timeout, envelope com tipo, leitura limitada, redação da chave efetiva | 15 |
+| `internal/adapters/ai/opencode/provider.go` + `provider_test.go` | providers Go/Zen: política de sessão, catálogo (UA sem auth), Complete/Classify/Sentiment/Embed | 16 |
+| `cmd/server/main.go` | `registerDedicatedAIProviders` + chamada no `main()` | 17 |
+| `cmd/server/dedicated_providers_test.go` | teste do registro por env (inclui `GetForBot` com/sem key) | 17 |
+| `.env.example` | novas vars documentadas + nota do repasse no Compose de produção | 17 |
+| `web/docs/docs/api/bots-e-ia.md` | lista de providers aceita | 18 |
+| `web/docs/docs/implantar/producao.md` | tabela de variáveis não repassadas pelo Compose: novos provedores | 18 |
+| `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` | artefatos Swagger regenerados; gate separa drift conhecido da base de `entity.Bot.provider`, `CreateBotRequest.provider` e `entity.AIProviderType` da feature | 19 |
 
 ## Setup (controller — executar uma vez antes de despachar a Fase 1)
 
@@ -106,9 +116,14 @@ Expected: PASS. `git status --short -- mcp/linktor-mcp-server/package-lock.json`
 Run: `go version; golangci-lint --version`
 Expected: ambos imprimem versão (golangci-lint com a config `.golangci.yml` da raiz).
 
+- [ ] Confirmar o gate de índice de código antes de cada commit (AGENTS.md:7–9; B5-3).
+
+Run (raiz do repo): `code-review-graph update`
+Expected: índice atualizado para a branch atual (worktree `feat/ai-dedicated-providers`). Se a saída informar que o índice foi construído em outra branch, run `code-review-graph build`; Expected: índice reconstruído na branch atual. Este gate é repetido imediatamente antes de cada `git commit` em todas as tasks.
+
 ---
 
-## Fase 1 — Fundações e frontend (Tasks 1–5; paralelas, arquivos disjuntos)
+## Fase 1 — Fundações, helpers e admin (Tasks 1–8; paralelas quando arquivos disjuntos)
 
 ### Task 1: Domínio — tipos de provider dedicados e validateProvider
 
@@ -124,7 +139,7 @@ Expected: ambos imprimem versão (golangci-lint com a config `.golangci.yml` da 
 
 **Interfaces:**
 - Consumes: nada.
-- Produces: `entity.AIProviderOpenRouter AIProviderType` (`"openrouter"`), `entity.AIProviderOpenCodeGo AIProviderType` (`"opencode-go"`), `entity.AIProviderOpenCodeZen AIProviderType` (`"opencode-zen"`), cada um com godoc no estilo das existentes. Tasks 8, 9, 10, 11 dependem destes nomes.
+- Produces: `entity.AIProviderOpenRouter AIProviderType` (`"openrouter"`), `entity.AIProviderOpenCodeGo AIProviderType` (`"opencode-go"`), `entity.AIProviderOpenCodeZen AIProviderType` (`"opencode-zen"`), cada um com godoc no estilo das existentes. Tasks 9, 11, 12, 13, 14, 16, 17 dependem destes nomes.
 
 - [ ] **Step 1: Escrever os testes que falham** (em `bot_test.go`, junto dos testes de provider existentes)
 
@@ -175,7 +190,7 @@ const (
 
 Atualizar o comentário do campo `Provider` na struct `Bot`: `// openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen`.
 
-No mesmo passo, atualizar o comentário do campo `Provider` de `CreateBotRequest` em `internal/api/handlers/bot.go:48` para a mesma lista (`// openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen`). Esses comentários alimentam os schemas `entity.Bot` e `handlers.CreateBotRequest` do Swagger, cuja regeneração é feita na Task 12.
+No mesmo passo, atualizar o comentário do campo `Provider` de `CreateBotRequest` em `internal/api/handlers/bot.go:48` para a mesma lista (`// openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen`). Esses comentários alimentam os schemas `entity.Bot` e `handlers.CreateBotRequest` do Swagger, cuja regeneração é feita na Task 19.
 
 Em `validateProvider` (`internal/application/service/bot.go`), ampliar o `case`:
 
@@ -189,18 +204,20 @@ case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllam
 Run: `go test ./internal/application/service/ ./internal/domain/entity/`
 Expected: PASS — os novos testes verdes e `TestBotService_Create_RejectsUnsupportedProvider`/`TestBotService_Update_UnsupportedProviderRejected` ("" e "garbage") inalterados.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/domain/entity/bot.go internal/application/service/bot.go internal/application/service/bot_test.go internal/api/handlers/bot.go
 git commit -m "Task 1: Domínio - tipos de provider dedicados e validateProvider"
 ```
 
-**Critério de pronto:** spec critério 1 (validateProvider) — os três providers são aceitos no create/update; rejects de valores inválidos inalterados; comentários de provider (entity.Bot e CreateBotRequest) atualizados para os comentários do Swagger regenerado na Task 12.
+**Critério de pronto:** spec critério 1 (validateProvider) — os três providers são aceitos no create/update; rejects de valores inválidos inalterados; comentários de provider (entity.Bot e CreateBotRequest) atualizados para os comentários do Swagger regenerado na Task 19.
 
 ### Task 2: upstreamerr — erro tipado com diagnóstico sanitizado
 
-**Goal:** erro tipado compartilhado (`status + corpo ~512 runas + key redigida`) com `SanitizedUpstreamDiagnostic() string` e teto de leitura de corpo não-200 para os adapters (spec §5, critério 7).
+**Goal:** erro tipado compartilhado (`status + corpo ~512 runas + key efetiva redigida`) com `SanitizedUpstreamDiagnostic() string` e teto de leitura de corpo não-200 para os adapters (spec §5, critério 7; B5-1 na redação).
 
 **Depends on:** []
 
@@ -209,8 +226,8 @@ git commit -m "Task 1: Domínio - tipos de provider dedicados e validateProvider
 - Test: `internal/adapters/ai/upstreamerr/upstreamerr_test.go`
 
 **Interfaces:**
-- Consumes: biblioteca padrão (`fmt`, `strings`, `unicode/utf8`).
-- Produces (Tasks 9, 10 dependem; o duck-typing da Task 7 depende da forma da interface):
+- Consumes: biblioteca padrão (`fmt`, `strings`, `unicode/utf8`); `internal/egress` (`egress.NormalizeAPIKey`; sem ciclo — `egress` só importa stdlib).
+- Produces (Tasks 11, 14, 15 dependem; o duck-typing da Task 11 depende da forma da interface):
 
 ```go
 // Package upstreamerr builds sanitized error diagnostics for dedicated AI
@@ -226,21 +243,25 @@ type UpstreamError struct {
 	Body       string // sanitized: API key redacted, truncated to MaxDiagnosticRunes runes
 }
 
+// New builds a sanitized upstream error. apiKey is normalized with
+// egress.NormalizeAPIKey before redaction so the effective value sent in the
+// Authorization header (net/http trims trailing spaces/tabs) is always found.
 func New(statusCode int, body, apiKey string) *UpstreamError
 // Wrap extracts the status from the "API error (<status>): " prefix produced by
 // openai.Client when present; the remaining text (or the whole err.Error()
 // when there is no prefix) becomes the sanitized Body. StatusCode is 0 when no
-// prefix is present.
+// prefix is present. apiKey is normalized like New.
 func Wrap(err error, apiKey string) *UpstreamError
 func (e *UpstreamError) Error() string // "API error (<status>): <body>" quando StatusCode != 0; senão Body
 func (e *UpstreamError) SanitizedUpstreamDiagnostic() string // == Error()
 ```
 
-Sanitização: `strings.ReplaceAll(text, apiKey, "[redacted]")` quando `apiKey != ""`; depois truncar a ~`MaxDiagnosticRunes` runas (não bytes).
+Sanitização: normalizar `apiKey = egress.NormalizeAPIKey(apiKey)` (`strings.TrimRight(raw, " \t")`); se `apiKey != ""`, `strings.ReplaceAll(text, apiKey, "[redacted]")`; depois truncar a ~`MaxDiagnosticRunes` runas (não bytes). Key que normaliza para vazia não redige nada.
 
 - [ ] **Step 1: Escrever os testes que falham** (`upstreamerr_test.go`)
 
 - `TestUpstreamError_New_RedactsAPIKey`: `New(401, `{"error":{"message":"invalid key sk-test-123"}}`, "sk-test-123")` → `SanitizedUpstreamDiagnostic()` contém `[redacted]` e **não** contém `sk-test-123`.
+- `TestUpstreamError_New_RedactsEffectiveKey` (B5-1): `New(401, `{"error":{"message":"invalid key sk-test-123"}}`, "sk-test-123 \t ")` (key bruta com espaços/tabs finais; o gateway ecoa a chave efetiva sem o whitespace) → `SanitizedUpstreamDiagnostic()` contém `[redacted]` e **não** contém `sk-test-123`.
 - `TestUpstreamError_New_TruncatesBody`: body de 1000 runas → `utf8.RuneCountInString(e.Body) == 512`.
 - `TestUpstreamError_Error_IncludesStatus`: `New(402, "credits exhausted", "")` → `Error() == "API error (402): credits exhausted"` e `SanitizedUpstreamDiagnostic() == Error()`.
 - `TestUpstreamError_Wrap_RedactsAndSanitizes`: `Wrap(fmt.Errorf("API error (401): invalid key %s", "sk-or-secret"), "sk-or-secret")` → `StatusCode == 401`; `Body` contém `invalid key [redacted]` e não contém `sk-or-secret`; `Error()`/`SanitizedUpstreamDiagnostic()` == `"API error (401): invalid key [redacted]"`.
@@ -252,35 +273,37 @@ Sanitização: `strings.ReplaceAll(text, apiKey, "[redacted]")` quando `apiKey !
 Run: `go test ./internal/adapters/ai/upstreamerr/ -v`
 Expected: FAIL — `undefined: upstreamerr` (package não existe).
 
-- [ ] **Step 3: Implementar** `upstreamerr.go` conforme as assinaturas acima. `New`/`Wrap` chamam um `sanitize(text, apiKey string) string` não exportado (redige a key, depois trunca). `Wrap` só envolve erros não-nil (cenário de uso único: falhas do client HTTP): se `err.Error()` começa com `"API error (<status>): "` (formato do `openai.Client`), extrai o inteiro de status para `StatusCode` e sanitiza o restante como `Body`; sem o prefixo, `StatusCode` fica 0 e `Body` é o texto sanitizado inteiro.
+- [ ] **Step 3: Implementar** `upstreamerr.go` conforme as assinaturas acima. `New`/`Wrap` chamam um `sanitize(text, apiKey string) string` não exportado (normaliza a key com `egress.NormalizeAPIKey`, redige se não vazia, depois trunca). `Wrap` só envolve erros não-nil (cenário de uso único: falhas do client HTTP): se `err.Error()` começa com `"API error (<status>): "` (formato do `openai.Client`), extrai o inteiro de status para `StatusCode` e sanitiza o restante como `Body`; sem o prefixo, `StatusCode` fica 0 e `Body` é o texto sanitizado inteiro.
 
 - [ ] **Step 4: Rodar e verificar**
 
 Run: `go test ./internal/adapters/ai/upstreamerr/ -v`
-Expected: PASS — 6 testes.
+Expected: PASS — 7 testes.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/adapters/ai/upstreamerr/
 git commit -m "Task 2: Adapters - erro upstream tipado com diagnóstico sanitizado"
 ```
 
-**Critério de pronto:** spec §5 (parte do erro tipado) — status + corpo ~512 runas + key `[redacted]`; `SanitizedUpstreamDiagnostic() string` exposta.
+**Critério de pronto:** spec §5 (parte do erro tipado) — status + corpo ~512 runas + key efetiva (normalizada por `egress.NormalizeAPIKey`) `[redacted]`; `SanitizedUpstreamDiagnostic() string` exposta; teste do eco da chave efetiva verde.
 
-### Task 3: openai.ClientConfig — ExtraHeaders e opt-in de diagnóstico
+### Task 3: openai.ClientConfig — ExtraHeaders com nomes fixos reservados
 
-**Goal:** `ExtraHeaders` aplicado antes dos fixos (nomes fixos reservados, nil = no-op byte a byte). `ErrorBodyReadLimit` positivo limita a leitura e preserva status e bytes parciais em não-200 de chat/embedding; sem opt-in, nenhum comportamento muda. Spec §3, decisão 3; critérios 7 e 9.
+**Goal:** `ExtraHeaders` aplicado antes dos fixos (nomes fixos reservados mesmo quando omitidos, nil = no-op byte a byte). Providers atuais inchangados (spec §3, decisão 3; critérios 5 e 9). A semântica de leitura de respostas não-200 não muda nesta task.
 
 **Depends on:** []
 
 **Files:**
-- Modify: `internal/adapters/ai/openai/client.go` (`ClientConfig` ~linhas 36–45; struct `Client` ~linhas 25–33; `NewClient` ~linhas 48–80; leitura do corpo em `CreateChatCompletion` ~linhas 200–211 e `CreateEmbedding` ~linhas 254–265; `setHeaders` ~linhas 388–396)
+- Modify: `internal/adapters/ai/openai/client.go` (`ClientConfig` ~linhas 36–45; struct `Client` ~linhas 25–33; `NewClient` ~linhas 48–80; `setHeaders` ~linhas 388–396)
 - Test: `internal/adapters/ai/openai/client_test.go`
 
 **Interfaces:**
 - Consumes: nada.
-- Produces: campos `ExtraHeaders map[string]string` e `ErrorBodyReadLimit int64` em `openai.ClientConfig` (Task 9 consome ambos). Com limite positivo, o erro não-200 preserva `API error (<status>): <body>` mesmo se a leitura falhar; zero ou negativo mantém o comportamento de leitura legado. As duas opções são independentes.
+- Produces: campo `ExtraHeaders map[string]string` em `openai.ClientConfig` (Task 14 consome). A chave/requests legadas não mudam (B5-1: normalização fica nos adapters dedicados).
 
 - [ ] **Step 1: Escrever os testes que falham** (em `client_test.go`, padrão httptest existente do arquivo — servidor captura `r.Header.Clone()`)
 
@@ -288,14 +311,11 @@ git commit -m "Task 2: Adapters - erro upstream tipado com diagnóstico sanitiza
 - `TestClient_CreateChatCompletion_ExtraHeadersLoseToFixedHeaders`: `ExtraHeaders: {"Content-Type": "text/plain", "Authorization": "Bearer evil", "OpenAI-Organization": "evil-org"}` com `APIKey: "sk-test"`, `OrgID: "org-real"` → Content-Type `application/json`, Authorization `Bearer sk-test`, OpenAI-Organization `org-real`.
 - `TestClient_CreateChatCompletion_ExtraHeadersCannotSetReservedHeaders`: mesmos extras com `APIKey: "sk-test"` e `OrgID: ""` → `OpenAI-Organization` **ausente** (nome fixo reservado mesmo quando o valor fixo é omitido), Content-Type `application/json`, Authorization `Bearer sk-test`.
 - `TestClient_CreateChatCompletion_NilExtraHeadersUnchanged` (regressão): capturar `r.Header.Clone()` de duas requests equivalentes — uma com `ExtraHeaders: nil` e outra (baseline) com `ExtraHeaders: map[string]string{}` — e comparar os mapas inteiros por igualdade (o transporte adiciona os mesmos headers nas duas; **não** comparar o `r.Header` inteiro apenas com os headers da aplicação); além disso conferir `Content-Type == application/json`, `Authorization == Bearer sk-test` e `OpenAI-Organization` ausente com `OrgID: ""`.
-- `TestClient_NonOK_InterruptedBody` (tabela chat/embedding × limite desligado/ligado): `httptest` devolve 502 com `Content-Length` maior que o trecho escrito. Com `ErrorBodyReadLimit: 0`, exigir prefixo `read response: `, `errors.Is(err, io.ErrUnexpectedEOF)` e ausência de `API error (502)` e do trecho. Com `ErrorBodyReadLimit: 64` e `ExtraHeaders: nil`, escrever trecho menor que 64 e exigir `API error (502): <trecho>`.
-- `TestClient_NonOK_OversizedBody` (chat e embedding): `httptest` retorna 429 com corpo texto bem maior que o limite de teste (64 bytes); envolver `resp.Body` via `http.RoundTripper` que delega ao transporte do teste e contabiliza bytes entregues em `Read`, no mesmo goroutine da chamada. Exigir que só 64 bytes sejam lidos e que o erro seja `API error (429): ` seguido dos primeiros 64 bytes; verificar contagem, não apenas a mensagem.
-- `TestClient_OK_InterruptedBodyStillReturnsReadError` (chat e embedding, limite positivo): status 200 com `Content-Length` maior que o trecho escrito (trecho abaixo do teto de teste) → exigir prefixo `read response: ` e `errors.Is(err, io.ErrUnexpectedEOF)`.
 
 - [ ] **Step 2: Rodar e verificar falha**
 
-Run: `go test ./internal/adapters/ai/openai/ -run "ExtraHeaders|InterruptedBody|OversizedBody" -v`
-Expected: FAIL na compilação (`unknown field ExtraHeaders` / `ErrorBodyReadLimit`); o fixture legado em não-200 interrompido fixa `read response`, não um novo formato de erro.
+Run: `go test ./internal/adapters/ai/openai/ -run "ExtraHeaders" -v`
+Expected: FAIL na compilação (`unknown field ExtraHeaders`).
 
 - [ ] **Step 3: Implementar**
 
@@ -307,14 +327,9 @@ Expected: FAIL na compilação (`unknown field ExtraHeaders` / `ErrorBodyReadLim
 	// are reserved and win any collision even when their fixed value is
 	// omitted. nil is a no-op: requests stay byte-identical.
 	ExtraHeaders map[string]string
-
-	// ErrorBodyReadLimit, when positive, caps non-200 response body reads
-	// and keeps partial bytes on read errors. A non-positive value preserves
-	// legacy reads. It does not affect successful or custom responses.
-	ErrorBodyReadLimit int64
 ```
 
-`Client` ganha `extraHeaders map[string]string` e `errorBodyReadLimit int64`; `NewClient` armazena os campos de config. `setHeaders` aplica os extras **primeiro**, pulando os nomes fixos reservados (comparação por `http.CanonicalHeaderKey`):
+`Client` ganha `extraHeaders map[string]string`; `NewClient` armazena o campo de config. `setHeaders` aplica os extras **primeiro**, pulando os nomes fixos reservados (comparação por `http.CanonicalHeaderKey`):
 
 ```go
 func (c *Client) setHeaders(req *http.Request) {
@@ -332,7 +347,61 @@ func (c *Client) setHeaders(req *http.Request) {
 }
 ```
 
-Em `CreateChatCompletion` (~200–210) e `CreateEmbedding` (~254–264), substituir o `io.ReadAll` + erro de leitura por uma chamada ao mesmo helper privado após `defer resp.Body.Close()`, preservando o parse existente (erro `API error (<status>): ...` ou JSON de sucesso):
+Nada mais muda: `NewClient` continua com a key bruta no caminho não-custom (B5-1 não altera o legado; `custom` já normaliza em `client.go:64–71`), leitura de resposta e `postCustom` inalterados.
+
+- [ ] **Step 4: Rodar e verificar**
+
+Run: `go test ./internal/adapters/ai/openai/ -v`
+Expected: PASS — novos testes verdes e **todos** os existentes verdes sem alteração de asserção (critério 9).
+
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add internal/adapters/ai/openai/client.go internal/adapters/ai/openai/client_test.go
+git commit -m "Task 3: OpenAI client - ExtraHeaders (fixos reservados)"
+```
+
+**Critério de pronto:** spec decisão 3/§3 + critérios 5 e 9 — headers nil = no-op; fixos reservados mesmo quando omitidos; requests legadas e comportamento de resposta intactos (a leitura limitada é a Task 4).
+
+### Task 4: openai.ClientConfig — opt-in de leitura limitada em não-200
+
+**Goal:** `ErrorBodyReadLimit` positivo limita a leitura do corpo não-200 antes de acumulá-lo e preserva status e bytes parciais em chat/embedding; sem opt-in, nenhum comportamento muda (`read response: %w` legado). Só o OpenRouter ativa (decisão 12; R1/R2; spec decisão 3/§3, critérios 7 e 9).
+
+**Depends on:** [3] (mesmo arquivo/teste; `ExtraHeaders` já presente)
+
+**Files:**
+- Modify: `internal/adapters/ai/openai/client.go` (`ClientConfig` ~linhas 36–45; struct `Client` ~linhas 25–33; `NewClient` ~linhas 48–80; leitura do corpo em `CreateChatCompletion` ~linhas 200–211 e `CreateEmbedding` ~linhas 254–265)
+- Test: `internal/adapters/ai/openai/client_test.go`
+
+**Interfaces:**
+- Consumes: `ClientConfig.ExtraHeaders` (Task 3).
+- Produces: campo `ErrorBodyReadLimit int64` em `openai.ClientConfig` (Task 14 consome). Com limite positivo, o erro não-200 preserva `API error (<status>): <body>` mesmo se a leitura falhar; zero ou negativo mantém o comportamento de leitura legado. As duas opções (`ExtraHeaders`, `ErrorBodyReadLimit`) são independentes.
+
+- [ ] **Step 1: Escrever os testes que falham** (em `client_test.go`, padrão httptest do arquivo)
+
+- `TestClient_NonOK_InterruptedBody` (tabela chat/embedding × limite desligado/ligado): `httptest` devolve 502 com `Content-Length` maior que o trecho escrito. Com `ErrorBodyReadLimit: 0`, exigir prefixo `read response: `, `errors.Is(err, io.ErrUnexpectedEOF)` e ausência de `API error (502)` e do trecho. Com `ErrorBodyReadLimit: 64` e `ExtraHeaders: nil`, escrever trecho menor que 64 e exigir `API error (502): <trecho>`.
+- `TestClient_NonOK_OversizedBody` (chat e embedding): `httptest` retorna 429 com corpo texto bem maior que o limite de teste (64 bytes); envolver `resp.Body` via `http.RoundTripper` que delega ao transporte do teste e contabiliza bytes entregues em `Read`, no mesmo goroutine da chamada. Exigir que só 64 bytes sejam lidos e que o erro seja `API error (429): ` seguido dos primeiros 64 bytes; verificar contagem, não apenas a mensagem.
+- `TestClient_OK_InterruptedBodyStillReturnsReadError` (chat e embedding, limite positivo): status 200 com `Content-Length` maior que o trecho escrito (trecho abaixo do teto de teste) → exigir prefixo `read response: ` e `errors.Is(err, io.ErrUnexpectedEOF)`.
+
+- [ ] **Step 2: Rodar e verificar falha**
+
+Run: `go test ./internal/adapters/ai/openai/ -run "InterruptedBody|OversizedBody" -v`
+Expected: FAIL na compilação (`unknown field ErrorBodyReadLimit`); o fixture legado em não-200 interrompido fixa `read response`, não um novo formato de erro.
+
+- [ ] **Step 3: Implementar**
+
+`ClientConfig` ganha:
+
+```go
+	// ErrorBodyReadLimit, when positive, caps non-200 response body reads
+	// and keeps partial bytes on read errors. A non-positive value preserves
+	// legacy reads. It does not affect successful or custom responses.
+	ErrorBodyReadLimit int64
+```
+
+`Client` ganha `errorBodyReadLimit int64`; `NewClient` armazena o campo de config. Em `CreateChatCompletion` (~200–210) e `CreateEmbedding` (~254–264), substituir o `io.ReadAll` + erro de leitura por uma chamada ao mesmo helper privado após `defer resp.Body.Close()`, preservando o parse existente (erro `API error (<status>): ...` ou JSON de sucesso):
 
 ```go
 func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
@@ -349,25 +418,27 @@ func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
 }
 ```
 
-O caminho `postCustom` não chama o helper. Sem opt-in, inclusive em não-200, retorna-se o mesmo erro de leitura com `%w`; com opt-in, o parse de não-200 segue usando o envelope se válido, senão os bytes capturados. Nenhum consumidor legado ativa o campo.
+O caminho `postCustom` não chama o helper. Sem opt-in, inclusive em não-200, retorna-se o mesmo erro de leitura com `%w`; com opt-in, o parse de não-200 segue usando o envelope se válido, senão os bytes capturados. Nenhum consumidor legado ativa o campo (só o OpenRouter na Task 14, mesmo sem atribuição).
 
 - [ ] **Step 4: Rodar e verificar**
 
 Run: `go test ./internal/adapters/ai/openai/ -v`
 Expected: PASS — novos testes verdes e **todos** os existentes verdes sem alteração de asserção (critério 9).
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/adapters/ai/openai/client.go internal/adapters/ai/openai/client_test.go
-git commit -m "Task 3: OpenAI client - ExtraHeaders (fixos reservados) e leitura best-effort em erro"
+git commit -m "Task 4: OpenAI client - opt-in de leitura limitada e best-effort em erro"
 ```
 
-**Critério de pronto:** spec decisão 3/§3 + critérios 7 e 9 — headers nil = no-op; fixos reservados mesmo quando omitidos; só com opt-in, não-200 tem limite antes da leitura e preserva status/corpo parcial; erro legado e requests intactos.
+**Critério de pronto:** spec decisão 3/§3 + critérios 7 e 9 — só com opt-in, não-200 tem limite antes da leitura e preserva status/corpo parcial; sem opt-in o erro legado `read response: %w` permanece; 200, `postCustom` e requests intactos.
 
-### Task 4: modelcatalog — fetch, cache e retry guard
+### Task 5: modelcatalog — fetch, cache e retry guard atômico
 
-**Goal:** helper compartilhado de catálogo dinâmico: `GET {modelsURL}` (público, UA opcional, sem credenciais), parse `data[].id`, cache com mutex, fetch no registro (timeout 5s) + retry preguiçoso com guard de 1 min e reserva atômica da tentativa (GET fora do mutex), cache só de sucesso (spec §5; critério 6).
+**Goal:** helper compartilhado de catálogo dinâmico: `GET {modelsURL}` (público, UA opcional, sem credenciais), parse `data[].id`, cache com mutex, fetch no registro (timeout 5s) + retry preguiçoso com guard de 1 min e reserva atômica da tentativa (GET fora do mutex), cache só de sucesso (spec §5; critério 6; B1/R5).
 
 **Depends on:** []
 
@@ -376,8 +447,8 @@ git commit -m "Task 3: OpenAI client - ExtraHeaders (fixos reservados) e leitura
 - Test: `internal/adapters/ai/modelcatalog/modelcatalog_test.go`
 
 **Interfaces:**
-- Consumes: biblioteca padrão (`net/http`, `encoding/json`, `sync`, `time`, `context`). O package não loga — o warn do fetch no registro é responsabilidade dos construtores dos providers (Tasks 9/10, via `pkg/logger`, padrão já usado em `internal/adapters/whatsapp_official`).
-- Produces (Tasks 9, 10 dependem):
+- Consumes: biblioteca padrão (`net/http`, `encoding/json`, `sync`, `time`, `context`). O package não loga — o warn do fetch no registro é responsabilidade dos construtores dos providers (Tasks 14/16, via `pkg/logger`, padrão já usado em `internal/adapters/whatsapp_official`).
+- Produces (Tasks 14, 16 dependem):
 
 ```go
 // Package modelcatalog fetches and caches the public model catalog of an
@@ -426,37 +497,39 @@ Expected: FAIL — package/símbolos indefinidos.
 `Refresh`: lock → `lastAttempt = time.Now()` → unlock → `fetch(ctx)` **fora do mutex** → em sucesso, lock → grava `models` (slice não-nil) → unlock; devolve o erro do fetch.
 `Models`: lock; com modelos → devolver cópia e unlock; sem modelos e `time.Since(lastAttempt) < retryInterval` → devolver slice vazio não-nil e unlock; senão **reservar** `lastAttempt = time.Now()` sob o mutex, unlock, `fetch(context.Background())` silencioso fora do mutex, em sucesso lock → gravar cache → unlock, então lock → devolver cópia → unlock. Nenhum I/O com `mu` preso; a reserva da tentativa sob o mutex garante que chamadas concorrentes disparem um único GET.
 `NewCatalog`: `httpClient: &http.Client{Timeout: 5 * time.Second}`, `retryInterval: time.Minute`, `userAgent: userAgent`.
-Warn do fetch no registro: responsabilidade do chamador (construtores dos providers — Tasks 9/10).
+Warn do fetch no registro: responsabilidade do chamador (construtores dos providers — Tasks 14/16).
 
 - [ ] **Step 4: Rodar e verificar**
 
 Run: `go test ./internal/adapters/ai/modelcatalog/ -v`
 Expected: PASS — 7 testes. Repetir o teste concorrente com `go test ./internal/adapters/ai/modelcatalog/ -run '^TestCatalog_Models_ConcurrentRetrySingleFetch$' -count=50`: PASS, sempre com um retry.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/adapters/ai/modelcatalog/
-git commit -m "Task 4: Adapters - helper modelcatalog com cache, retry guard atômico e User-Agent"
+git commit -m "Task 5: Adapters - helper modelcatalog com cache, retry guard atômico e User-Agent"
 ```
 
 **Critério de pronto:** spec §5 (parte do catálogo) — cache + retry guard testados com httptest, com retry único sob concorrência; GET público sem credenciais e UA opcional; falha → vazio, sem quebrar nada; recupera sem restart.
 
-### Task 5: Admin UI + paridade MCP
+### Task 6: Admin/MCP — unions de tipos e fallback estático do catálogo
 
-**Goal:** os três providers aparecem nos formulários de bot (criação e detalhe) com dropdown dinâmico via `GET /ai/providers/:provider/models` + fallback estático; no detalhe o catálogo do provider dedicado ativo é carregado na abertura, o modelo salvo é preservado (mesmo fora do fallback) e pode ser editado sem trocar de provider; union MCP em paridade (spec §7; critério 10).
+**Goal:** `AIProvider` (admin) e `AIProviderType` (MCP) ganham os três novos valores; `providerConfigs` das duas páginas de bots ganha as entradas com label e modelos fallback estáticos (2–3 sugestões cada), mantendo os formulários compilando (spec §7; critério 10). Sem lógica dinâmica nesta task.
 
-**Depends on:** [] (strings fixadas pela spec; não dependem do backend desta branch)
+**Depends on:** []
 
 **Files:**
 - Modify: `web/admin/src/types/index.ts` (linha 650)
-- Modify: `web/admin/src/app/(dashboard)/bots/page.tsx` (`providerConfigs` ~linhas 96–113; `handleSubmit` e `availableModels` ~linhas 353–371; selects ~linhas 425–467; botão de envio ~linha 537)
-- Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` (`providerConfigs` ~linha 73; `canSaveModel` ~linhas 314–316; fetch/estado ~linhas 250–261 e 482; `useEffect` de carga na abertura + `onValueChange` ~linhas 657–662; `disabled` e options do model select ~linhas 677–690)
+- Modify: `web/admin/src/app/(dashboard)/bots/page.tsx` (somente `providerConfigs` ~linhas 96–113)
+- Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` (somente `providerConfigs` ~linha 73)
 - Modify: `mcp/linktor-mcp-server/src/api/types.ts` (linha 238)
 
 **Interfaces:**
-- Consumes: endpoint existente `GET /api/v1/ai/providers/:provider/models` (handler `AIHandler.GetModels`; responde `{success, data: {provider, models: string[]}}` — `api.get` já desembrulha `data`).
-- Produces: `AIProvider`/`AIProviderType` com os três novos valores (consumidos apenas pelos arquivos desta task).
+- Consumes: nada.
+- Produces: unions `AIProvider`/`AIProviderType` com os três novos valores + fallback estático `providerConfigs[provider]` (Tasks 7 e 8 consomem).
 
 - [ ] **Step 1: Tipos (admin + MCP)**
 
@@ -472,7 +545,12 @@ export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom' | 'openrou
 export type AIProviderType = 'openai' | 'anthropic' | 'ollama' | 'openrouter' | 'opencode-go' | 'opencode-zen'
 ```
 
-- [ ] **Step 2: `providerConfigs` nas duas páginas** (entries novas; modelos = sugestões fallback validadas na pesquisa da spec, 2–3 cada)
+- [ ] **Step 2: Rodar e verificar falha de compilação**
+
+Run (raiz do repo): `npx tsc --noEmit -p web/admin`
+Expected: FAIL — `providerConfigs` nas duas páginas estão tipados como `Record<AIProvider, ...>` e faltam as chaves `openrouter`, `opencode-go`, `opencode-zen` (`Property 'openrouter' is missing...`).
+
+- [ ] **Step 3: `providerConfigs` nas duas páginas** (entries novas; o restante de `providerConfigs` inalterado; chaves com hífen entre aspas)
 
 ```ts
   openrouter: {
@@ -489,14 +567,46 @@ export type AIProviderType = 'openai' | 'anthropic' | 'ollama' | 'openrouter' | 
   },
 ```
 
-(chaves com hífen entre aspas; o restante de `providerConfigs` inalterado.)
+Modelos = sugestões fallback validadas na pesquisa da spec; o catálogo dinâmico vem das Tasks 7/8.
 
-- [ ] **Step 3: Dropdown dinâmico — página de criação (`bots/page.tsx`)**
+- [ ] **Step 4: Rodar e verificar**
 
-- Const de módulo: `const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']`.
-- **Regra comum (criação e detalhe):** usar o fallback durante a carga e permitir selecionar nele, mas bloquear envio enquanto o GET dedicado estiver pendente. O GET nunca muda o valor selecionado (nem o default). Ao responder, validar contra o catálogo não vazio ou, em erro/lista vazia, contra o fallback. Se inválido, manter o valor visível como opção desabilitada, marcar o trigger com `aria-invalid` e manter o envio bloqueado até o usuário escolher um modelo válido. Só no detalhe, o modelo salvo do mesmo provider continua válido e selecionável, mesmo ausente do catálogo.
-- Reusar o estado e a mecânica do fluxo custom existente (`customModels`, `modelsRequestRef`, `invalidateCustomModels`) para os providers dinâmicos (atualizar o comentário do estado: "modelos descobertos: endpoint custom ou catálogo do provider dinâmico").
-- Fetch (guard de request id existente; erro ou lista vazia → manter o fallback estático: `customModels` permanece vazio — `[]` em `bots/page.tsx`, `null` em `bots/[id]/page.tsx`; a lógica `customModels?.length ? ... : ...` cobre os dois):
+Run (raiz do repo): `npx tsc --noEmit -p web/admin`
+Expected: exit 0, sem diagnósticos.
+Run (raiz do repo): `npm run typecheck --prefix mcp/linktor-mcp-server`
+Expected: exit 0 (`tsc --noEmit`).
+
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add web/admin/src/types/index.ts "web/admin/src/app/(dashboard)/bots/page.tsx" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx" mcp/linktor-mcp-server/src/api/types.ts
+git commit -m "Task 6: Admin/MCP - tipos dos provedores dedicados e fallback estático"
+```
+
+**Critério de pronto:** spec §7 (parte de tipos/fallback) — unions admin/MCP em paridade (MCP sem `custom`, decisão 8); as duas páginas compilam com os três fallbacks estáticos; nenhuma lógica dinâmica ainda.
+
+### Task 7: Admin criação — dropdown dinâmico e regras de seleção/envio
+
+**Goal:** no formulário de criação (`bots/page.tsx`), os três dedicados usam `GET /ai/providers/:provider/models` com fallback estático e as regras comuns de seleção durante a carga: escolha do fallback permitida durante o GET, envio bloqueado enquanto pendente/inválida, resposta nunca troca a escolha silenciosamente (spec §7; critério 10; R3 da rodada r4).
+
+**Depends on:** [6]
+
+**Files:**
+- Modify: `web/admin/src/app/(dashboard)/bots/page.tsx` (`providerConfigs` já atualizado na Task 6; estado `customModels`/`modelsRequestRef`/`invalidateCustomModels` ~linhas 254–264; `handleSubmit` e `availableModels` ~linhas 354–371; selects ~linhas 425–470; botão de envio ~linha 537)
+
+**Interfaces:**
+- Consumes: endpoint existente `GET /api/v1/ai/providers/:provider/models` (handler `AIHandler.GetModels`; responde `{success, data: {provider, models: string[]}}` — `api.get` já desembrulha `data`); `providerConfigs` (Task 6).
+- Produces: `DYNAMIC_MODEL_PROVIDERS` local e `fetchDynamicModels` no componente de criação (não exportados).
+
+- [ ] **Step 1: Const, fetch e gatilho no provider**
+
+Const de módulo junto de `providerConfigs`: `const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']`.
+
+**Regra comum (criação e detalhe):** usar o fallback durante a carga e permitir selecionar nele, mas bloquear envio enquanto o GET dedicado estiver pendente. O GET nunca muda o valor selecionado (nem o default). Ao responder, validar contra o catálogo não vazio ou, em erro/lista vazia, contra o fallback. Se inválido, manter o valor visível como opção desabilitada, marcar o trigger com `aria-invalid` e manter o envio bloqueado até o usuário escolher um modelo válido. Só no detalhe, o modelo salvo do mesmo provider continua válido e selecionável, mesmo ausente do catálogo.
+
+Reusar o estado e a mecânica do fluxo custom existente (`customModels`, `modelsRequestRef`, `invalidateCustomModels`) para os providers dinâmicos (atualizar o comentário do estado: "modelos descobertos: endpoint custom ou catálogo do provider dinâmico"). Fetch (guard de request id existente; erro ou lista vazia → manter o fallback estático: `customModels` permanece vazio — `[]` em `bots/page.tsx`, `null` em `bots/[id]/page.tsx`; a lógica `customModels?.length ? ... : ...` cobre os dois):
 
 ```ts
 const fetchDynamicModels = async (provider: AIProvider) => {
@@ -516,13 +626,52 @@ const fetchDynamicModels = async (provider: AIProvider) => {
 }
 ```
 
-- No `onValueChange` do provider (~linha 429): após `invalidateCustomModels()` e o `setFormData` existente, disparar `fetchDynamicModels(value)` quando `DYNAMIC_MODEL_PROVIDERS.includes(value)`.
-- Calcular antes de `handleSubmit`: `isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(formData.provider)`; `availableModels = isDynamicProvider && customModels.length ? customModels : (providerConfigs[formData.provider]?.models ?? [])`; `invalidDynamicModel = isDynamicProvider && !modelsLoading && !availableModels.includes(formData.model)`. No select não-custom, renderizar `availableModels` e, se `invalidDynamicModel && formData.model`, incluir o valor atual como `SelectItem disabled`, com `aria-invalid={invalidDynamicModel}` no trigger. Tanto no botão de envio quanto no `handleSubmit`, barrar `isDynamicProvider && (modelsLoading || invalidDynamicModel)` antes da mutation (inclusive envio por Enter).
-- Fluxo custom (campos URL/token, "Ver modelos") **inalterado**.
+No `onValueChange` do provider (~linha 429): após `invalidateCustomModels()` e o `setFormData` existente, disparar `fetchDynamicModels(value)` quando `DYNAMIC_MODEL_PROVIDERS.includes(value)`.
 
-- [ ] **Step 4: Dropdown dinâmico — página de detalhe (`bots/[id]/page.tsx`)**
+- [ ] **Step 2: Validação, envio e select**
 
-- Mesma const `DYNAMIC_MODEL_PROVIDERS` e mesmo estado (`customModels`/`modelsRequestRef`/`invalidateCustomModels` já existem nas linhas 250–261; reusar). Fetch próprio da página (não existe `formData` aqui), com guarda por request id; em erro ou lista vazia mantém `null` (fallback estático):
+Calcular antes de `handleSubmit`: `isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(formData.provider)`; `availableModels = isDynamicProvider && customModels.length ? customModels : (providerConfigs[formData.provider]?.models ?? [])`; `invalidDynamicModel = isDynamicProvider && !modelsLoading && !availableModels.includes(formData.model)`. No select não-custom, renderizar `availableModels` e, se `invalidDynamicModel && formData.model`, incluir o valor atual como `SelectItem disabled`, com `aria-invalid={invalidDynamicModel}` no trigger. Tanto no botão de envio quanto no `handleSubmit`, barrar `isDynamicProvider && (modelsLoading || invalidDynamicModel)` antes da mutation (inclusive envio por Enter). Fluxo custom (campos URL/token, "Ver modelos") **inalterado**.
+
+- [ ] **Step 3: Verificar (typecheck)**
+
+Run (raiz do repo): `npx tsc --noEmit -p web/admin`
+Expected: exit 0, sem diagnósticos.
+
+- [ ] **Step 4: Verificação manual da criação (Review Focus 5; repo sem infra de testes de UI; executar após a Task 17 registrar os providers)**
+
+1. **Catálogo dinâmico:** com o backend configurado (ex.: `OPENCODE_API_KEY`), abrir o diálogo de criação, selecionar Opencode Go → `GET /ai/providers/opencode-go/models` popula o dropdown; escolher um modelo do catálogo que **não** está no fallback estático (ex.: `kimi-k3`) e salvar. Expected: bot criado com o modelo escolhido (payload usa o ID do catálogo).
+2. **Erro/lista vazia:** reabrir o diálogo com a requisição bloqueada no DevTools ou respondendo `models: []` → o dropdown mostra o fallback estático do `providerConfigs`; após concluir a carga, o envio fica habilitado para um modelo do fallback. Expected: formulário utilizável; nenhum modelo some.
+3. **Escolha explícita durante a carga (R3):** segurar o GET dedicado com throttling e controlar `data.models` com override da resposta. Antes de concluir, selecionar deliberadamente um modelo do fallback diferente do default; botão bloqueado, nenhum POST. Retomar com catálogo não vazio que **omite** a escolha → o mesmo ID permanece visível, inválido e desabilitado como opção, com `aria-invalid`; não há substituição silenciosa nem envio. Escolher um ID do catálogo → botão habilita e o payload usa o ID escolhido. Repetir com catálogo que **contém** a escolha → a seleção não muda e o envio habilita ao concluir. Repetir o caso de erro/lista vazia para confirmar que a escolha do fallback continua válida ao concluir.
+4. **Troca de provider com resposta pendente:** com a requisição do catálogo pendente, trocar o provider antes da resposta chegar → a resposta antiga é descartada pelo request id e o dropdown passa a mostrar as opções/catálogo do novo provider. Expected: nenhuma opção do provider antigo sobrescreve o novo dropdown.
+
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add "web/admin/src/app/(dashboard)/bots/page.tsx"
+git commit -m "Task 7: Admin - dropdown dinâmico de modelos na criação de bot"
+```
+
+**Critério de pronto:** spec critério 10 (criação) + R3 — dropdown dinâmico + fallback na criação; escolha explícita preservada e validada ao concluir a carga; envio bloqueado em carga/inválido; typecheck limpo; roteiro manual do Step 4 sem defeito.
+
+### Task 8: Admin detalhe — catálogo do dedicado, modelo salvo e preservação após save (B5-2)
+
+**Goal:** na página de detalhe (`bots/[id]/page.tsx`), carregar o catálogo do provider dedicado ativo na abertura e na troca de provider, preservar o modelo salvo (mesmo fora do fallback/catálogo), permitir editar o modelo sem trocar de provider e **preservar o catálogo carregado quando um save não troca o provider** (B5-2) (spec §7; critério 10; R3).
+
+**Depends on:** [6]
+
+**Files:**
+- Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` (`providerConfigs` já atualizado na Task 6; `canSaveModel` ~linhas 314–316; `resetModelDraft` ~linhas 325–331; fetch/estado ~linhas 250–261 e 482; `useEffect` de carga na abertura + `onValueChange` ~linhas 657–662; `disabled` e options do model select ~linhas 677–690; import `useEffect`)
+
+**Interfaces:**
+- Consumes: `GET /api/v1/ai/providers/:provider/models` (handler `AIHandler.GetModels` responde `{success, data: {provider, models: string[]}}`); `providerConfigs` (Task 6); estado existente `customModels`/`modelsRequestRef`/`invalidateCustomModels` (linhas 250–261).
+- Produces: nenhum exportado (apenas comportamento da página).
+
+- [ ] **Step 1: Const, fetch e carregamento do catálogo na abertura/troca**
+
+- Importar `useEffect` de `react` e definir a const de módulo `const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']`.
+- Fetch próprio da página (não existe `formData` aqui), com guarda por request id; em erro ou lista vazia mantém `null` (fallback estático):
 
 ```ts
 const fetchDynamicModels = async (provider: AIProvider) => {
@@ -542,8 +691,11 @@ const fetchDynamicModels = async (provider: AIProvider) => {
 }
 ```
 
-- **Carregar o catálogo do provider dedicado ativo na abertura** (e a cada atualização do bot/troca de provider): importar `useEffect` de `react` e registrar, no topo do componente (junto dos demais hooks), `useEffect(() => { if (bot && DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) void fetchDynamicModels(activeProvider) }, [bot, activeProvider])`. O fetch em segundo plano não altera `selectedModel`; com `selectedModel` nulo, `activeModel` continua sendo `bot.model` (modelo salvo preservado). No `onValueChange` do provider (~linha 657), manter `setSelectedProvider`, `setSelectedModel(null)`, `invalidateCustomModels()` e `setHasChanges(true)`; a troca de provider dispara o efeito (`activeProvider` muda), e `invalidateCustomModels()` incrementa o request id, descartando respostas pendentes do provider anterior. Não duplicar a chamada de fetch dentro do `onValueChange`.
-- Antes de `canSaveModel`, computar as opções selecionáveis para o select não-custom (~linha 686). Incluir o salvo fora da lista só para o provider dedicado persistido:
+- **Carregar o catálogo do provider dedicado ativo na abertura** (e a cada atualização do bot/troca de provider): registrar, no topo do componente (junto dos demais hooks), `useEffect(() => { if (bot && DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) void fetchDynamicModels(activeProvider) }, [bot, activeProvider])`. O fetch em segundo plano não altera `selectedModel`; com `selectedModel` nulo, `activeModel` continua sendo `bot.model` (modelo salvo preservado). No `onValueChange` do provider (~linha 657), manter `setSelectedProvider`, `setSelectedModel(null)`, `invalidateCustomModels()` e `setHasChanges(true)`; a troca de provider dispara o efeito (`activeProvider` muda), e `invalidateCustomModels()` incrementa o request id, descartando respostas pendentes do provider anterior. Não duplicar a chamada de fetch dentro do `onValueChange`.
+
+- [ ] **Step 2: Opções do modelo, `canSaveModel` e select editável**
+
+Antes de `canSaveModel`, computar as opções selecionáveis para o select não-custom (~linha 686). Incluir o salvo fora da lista só para o provider dedicado persistido:
 
 ```ts
 const isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)
@@ -561,7 +713,7 @@ const invalidDynamicModel =
   isDynamicProvider && !modelsLoading && !modelOptions.includes(activeModel)
 ```
 
-- `canSaveModel` (~linhas 314–316): manter os ramos custom e legado; para os dedicados, exigir que o GET tenha concluído e o modelo pertença a `modelOptions`, incluindo apenas a exceção do modelo salvo acima. O botão e `handleSave` já usam `canSaveModel`:
+`canSaveModel` (~linhas 314–316): manter os ramos custom e legado; para os dedicados, exigir que o GET tenha concluído e o modelo pertença a `modelOptions`, incluindo apenas a exceção do modelo salvo acima. O botão e `handleSave` já usam `canSaveModel`:
 
 ```ts
 const canSaveModel = activeProvider === 'custom'
@@ -571,53 +723,75 @@ const canSaveModel = activeProvider === 'custom'
     : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 ```
 
-- Model select (~linhas 677–690): trocar `disabled={activeProvider === bot.provider}` por `disabled={activeProvider === bot.provider && !isDynamicProvider}`. Renderizar `modelOptions` e, se `invalidDynamicModel && activeModel`, incluir `activeModel` como `SelectItem disabled`, com `aria-invalid={invalidDynamicModel}` no trigger. Assim uma escolha pendente que ficou inválida não some do dropdown nem pode ser salva.
+Model select (~linhas 677–690): trocar `disabled={activeProvider === bot.provider}` por `disabled={activeProvider === bot.provider && !isDynamicProvider}`. Renderizar `modelOptions` e, se `invalidDynamicModel && activeModel`, incluir `activeModel` como `SelectItem disabled`, com `aria-invalid={invalidDynamicModel}` no trigger. Assim uma escolha pendente que ficou inválida não some do dropdown nem pode ser salva.
 
-- [ ] **Step 5: Verificação manual (Review Focus 5; repo sem infra de testes de UI)**
+- [ ] **Step 3: Preservar o catálogo em save sem troca de provider (B5-2)**
+
+Em `resetModelDraft` (~linhas 325–331), não invalidar o catálogo quando o provider efetivo não mudou e é um provider dinâmico; manter a invalidação para o fluxo custom e para troca de provider:
+
+```ts
+const resetModelDraft = () => {
+  // Keep the loaded dynamic catalog when the provider did not change: a save
+  // with no effective changes produces no bot PUT, React Query returns the
+  // same bot reference, the load effect does not run again, and clearing
+  // customModels here would drop the dropdown to the static fallback.
+  const providerChanged = activeProvider !== bot?.provider
+  setSelectedProvider(null)
+  setSelectedModel(null)
+  setCustomToken('')
+  setCustomTokenless(false)
+  if (providerChanged || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) {
+    invalidateCustomModels()
+  }
+}
+```
+
+Justificativa (decisão 15): trocar o modelo e voltar ao salvo habilita o botão mas gera mutation com `botPayload`/`configPayload` vazios (sem PUT); sem esta guarda, o `onSuccess` limpava `customModels`, o efeito `[bot, activeProvider]` não refaria o GET (mesma referência de `bot` no React Query) e o formulário ficaria só com o fallback. Quando o provider realmente muda, a invalidação continua e o efeito refaz o GET para o novo provider após o refetch do bot (o request id descarta respostas obsoletas).
+
+- [ ] **Step 4: Verificar (typecheck)**
+
+Run (raiz do repo): `npx tsc --noEmit -p web/admin`
+Expected: exit 0, sem diagnósticos.
+
+- [ ] **Step 5: Verificação manual do detalhe (Review Focus 5; repo sem infra de testes de UI; executar após a Task 17 registrar os providers)**
 
 1. **Reabrir e salvar modelo fora do fallback:** com o backend configurado (ex.: `OPENCODE_API_KEY`), criar um bot `opencode-go` escolhendo no dropdown um modelo do catálogo que **não** está no fallback estático (`kimi-k3`, vindo de `GET /ai/providers/opencode-go/models`); salvar. Reabrir `/bots/[id]` → o seletor de provider está em Opencode Go, o GET do catálogo é refeito na abertura, o seletor de modelo está **habilitado**, lista o catálogo e exibe o modelo salvo; escolher outro modelo do catálogo e salvar **sem trocar de provider** → 200 e o novo modelo persiste após recarregar. Expected: modelo salvo visível, editável e persistido.
 2. **Erro/lista vazia:** reabrir o detalhe com o catálogo falhando (requisição bloqueada no DevTools) ou respondendo `models: []` → o dropdown cai no fallback estático do `providerConfigs`, o modelo salvo continua exibido (incluído nas opções) e o salvar continua habilitado. Expected: formulário utilizável; nenhuma opção some/limpa o modelo salvo.
 3. **Troca de provider com resposta pendente:** com a requisição do catálogo pendente (throttling no DevTools), trocar o provider (ex.: `opencode-go` → `openrouter`) antes da resposta chegar → a resposta antiga é descartada pelo request id e o dropdown passa a mostrar as opções/catálogo do novo provider. Expected: nenhuma opção do provider antigo sobrescreve o novo dropdown.
-4. **Escolha explícita durante a carga (criação e detalhe):** segurar o GET dedicado com throttling e controlar `data.models` com override da resposta. Antes de concluir, selecionar deliberadamente um modelo do fallback diferente do default/valor salvo; botão bloqueado, nenhum POST/PUT. Retomar com catálogo não vazio que **omite** a escolha → o mesmo ID permanece visível, inválido e desabilitado como opção; não há substituição silenciosa nem envio. Escolher um ID do catálogo → botão habilita, payload usa o ID escolhido. Repetir com catálogo que **contém** a escolha → seleção não muda e o envio habilita ao concluir. Repetir o caso de erro/lista vazia para confirmar que a escolha do fallback continua válida ao concluir.
+4. **Escolha explícita durante a carga (detalhe):** segurar o GET dedicado com throttling e controlar `data.models` com override da resposta. Antes de concluir a carga, selecionar deliberadamente um modelo do fallback diferente do salvo/atual; o botão fica bloqueado e nenhum PUT é enviado. Retomar com catálogo não vazio que **omite** a escolha → o mesmo ID permanece visível, inválido e desabilitado como opção, com `aria-invalid`; não há substituição silenciosa nem envio. Escolher um ID do catálogo → botão habilita e o payload do PUT usa o ID escolhido. Repetir com catálogo que **contém** a escolha → a seleção não muda e o salvar habilita ao concluir. Repetir o caso de erro/lista vazia para confirmar que a escolha do fallback continua válida ao concluir.
+5. **Save sem alterações efetivas (B5-2):** abrir um bot `opencode-go` salvo com modelo do catálogo fora do fallback e confirmar que o dropdown dinâmico lista o catálogo completo. Trocar o modelo para outro e voltar ao modelo salvo; clicar em Salvar → o payload de `/bots` fica vazio (nenhum PUT de bot/config é emitido, apenas a invalidação da query), o botão volta a desabilitar e o catálogo dinâmico **continua visível** (não cai no fallback estático), com o modelo salvo selecionado e editável. Repetir com uma alteração real de configuração (ex.: temperatura) no mesmo provider → o catálogo também permanece visível após salvar. Expected: catálogo preservado após save sem troca de provider; nenhuma perda para o fallback.
 
-- [ ] **Step 6: Verificar (typecheck)**
+- [ ] **Step 6: Atualizar índice e commit**
 
-Run (raiz do repo): `npx tsc --noEmit -p web/admin`
-Expected: exit 0, sem diagnósticos.
-Run (raiz do repo): `npm run typecheck --prefix mcp/linktor-mcp-server`
-Expected: exit 0 (`tsc --noEmit`).
-
-- [ ] **Step 7: Commit**
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
-git add web/admin/src/types/index.ts "web/admin/src/app/(dashboard)/bots/page.tsx" "web/admin/src/app/(dashboard)/bots/[id]/page.tsx" mcp/linktor-mcp-server/src/api/types.ts
-git commit -m "Task 5: Admin/MCP - providers dedicados, dropdown dinâmico e paridade de contrato"
+git add "web/admin/src/app/(dashboard)/bots/[id]/page.tsx"
+git commit -m "Task 8: Admin - catalogo dinamico no detalhe do bot e preservacao no save"
 ```
 
-**Critério de pronto:** spec critério 10 — os três aparecem nos dois formulários com dropdown dinâmico + fallback estático; no detalhe o catálogo do provider dedicado ativo é carregado na abertura, o modelo salvo é preservado e editável sem trocar de provider; seleção persiste (payload inalterado); typechecks limpos; verificações manuais do Step 5 sem defeito; sem testes de runtime (spec: fora de escopo).
+**Critério de pronto:** spec critério 10 (detalhe) + R3 + B5-2 — o catálogo do provider dedicado ativo é carregado na abertura, o modelo salvo é preservado e editável sem trocar de provider, a escolha explícita durante a carga é validada antes do envio, o catálogo é preservado em save sem troca de provider; typecheck limpo; roteiro manual do Step 5 (incluindo o caso B5-2) sem defeito.
 
 ---
 
-## Fase 2 — Fluxo de conversa e handlers (Tasks 6–8; serializadas em `service/bot.go`)
+## Fase 2 — Fluxo de conversa e handlers (Tasks 9–13; serializadas nos arquivos compartilhados)
 
-### Task 6: ConversationID em CompletionRequest + call sites
+### Task 9: Service — `ConversationID` em `CompletionRequest` e `processAIMessage`
 
-**Goal:** `service.CompletionRequest` ganha `ConversationID string` (`json:"conversation_id,omitempty"`), preenchido em `processAIMessage` (`conversation.ID`) e `GenerateAIResponseUseCase.Execute` (`input.ConversationID`) (spec §2; critério 2).
+**Goal:** `service.CompletionRequest` ganha `ConversationID string` (`json:"conversation_id,omitempty"`) e `processAIMessage` preenche com `conversation.ID` (spec §2; critério 2).
 
 **Depends on:** [1] (serialização: ambos tocam `internal/application/service/bot.go`)
 
 **Files:**
 - Modify: `internal/application/service/ai_provider.go` (struct `CompletionRequest`, ~linhas 18–26)
 - Modify: `internal/application/service/bot.go` (`processAIMessage`, literal de `CompletionRequest` ~linhas 431–438)
-- Modify: `internal/application/usecase/generate_ai_response.go` (`completionReq` ~linhas 158–163)
 - Test: `internal/application/service/bot_test.go`
-- Test: `internal/application/usecase/generate_ai_response_conversation_test.go` (novo)
 
 **Interfaces:**
-- Consumes: `entity.Conversation.ID` (UUID da conversa); `GenerateAIResponseInput.ConversationID` (existente).
-- Produces: campo `ConversationID string` em `service.CompletionRequest` — Task 10 (adapter Opencode) consome. Providers atuais ignoram (omitempty; nenhum wire change).
+- Consumes: `entity.Conversation.ID` (UUID da conversa).
+- Produces: campo `ConversationID string` em `service.CompletionRequest` — Tasks 10 e 16 consomem. Providers atuais ignoram (omitempty; nenhum wire change).
 
-- [ ] **Step 1: Testes que falham — service**
+- [ ] **Step 1: Testes que falham**
 
 Em `bot_test.go`: estender `mockAIProvider` com `lastReq *CompletionRequest` (preenchido em `Complete`). Corrigir o helper `newTestBotService` (bot_test.go:304–310) para não passar `contextService=nil`: construir um `ConversationContextService` real sobre o mock `newMockConversationContextRepository()` (definido em `conversation_context_test.go`, que responde `AppError` NotFound e implementa `Create`/`Update`/`FindByConversation` — o `MockConversationContextRepository` de `bot_test.go` devolve erro comum e não é reconhecido por `errors.IsNotFound`):
 
@@ -661,24 +835,12 @@ func TestProcessAIMessage_PopulatesConversationID(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Teste que falha — usecase**
+- [ ] **Step 2: Rodar e verificar falha**
 
-Criar `generate_ai_response_conversation_test.go` (package `usecase_test`, padrão de embed de `generate_ai_response_scope_test.go`) com `TestGenerateAIResponseUseCase_Execute_PopulatesConversationID`. O `Execute` percorre: `channelRepo.FindByID` → `conversationRepo.FindByID` → `aiFactory.GetForBot` → `contextService.BuildMessagesForAI` (`ctxRepo.FindByConversation`) → `fake.Complete` → `contextService.AddAssistantMessage` (`ctxRepo.FindByConversation` + `ctxRepo.Update`) → `aiResponseRepo.Create` → `producer.PublishEvent`. Mocks (embed da interface `repository.*` + override só dos métodos chamados no caminho; não implementar métodos não exercitados):
-- `fakeAIProvider`: implementa `service.AIProvider`; `Name() entity.AIProviderOpenAI`, `IsAvailable() true`, `Complete` grava `lastReq` e devolve `&service.CompletionResponse{Content: "ok", Model: req.Model}`; **registrar** em `factory := service.NewAIProviderFactory(); factory.Register(fake)` (sem registro o `GetForBot` falha antes do `Complete`);
-- channel fake: `FindByID` → `&entity.Channel{ID: "ch-1", TenantID: "tenant-1"}`;
-- conversation fake: `FindByID` → `&entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}`;
-- context repo fake: `FindByConversation` → fixture válido `&entity.ConversationContext{ID: "ctx-1", ConversationID: "conv-1", ContextWindow: []entity.ContextMessage{}}` (**nunca** `(nil, nil)` — `conversation_context.go:100–107,233–242` faz `convContext.GetContextMessages()` sem nil-check e entraria em pânico) e `Update` → `nil`;
-- AI response repo fake: `Create` → `nil`;
-- `testutil.NewMockProducer()` (`pkg/testutil`, já implementa `nats.Publisher`).
+Run: `go test ./internal/application/service/ -run TestProcessAIMessage_PopulatesConversationID -v`
+Expected: FAIL na compilação — `mock.lastReq.ConversationID undefined (type *CompletionRequest has no field or method ConversationID)`.
 
-Construir `uc := usecase.NewGenerateAIResponseUseCase(factory, nil, aiRespFake, service.NewConversationContextService(ctxRepoFake, nil), nil, testutil.NewMockProducer(), channelFake, conversationFake)`. Input **completo** (`generate_ai_response.go:83–118` exige TenantID/ChannelID/ConversationID e provider resolvível): `&usecase.GenerateAIResponseInput{MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", Content: "hi", Bot: bot}` com `bot := &entity.Bot{ID: "bot-1", TenantID: "tenant-1", Status: entity.BotStatusActive, Provider: entity.AIProviderOpenAI, Model: "gpt-4", Channels: []string{"ch-1"}}` (`input.Bot` preenchido dispensa `botRepo`, que fica `nil`). Executar e assertar `err == nil`, `out.Response == "ok"`, `fake.lastReq != nil && fake.lastReq.ConversationID == "conv-1"`.
-
-- [ ] **Step 3: Rodar e verificar falha**
-
-Run: `go test ./internal/application/service/ -run TestProcessAIMessage_PopulatesConversationID -v; go test ./internal/application/usecase/ -run PopulatesConversationID -v`
-Expected: FAIL — `unknown field ConversationID` (campo ainda não existe em `CompletionRequest`).
-
-- [ ] **Step 4: Implementar**
+- [ ] **Step 3: Implementar**
 
 `internal/application/service/ai_provider.go`, ao final de `CompletionRequest`:
 
@@ -690,35 +852,88 @@ Expected: FAIL — `unknown field ConversationID` (campo ainda não existe em `C
 ```
 
 `processAIMessage`: adicionar `ConversationID: conversation.ID,` ao literal de `CompletionRequest` (~linha 431).
-`GenerateAIResponseUseCase.Execute`: adicionar `ConversationID: input.ConversationID,` ao `completionReq` (~linha 158).
-`TestBot` e `IntentService` **não preenchem `ConversationID`** (sem conversa → política do adapter; a Task 7 altera o `TestBot` apenas no tratamento de erro).
+`TestBot` e `IntentService` **não preenchem `ConversationID`** (sem conversa → política do adapter; a Task 11 altera o `TestBot` apenas no tratamento de erro).
 
-- [ ] **Step 5: Rodar e verificar**
+- [ ] **Step 4: Rodar e verificar**
 
-Run: `go test ./internal/application/service/ ./internal/application/usecase/`
-Expected: PASS — novos testes verdes; suítes existentes verdes sem alteração de asserção.
+Run: `go test ./internal/application/service/`
+Expected: PASS — novo teste verde; suíte existente verde sem alteração de asserção.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
-git add internal/application/service/ai_provider.go internal/application/service/bot.go internal/application/service/bot_test.go internal/application/usecase/generate_ai_response.go internal/application/usecase/generate_ai_response_conversation_test.go
-git commit -m "Task 6: Service - ConversationID em CompletionRequest e call sites"
+git add internal/application/service/ai_provider.go internal/application/service/bot.go internal/application/service/bot_test.go
+git commit -m "Task 9: Service - ConversationID em CompletionRequest e processAIMessage"
 ```
 
-**Critério de pronto:** spec §2 + critério 2 — conversa preenche `ConversationID` nos dois call sites; sem conversa o campo fica vazio (omitempty); os testes usam contexto real com fixture válido, inputs completos e provider fake registrado, chegando de fato ao `Complete` ambos os call sites.
+**Critério de pronto:** spec §2 + critério 2 (call site service) — `processAIMessage` preenche `ConversationID` com o UUID da conversa; sem conversa o campo fica vazio (omitempty); o teste usa contexto real com fixture válido e chega de fato ao `Complete`.
 
-### Task 7: TestBot — propagar diagnóstico upstream sanitizado
+### Task 10: Usecase — `ConversationID` propagado em `GenerateAIResponseUseCase.Execute`
+
+**Goal:** `GenerateAIResponseUseCase.Execute` preenche `ConversationID: input.ConversationID` no `completionReq` (spec §2; critério 2; B4).
+
+**Depends on:** [9] (campo `CompletionRequest.ConversationID`)
+
+**Files:**
+- Modify: `internal/application/usecase/generate_ai_response.go` (`completionReq` ~linhas 158–163)
+- Test: `internal/application/usecase/generate_ai_response_conversation_test.go` (novo)
+
+**Interfaces:**
+- Consumes: `service.CompletionRequest.ConversationID` (Task 9); `GenerateAIResponseInput.ConversationID` (existente); `github.com/stretchr/testify`, `pkg/testutil`.
+- Produces: propagação de `ConversationID` no caminho `/ai/generate-response`.
+
+- [ ] **Step 1: Teste que falha**
+
+Criar `generate_ai_response_conversation_test.go` (package `usecase_test`, padrão de embed de `generate_ai_response_scope_test.go`) com `TestGenerateAIResponseUseCase_Execute_PopulatesConversationID`. O `Execute` percorre: `channelRepo.FindByID` → `conversationRepo.FindByID` → `aiFactory.GetForBot` → `contextService.BuildMessagesForAI` (`ctxRepo.FindByConversation`) → `fake.Complete` → `contextService.AddAssistantMessage` (`ctxRepo.FindByConversation` + `ctxRepo.Update`) → `aiResponseRepo.Create` → `producer.PublishEvent`. Mocks (embed da interface `repository.*` + override só dos métodos chamados no caminho; não implementar métodos não exercitados):
+
+- `fakeAIProvider`: implementa `service.AIProvider`; `Name() entity.AIProviderOpenAI`, `IsAvailable() true`, `Complete` grava `lastReq` e devolve `&service.CompletionResponse{Content: "ok", Model: req.Model}`; **registrar** em `factory := service.NewAIProviderFactory(); factory.Register(fake)` (sem registro o `GetForBot` falha antes do `Complete`);
+- channel fake: `FindByID` → `&entity.Channel{ID: "ch-1", TenantID: "tenant-1"}`;
+- conversation fake: `FindByID` → `&entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}`;
+- context repo fake: `FindByConversation` → fixture válido `&entity.ConversationContext{ID: "ctx-1", ConversationID: "conv-1", ContextWindow: []entity.ContextMessage{}}` (**nunca** `(nil, nil)` — `conversation_context.go:100–107,233–242` faz `convContext.GetContextMessages()` sem nil-check e entraria em pânico) e `Update` → `nil`;
+- AI response repo fake: `Create` → `nil`;
+- `testutil.NewMockProducer()` (`pkg/testutil`, já implementa `nats.Publisher`).
+
+Construir `uc := usecase.NewGenerateAIResponseUseCase(factory, nil, aiRespFake, service.NewConversationContextService(ctxRepoFake, nil), nil, testutil.NewMockProducer(), channelFake, conversationFake)`. Input **completo** (`generate_ai_response.go:83–118` exige TenantID/ChannelID/ConversationID e provider resolvível): `&usecase.GenerateAIResponseInput{MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", Content: "hi", Bot: bot}` com `bot := &entity.Bot{ID: "bot-1", TenantID: "tenant-1", Status: entity.BotStatusActive, Provider: entity.AIProviderOpenAI, Model: "gpt-4", Channels: []string{"ch-1"}}` (`input.Bot` preenchido dispensa `botRepo`, que fica `nil`). Executar e assertar `err == nil`, `out.Response == "ok"`, `fake.lastReq != nil && fake.lastReq.ConversationID == "conv-1"`.
+
+- [ ] **Step 2: Rodar e verificar falha**
+
+Run: `go test ./internal/application/usecase/ -run PopulatesConversationID -v`
+Expected: FAIL — compila, mas `fake.lastReq.ConversationID` está vazio (`expected conv-1, got ""`), pois o `Execute` ainda não preenche o campo.
+
+- [ ] **Step 3: Implementar**
+
+`GenerateAIResponseUseCase.Execute`: adicionar `ConversationID: input.ConversationID,` ao `completionReq` (~linha 158). Nada mais muda.
+
+- [ ] **Step 4: Rodar e verificar**
+
+Run: `go test ./internal/application/usecase/`
+Expected: PASS — novo teste verde; suíte existente verde sem alteração de asserção.
+
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add internal/application/usecase/generate_ai_response.go internal/application/usecase/generate_ai_response_conversation_test.go
+git commit -m "Task 10: Usecase - ConversationID propagado no GenerateAIResponse"
+```
+
+**Critério de pronto:** spec §2 + critério 2 (call site usecase; B4) — `Execute` chega ao `Complete` com fixtures completos e provider fake registrado; `ConversationID` propagado igual ao input.
+
+### Task 11: TestBot — propagar diagnóstico upstream sanitizado e causa de provider dedicado ausente
 
 **Goal:** duck-typing de ≈8 linhas no `TestBot`: erro com `SanitizedUpstreamDiagnostic() string` → log + mensagem "AI generation failed: <diagnostic>"; ausente → mensagem genérica atual (spec §5, decisão 12; critério 7). Para os três providers dedicados, a mensagem pública do `TestBot` quando `GetForBot` falha inclui a causa clara (spec §1: `AI provider not found/not available: <provider>`), sem mudar os legados (`AI generation failed`/`failed to get AI provider` atuais). Portado conceitualmente do padrão da branch `fix/custom-provider-headers` — **sem cherry-pick**.
 
-**Depends on:** [6] (serialização: ambos tocam `internal/application/service/bot.go`)
+**Depends on:** [1, 2, 9] (constantes de provider; contrato `SanitizedUpstreamDiagnostic`; serialização em `service/bot.go` e `bot_test.go`)
 
 **Files:**
 - Modify: `internal/application/service/bot.go` (ramo de erro do `GetForBot` no `TestBot`, ~linhas 690–694; ramo de erro do `Complete`, ~linhas 710–712; imports)
 - Test: `internal/application/service/bot_test.go`
 
 **Interfaces:**
-- Consumes: nada em compile-time (duck-typing via `interface{ SanitizedUpstreamDiagnostic() string }`); o `*upstreamerr.UpstreamError` da Task 2 satisfaz a interface.
+- Consumes: `entity.AIProviderOpenRouter/OpenCodeGo/OpenCodeZen` (Task 1); duck-typing via `interface{ SanitizedUpstreamDiagnostic() string }` (o `*upstreamerr.UpstreamError` da Task 2 satisfaz a interface).
 - Produces: `TestBot` devolve `errors.Wrap(err, ErrCodeInternal, "AI generation failed: "+diagnostic)` quando o erro upstream tem diagnóstico; para bot dos três dedicados cujo `GetForBot` falha, devolve `errors.Wrap(err, ErrCodeInternal, "failed to get AI provider: "+err.Error())` (causa visível em `RespondError`); providers atuais mantêm comportamento idêntico (nenhum erro atual implementa a interface e a mensagem legada de `GetForBot` não muda).
 
 - [ ] **Step 1: Testes que falham** (em `bot_test.go`)
@@ -732,7 +947,7 @@ func (e *sanitizedDiagnosticError) Error() string                       { return
 func (e *sanitizedDiagnosticError) SanitizedUpstreamDiagnostic() string { return e.diagnostic }
 ```
 
-Estender `mockAIProvider` com `err error` (quando não-nil, `Complete` devolve `nil, m.err`). Quatro testes:
+Estender `mockAIProvider` com `err error` (quando não-nil, `Complete` devolve `nil, m.err`), preservando `lastReq` da Task 9. Quatro testes:
 - `TestBotService_TestBot_PropagatesSanitizedDiagnostic`: `mock.err = &sanitizedDiagnosticError{diagnostic: "API error (402): credits exhausted"}` → `TestBot` devolve erro; `var appErr *apperrors.AppError; errors.As(err, &appErr)`; `appErr.Message` contém `"AI generation failed: API error (402): credits exhausted"`.
 - `TestBotService_TestBot_GenericErrorUnchanged`: `mock.err = errors.New("raw internal details")` → `appErr.Message == "AI generation failed"` (mensagem genérica, sem o diagnóstico).
 - `TestBotService_TestBot_DedicatedProviderUnavailableMessage`: bot `opencode-go` no `botRepo` com `factory` sem o provider registrado → `appErr.Message == "failed to get AI provider: AI provider not found: opencode-go"`; variante com `mockAIProvider{name: entity.AIProviderOpenCodeGo, available: false}` registrado → contém `AI provider not available: opencode-go` (spec §1; `response.go:79–89` devolve `appErr.Message`).
@@ -779,25 +994,27 @@ Ramo de erro do `Complete` no `TestBot` (~linhas 710–712):
 	}
 ```
 
-Imports novos no arquivo: `stderrors "errors"`, `"go.uber.org/zap"`, `"github.com/msgfy/linktor/pkg/logger"`. Nada mais muda (`processAIMessage`/`GenerateAIResponseUseCase` já repassam `err.Error()`, que para os adapters novos já é sanitizado).
+Imports novos no arquivo: `stderrors "errors"`, `"go.uber.org/zap"`, `"github.com/msgfy/linktor/pkg/logger"`. Nada mais muda (`processAIMessage`/`GenerateAIResponseUseCase` já repassam `err.Error()`, que para os adapters novos já é sanitizado/redigido).
 
 - [ ] **Step 4: Rodar e verificar**
 
 Run: `go test ./internal/application/service/`
 Expected: PASS — novos testes verdes; suíte inteira verde.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/application/service/bot.go internal/application/service/bot_test.go
-git commit -m "Task 7: Service - TestBot propaga diagnóstico upstream e causa de provider dedicado ausente"
+git commit -m "Task 11: Service - TestBot propaga diagnóstico upstream e causa de provider dedicado ausente"
 ```
 
 **Critério de pronto:** spec critério 7 (parte TestBot) + spec §1 (mensagem clara de provider ausente nos três dedicados) + decisão 12 — diagnóstico sanitizado visível no teste de bot e no log; providers atuais com comportamento idêntico.
 
-### Task 8: Handlers — allowlist `POST /ai/complete`
+### Task 12: Handlers — allowlist e fail-closed escopado em `modelAllowed`
 
-**Goal:** `allowedProviders` += os três novos; fail-closed de catálogo vazio **escopado aos três dedicados** em `modelAllowed` (Ollama mantém o escape hatch de lista vazia — critério 9); guardas existentes (modelo ∈ `Models()`, teto 4096) mantidos (spec §6; critério 8).
+**Goal:** `allowedProviders` += os três novos; fail-closed de catálogo vazio **escopado aos três dedicados** em `modelAllowed` (Ollama mantém o escape hatch de lista vazia — critério 9); guardas existentes (modelo ∈ `Models()`, teto 4096) mantidos (spec §6; critério 8; B1 da rodada anterior).
 
 **Depends on:** [1]
 
@@ -817,12 +1034,13 @@ git commit -m "Task 7: Service - TestBot propaga diagnóstico upstream e causa d
   - modelo desconhecido: mesmo catálogo, `Model: "m-desconhecido"` → 400 com `Model not allowed`;
   - catálogo vazio: `fakeAIProvider{name: p, models: []string{}}`, `Model: "m-1"` → 400 com `Model not allowed` (fail-closed para os três; hoje `modelAllowed` devolve `true` com lista vazia — escape hatch legado).
 - `TestComplete_OllamaEmptyCatalogStillAllowed` (regressão, critério 9): `fakeAIProvider{name: entity.AIProviderOllama, models: []string{}}`, `doComplete` com `{Provider: "ollama", Model: "llama3", ...}` → 200 e `lastReq.Model == "llama3"` (escape hatch de lista vazia preservado para o provider legado).
-- `TestGetModels_RespondsForDedicatedProvider` (pin da seção Testes da spec — `GetModels` **não** muda de código): tabela sobre os três dedicados; registra `fakeAIProvider{name: p, models: []string{"m-1"}}`; contexto gin com a param `provider` (`gin.CreateTestContext` + `c.Params = gin.Params{{Key: "provider", Value: string(p)}}`); `h.GetModels(c)` → 200 e o corpo traz os `models` do fake.
+
+(O pin de `GetModels` fica na Task 13.)
 
 - [ ] **Step 2: Rodar e verificar falha**
 
-Run: `go test ./internal/api/handlers/ -run "AllowedProviders|Complete_|GetModels" -v`
-Expected: FAIL — allowlist rejeita os novos (`Provider not allowed: ...`); os cenários de catálogo vazio falham (`modelAllowed` ainda devolve `true` com lista vazia) e os de modelo válido/desconhecido falham na allowlist. `TestComplete_OllamaEmptyCatalogStillAllowed` e `TestGetModels_RespondsForDedicatedProvider` já passam — são pins de comportamento existente (regressão), entram junto com os demais.
+Run: `go test ./internal/api/handlers/ -run "AllowedProviders|Complete_" -v`
+Expected: FAIL — allowlist rejeita os novos (`Provider not allowed: ...`); os cenários de catálogo vazio falham (`modelAllowed` ainda devolve `true` com lista vazia) e os de modelo válido/desconhecido falham na allowlist. `TestComplete_OllamaEmptyCatalogStillAllowed` já passa — é pin de comportamento existente (regressão), entra junto com os demais.
 
 - [ ] **Step 3: Implementar**
 
@@ -847,32 +1065,67 @@ Manter `return true` para os demais providers: o escape hatch de lista vazia é 
 Run: `go test ./internal/api/handlers/`
 Expected: PASS — matriz dos três dedicados (válido/desconhecido/catálogo vazio) e regressão Ollama verdes; `TestComplete_CapsMaxTokens`, `TestComplete_RejectsDisallowedProvider`, `TestComplete_RejectsUnknownModel`, `TestComplete_AllowsValidRequest` inalterados.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/api/handlers/ai.go internal/api/handlers/ai_test.go
-git commit -m "Task 8: Handlers - allowlist /ai/complete com os três provedores dedicados"
+git commit -m "Task 12: Handlers - allowlist /ai/complete com os três provedores dedicados e fail-closed"
 ```
 
-**Critério de pronto:** spec critério 8 — `/ai/complete` aceita os três com modelo válido, rejeita fora do catálogo **e com catálogo vazio (fail-closed escopado aos três dedicados)**; `GetModels` responde para os novos (teste de pin, sem mudança de código); Ollama/legado com lista vazia seguem aceitando modelos (regressão inalterada, critério 9).
+**Critério de pronto:** spec critério 8 — `/ai/complete` aceita os três com modelo válido, rejeita fora do catálogo **e com catálogo vazio (fail-closed escopado aos três dedicados)**; Ollama/legado com lista vazia seguem aceitando modelos (regressão inalterada, critério 9).
+
+### Task 13: Handlers — pin de `GetModels` para os três dedicados
+
+**Goal:** fixar o contrato existente de `GET /ai/providers/:provider/models` para os três providers dedicados (seção Testes da spec), sem alterar código de produção.
+
+**Depends on:** [12] (mesmo arquivo de teste)
+
+**Files:**
+- Test: `internal/api/handlers/ai_test.go`
+
+**Interfaces:**
+- Consumes: `AIHandler.GetModels` existente; `fakeAIProvider`/`newAITestHandler` existentes; `entity.AIProviderOpenRouter/OpenCodeGo/OpenCodeZen` (Task 1).
+- Produces: pin de regressão (nenhuma mudança de produção).
+
+- [ ] **Step 1: Adicionar o teste de pin** (em `ai_test.go`)
+
+- `TestGetModels_RespondsForDedicatedProvider`: tabela sobre os três dedicados; registra `fakeAIProvider{name: p, models: []string{"m-1"}}` via `newAITestHandler`; contexto gin com a param `provider` (`gin.SetMode(gin.TestMode)`, `w := httptest.NewRecorder()`, `c, _ := gin.CreateTestContext(w)`, `c.Params = gin.Params{{Key: "provider", Value: string(p)}}`); chamar `h.GetModels(c)` → 200 e o corpo JSON traz `models` igual a `[]string{"m-1"}` (formato `{success, data: {provider, models}}`).
+
+- [ ] **Step 2: Rodar e verificar**
+
+Run: `go test ./internal/api/handlers/ -run TestGetModels_RespondsForDedicatedProvider -v`
+Expected: PASS — pin de comportamento existente (o handler não muda); sem falha inicial porque não há implementação nova.
+
+- [ ] **Step 3: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add internal/api/handlers/ai_test.go
+git commit -m "Task 13: Handlers - pin de GetModels para os provedores dedicados"
+```
+
+**Critério de pronto:** `GetModels` respondendo para os três dedicados fica pinado em teste (spec seção Testes); nenhum arquivo de produção alterado.
 
 ---
 
-## Fase 3 — Adapters (Tasks 9–10; paralelas entre si)
+## Fase 3 — Adapters (Tasks 14–16; 14 independente de 15/16; 16 depende de 15)
 
-### Task 9: Adapter `internal/adapters/ai/openrouter`
+### Task 14: Adapter `internal/adapters/ai/openrouter`
 
-**Goal:** provider OpenRouter reutilizando `openai.Client`, com headers de atribuição via `ExtraHeaders`, catálogo dinâmico, Complete/Embed/ClassifyIntent/AnalyzeSentiment espelhando o adapter OpenAI e erros embrulhados em erro sanitizado (spec §3; critérios 5, 6, 7).
+**Goal:** provider OpenRouter reutilizando `openai.Client`, com chave efetiva normalizada para envio/redação (B5-1), headers de atribuição via `ExtraHeaders`, catálogo dinâmico, Complete/Embed/ClassifyIntent/AnalyzeSentiment espelhando o adapter OpenAI e erros embrulhados em erro sanitizado (spec §3; critérios 5, 6, 7).
 
-**Depends on:** [1, 2, 3, 4]
+**Depends on:** [1, 2, 3, 4, 5]
 
 **Files:**
 - Create: `internal/adapters/ai/openrouter/provider.go`
 - Test: `internal/adapters/ai/openrouter/provider_test.go`
 
 **Interfaces:**
-- Consumes: `entity.AIProviderOpenRouter` (Task 1); `upstreamerr.Wrap` e `upstreamerr.MaxErrorBodyBytes` (Task 2); `openai.ClientConfig.ExtraHeaders` e `ErrorBodyReadLimit` (Task 3); `modelcatalog.NewCatalog(modelsURL, userAgent)` (Task 4 — aqui `userAgent` vazio: sem exigência de UA próprio no OpenRouter); `service.CompletionRequest` etc.; `openai.Provider` como espelho de Complete/Embed/ClassifyIntent/AnalyzeSentiment (`internal/adapters/ai/openai/provider.go:84-322`).
-- Produces (Task 11 consome):
+- Consumes: `entity.AIProviderOpenRouter` (Task 1); `upstreamerr.Wrap` e `upstreamerr.MaxErrorBodyBytes` (Task 2); `openai.ClientConfig.ExtraHeaders` (Task 3) e `ErrorBodyReadLimit` (Task 4); `modelcatalog.NewCatalog(modelsURL, userAgent)` (Task 5 — aqui `userAgent` vazio: sem exigência de UA próprio no OpenRouter); `egress.NormalizeAPIKey` (existente; `internal/egress/policy.go:86`); `service.CompletionRequest` etc.; `openai.Provider` como espelho de Complete/Embed/ClassifyIntent/AnalyzeSentiment (`internal/adapters/ai/openai/provider.go:84-322`).
+- Produces (Task 17 consome):
 
 ```go
 // ProviderConfig holds configuration for the OpenRouter provider.
@@ -894,13 +1147,14 @@ func NewProvider(config *ProviderConfig) *Provider // Name() == entity.AIProvide
 
 - [ ] **Step 1: Testes que falham** (`provider_test.go`, httptest com `baseURL: srv.URL`; servidor captura headers e corpo; rotas `/chat/completions`, `/embeddings`, `/models`)
 
-- `TestNewProvider_Defaults`: sem `DefaultModel` → `DefaultModel() == "openai/gpt-4o-mini"`; `Name() == entity.AIProviderOpenRouter`; `IsAvailable()` true com key, false sem.
+- `TestNewProvider_Defaults`: sem `DefaultModel` → `DefaultModel() == "openai/gpt-4o-mini"`; `Name() == entity.AIProviderOpenRouter`; `IsAvailable()` true com key, false sem; `APIKey` só com espaços/tabs (`"sk \t "`) → `IsAvailable()` false (chave efetiva vazia — B5-1).
 - `TestOpenRouterProvider_AttributionHeadersWhenConfigured`: `SiteURL`/`AppTitle` preenchidos → request de Complete carrega `HTTP-Referer`/`X-Title`.
 - `TestOpenRouterProvider_AttributionHeadersAbsentWhenNotSet`: ambos vazios → headers ausentes (e `ExtraHeaders` nil no client).
+- `TestOpenRouterProvider_RedactsEchoedEffectiveKey` (B5-1): `ProviderConfig{APIKey: "sk-or-secret \t ", baseURL: srv.URL}`; o handler captura `r.Header.Get("Authorization")` e responde 401 ecoando a chave recebida no corpo (ex.: `{"error":{"code":401,"message":"bad key sk-or-secret"}}`, montado a partir do header recebido sem o prefixo `Bearer`); exigir que o header recebido seja `Bearer sk-or-secret` (valor efetivo sem o whitespace final) e que o erro de `Complete` satisfaça `errors.As` para `*upstreamerr.UpstreamError`, com diagnóstico contendo `API error (401)` e `[redacted]` e **sem** conter `sk-or-secret`.
 - `TestOpenRouterProvider_Complete_MapsResponseAndDefaults`: `req` sem model/max_tokens/temperature → corpo enviado tem model=default, `max_tokens: 1024`, `temperature: 0.7`, system prompt como primeira mensagem; resposta mapeada (content/model/usage/finish_reason).
 - `TestOpenRouterProvider_Complete_SanitizesUpstreamError`: servidor 402 com corpo `{"error":{"code":402,"message":"credits exhausted for key sk-or-secret"}}` → erro de `Complete` satisfaz `errors.As` para `interface{ SanitizedUpstreamDiagnostic() string }`; diagnóstico contém `API error (402)` e `[redacted]`, não contém `sk-or-secret`.
 - `TestOpenRouterProvider_InterruptedBodyKeepsStatusAndRedacts` (chat e embedding, `SiteURL`/`AppTitle` vazios): servidor responde não-200 (402/401) com `Content-Length` maior que o trecho parcial escrito, que contém a key e é menor que o limite → erro satisfaz `errors.As` para o diagnóstico; contém `API error (<status>)`, `[redacted]` e o trecho parcial sanitizado, e **não** contém a key. Prova o opt-in sem atribuição e `Wrap` recuperando status/corpo parcial.
-- `TestOpenRouterProvider_OversizedBodyKeepsStatusAndRedacts`: servidor devolve 429 e corpo texto maior que `upstreamerr.MaxErrorBodyBytes`, com a key perto do início → erro tipado com status 429, `[redacted]`, sem a key e `utf8.RuneCountInString(err.Body) == upstreamerr.MaxDiagnosticRunes` (`errors.As` para `*upstreamerr.UpstreamError`). A Task 3 verifica a quantidade de bytes efetivamente lidos.
+- `TestOpenRouterProvider_OversizedBodyKeepsStatusAndRedacts`: servidor devolve 429 e corpo texto maior que `upstreamerr.MaxErrorBodyBytes`, com a key perto do início → erro tipado com status 429, `[redacted]`, sem a key e `utf8.RuneCountInString(err.Body) == upstreamerr.MaxDiagnosticRunes` (`errors.As` para `*upstreamerr.UpstreamError`). A Task 4 verifica a quantidade de bytes efetivamente lidos.
 - `TestOpenRouterProvider_ModelsFromCatalog`: `/models` devolve `{"data":[{"id":"openai/gpt-4o-mini"},{"id":"deepseek/deepseek-v4.1-flash-1214"}]}` → `Models()` == os dois ids (fetch no registro bem-sucedido).
 - `TestOpenRouterProvider_CatalogFailureKeepsProviderUsable`: `/models` → 500 → construção não panic; `Models()` vazio; `IsAvailable()` true.
 - `TestOpenRouterProvider_Embed_Delegates`: `/embeddings` 200 → embedding mapeado; 401 com key no corpo → erro sanitizado (`errors.As`).
@@ -914,10 +1168,10 @@ Expected: FAIL — package indefinido.
 
 - [ ] **Step 3: Implementar** `provider.go` (~200 linhas)
 
-- `NewProvider`: base = `config.baseURL` ou `defaultBaseURL`; `extraHeaders := map[string]string{}` com `HTTP-Referer`/`X-Title` só quando os campos vierem preenchidos (passar **nil** quando o mapa ficar vazio); passar `APIKey`, `BaseURL`, `Timeout`, `ExtraHeaders` e **sempre** `ErrorBodyReadLimit: upstreamerr.MaxErrorBodyBytes` a `openai.NewClient`; `catalog := modelcatalog.NewCatalog(base + "/models", "")` + `Refresh(context.Background())` best-effort com `logger.Warn` quando falhar; guardar `apiKey` (para redação no `Wrap`).
+- `NewProvider`: base = `config.baseURL` ou `defaultBaseURL`; **`apiKey := egress.NormalizeAPIKey(config.APIKey)`** (chave efetiva — B5-1; trim de espaços/tabs finais; o legado `openai.Client` não é alterado); `extraHeaders := map[string]string{}` com `HTTP-Referer`/`X-Title` só quando os campos vierem preenchidos (passar **nil** quando o mapa ficar vazio); passar `APIKey: apiKey`, `BaseURL`, `Timeout`, `ExtraHeaders` e **sempre** `ErrorBodyReadLimit: upstreamerr.MaxErrorBodyBytes` a `openai.NewClient`; `catalog := modelcatalog.NewCatalog(base + "/models", "")` + `Refresh(context.Background())` best-effort com `logger.Warn` quando falhar; guardar `apiKey` (já normalizada, para redação no `Wrap`).
 - `Name`/`Models` (catalog)/`DefaultModel`/`IsAvailable` (`client.IsConfigured()`).
-- `Complete`: espelhar `openai.Provider.Complete` (`provider.go:84-153`) — mensagens, system prompt, defaults (max_tokens 1024, temperature 0.7, model fallback); erro do client → `fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err, p.apiKey))` (o `Wrap` extrai o status do prefixo `API error (<status>):` e o cliente da Task 3 preserva status + corpo parcial mesmo com leitura interrompida); sem choices → `fmt.Errorf("no choices in OpenRouter response")` (erro plain — cobre mid-generation HTTP 200 da spec).
-- `Embed`: espelhar `openai.Provider.Embed` delegando `req.Model` **sem default** (decisão 11); erros → `upstreamerr.Wrap`.
+- `Complete`: espelhar `openai.Provider.Complete` (`provider.go:84-153`) — mensagens, system prompt, defaults (max_tokens 1024, temperature 0.7, model fallback); erro do client → `fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err, p.apiKey))` (o `Wrap` extrai o status do prefixo `API error (<status>):`, normaliza a key novamente por defesa e o cliente da Task 4 preserva status + corpo parcial mesmo com leitura interrompida); sem choices → `fmt.Errorf("no choices in OpenRouter response")` (erro plain — cobre mid-generation HTTP 200 da spec).
+- `Embed`: espelhar `openai.Provider.Embed` delegando `req.Model` **sem default** (decisão 11); erros → `upstreamerr.Wrap(err, p.apiKey)`.
 - `ClassifyIntent`/`AnalyzeSentiment`: espelhar `openai.Provider` (`provider.go:184-322`) — mesmos prompts, `response_format: json_object`, max_tokens 256/128, temperature 0.3, fallbacks de parsing; erros → `upstreamerr.Wrap`. (Duplicação aceita — decisão 11 da spec.)
 
 - [ ] **Step 4: Rodar e verificar**
@@ -925,38 +1179,111 @@ Expected: FAIL — package indefinido.
 Run: `go test ./internal/adapters/ai/openrouter/ -v`
 Expected: PASS — todos os testes acima.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add internal/adapters/ai/openrouter/
-git commit -m "Task 9: Adapters - provedor OpenRouter com atribuição, catálogo e diagnóstico sanitizado"
+git commit -m "Task 14: Adapters - provedor OpenRouter com atribuição, catálogo e diagnóstico sanitizado"
 ```
 
-**Critério de pronto:** critérios 5, 6, 7 da spec (recortes OpenRouter) — attribution headers presentes/ausentes conforme env; catálogo via httptest; erro upstream sanitizado (status + corpo, inclusive parcial/interrompido, + redação).
+**Critério de pronto:** critérios 5, 6, 7 da spec (recortes OpenRouter) + B5-1 — attribution headers presentes/ausentes conforme env; catálogo via httptest; erro upstream sanitizado (status + corpo, inclusive parcial/interrompido, + redação da chave efetiva ecoada).
 
-### Task 10: Adapter `internal/adapters/ai/opencode` (Go + Zen)
+### Task 15: Adapter `internal/adapters/ai/opencode` — client HTTP dedicado
 
-**Goal:** client dedicado (~180 linhas) com sessão por request (`x-opencode-session`), UA `linktor/1.0` (chat e GET público do catálogo), timeout de chat configurável com default 60s, envelope de erro próprio com tipo retido e erro tipado sanitizado (leitura best-effort); dois providers (`opencode-go` sessão obrigatória/sintética, `opencode-zen` sessão opcional); `Embed` = erro explícito; catálogo dinâmico (spec §4; critérios 2, 3, 4, 6, 7).
+**Goal:** client dedicado do Opencode (`client.go`): `POST {base}/chat/completions` com sessão `x-opencode-session`, UA `linktor/1.0`, `Authorization` com chave efetiva normalizada (B5-1), timeout configurável com default 60s, sem rate limiter, envelope de erro próprio com tipo retido, leitura não-200 limitada a 8 KiB e best-effort, diagnóstico sanitizado com redação da chave efetiva (spec §4; critérios 3, 7).
 
-**Depends on:** [1, 2, 4, 6]
+**Depends on:** [2]
 
 **Files:**
 - Create: `internal/adapters/ai/opencode/client.go`
-- Create: `internal/adapters/ai/opencode/provider.go`
 - Test: `internal/adapters/ai/opencode/client_test.go`
+
+**Interfaces:**
+- Consumes: `upstreamerr.New`, `upstreamerr.MaxErrorBodyBytes` (Task 2); `egress.NormalizeAPIKey` (existente); biblioteca padrão (`net/http`, `encoding/json`, `io`, `time`, `context`, `fmt`).
+- Produces (Task 16 consome; mesmo package):
+
+```go
+const (
+	userAgent      = "linktor/1.0"
+	defaultTimeout = 60 * time.Second
+)
+
+// newClient returns a dedicated Opencode HTTP client. apiKey is normalized
+// with egress.NormalizeAPIKey (trim trailing spaces/tabs) so the effective
+// Authorization value is used both on the wire and for diagnostic redaction.
+// timeout <= 0 uses defaultTimeout.
+func newClient(baseURL, apiKey string, timeout time.Duration) *client
+
+// chat posts to {baseURL}/chat/completions with Content-Type, Authorization:
+// Bearer <effective key>, User-Agent linktor/1.0, and x-opencode-session only
+// when sessionID is non-empty. Non-200 responses are read up to
+// upstreamerr.MaxErrorBodyBytes (best-effort) and returned as a sanitized
+// *upstreamerr.UpstreamError retaining the envelope error.type when present.
+func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (*chatResponse, error)
+```
+
+`client.go` (não exportado): `client` com `httpClient` (timeout de `timeout`; `<= 0` → `defaultTimeout` 60s), `baseURL`, `apiKey` (já normalizada); tipos mínimos do subconjunto OpenAI-compatible usado (`chatMessage`, `chatRequest` com `response_format`, `chatResponse`/`chatChoice`/`chatUsage`). Sem rate limiter nem `GET /models` no client (decisão 6 — catálogo no `modelcatalog`).
+
+Comportamento detalhado:
+- `newClient`: `apiKey = egress.NormalizeAPIKey(apiKey)`; guarda o valor efetivo.
+- `chat`: monta `POST {base}/chat/completions` com `Content-Type: application/json`, `Authorization: Bearer <apiKey efetiva>`, `User-Agent: linktor/1.0`; `x-opencode-session: <sessionID>` **somente quando `sessionID != ""`**.
+- Após `defer resp.Body.Close()`, verificar o status antes de ler. Em não-200, `raw, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamerr.MaxErrorBodyBytes))`; tentar o parse do envelope `{"type":"error","error":{"type":"<Tipo>","message":"..."}}` apenas sobre `raw`. Diagnóstico = `"<Tipo>: <mensagem>"` quando `error.type` não vazio, só `error.message` quando apenas a mensagem existe, senão os bytes brutos capturados (incluindo prefixo em corpo interrompido/maior que o teto). Sempre devolver `upstreamerr.New(resp.StatusCode, body, c.apiKey)` (redação antes do truncamento de saída; `upstreamerr.New` normaliza a key novamente por defesa).
+- Só no 200, usar `io.ReadAll(resp.Body)` sem teto do diagnóstico; erro de leitura → `fmt.Errorf("read response: %w", err)`, senão parse JSON.
+
+- [ ] **Step 1: Testes que falham — client** (`client_test.go`, httptest)
+
+- `TestClient_Chat_SendsAuthUAAndSession`: headers `Authorization: Bearer sk-oc-test`, `User-Agent: linktor/1.0`; com `sessionID: "conv-1"` → `x-opencode-session: conv-1`; com `""` → header ausente.
+- `TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho` (B5-1): `newClient(srv.URL, "sk-oc-secret \t ", 0)`; o handler captura `r.Header.Get("Authorization")` e responde 401 cujo envelope ecoa a chave recebida (ex.: `{"type":"error","error":{"type":"AuthError","message":"invalid key sk-oc-secret"}}`, montada a partir do header recebido sem `Bearer`); exigir que o header recebido seja `Bearer sk-oc-secret` (chave efetiva sem whitespace final) e que o erro de `chat` contenha `API error (401)`, `AuthError`, `[redacted]` e **não** contenha `sk-oc-secret`.
+- `TestClient_Chat_ParsesErrorEnvelope`: tabela 403 `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}` e 400 `{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}` → erro satisfaz `errors.As` para `interface{ SanitizedUpstreamDiagnostic() string }`; diagnóstico contém `API error (403)`/`API error (400)`, o **tipo** (`EntitlementError`/`MissingSessionID`) e a mensagem do envelope.
+- `TestClient_Chat_RedactsKeyInErrorBody`: corpo/mensagem do envelope com a key → diagnóstico contém `[redacted]`, não contém a key.
+- `TestClient_Chat_FallsBackToRawBody`: 500 com corpo não-JSON → diagnóstico contém o corpo bruto (truncado).
+- `TestClient_Chat_InterruptedBodyKeepsStatusAndRedacts`: servidor responde 403 anunciando `Content-Length` maior que o corpo parcial escrito (conexão encerrada no meio), com a key no trecho parcial → diagnóstico contém `API error (403)`, `[redacted]` e o trecho parcial, e não contém a key (leitura best-effort).
+- `TestClient_Chat_OversizedBodyLimitsReadAndRedacts`: `httptest` responde 429 com texto maior que `upstreamerr.MaxErrorBodyBytes`, com a key no início. Envolver `resp.Body` no transporte do teste para contar os bytes devolvidos por `Read` (mesma técnica da Task 4); exigir exatamente `MaxErrorBodyBytes` lidos, `errors.As` para `*upstreamerr.UpstreamError` com `StatusCode == 429`, corpo com `[redacted]`, sem a key e com `MaxDiagnosticRunes` runas.
+- `TestClient_TimeoutDefaultAndConfigurable`: `newClient(srv.URL, "sk", 0).httpClient.Timeout == 60*time.Second`; `newClient(srv.URL, "sk", 20*time.Millisecond)` contra httptest cujo handler de `/chat/completions` dorme (ex.: 100ms) → `chat` devolve erro de timeout.
+
+- [ ] **Step 2: Rodar e verificar falha**
+
+Run: `go test ./internal/adapters/ai/opencode/ -v`
+Expected: FAIL — package indefinido.
+
+- [ ] **Step 3: Implementar** `client.go` (~180 linhas) conforme as interfaces acima.
+
+- [ ] **Step 4: Rodar e verificar**
+
+Run: `go test ./internal/adapters/ai/opencode/ -v`
+Expected: PASS — todos os testes de `client_test.go`.
+
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add internal/adapters/ai/opencode/client.go internal/adapters/ai/opencode/client_test.go
+git commit -m "Task 15: Adapters - client dedicado do Opencode com sessao, UA, timeout e diagnostico"
+```
+
+**Critério de pronto:** spec §4 (client; critérios 7) + B5-1 — headers de auth/UA/sessão; chave efetiva normalizada para envio e redação (eco da chave em teste); envelope com tipo retido; leitura não-200 limitada e best-effort; timeout default/configurável; sem credenciais em erro após sanitização.
+
+### Task 16: Adapter `internal/adapters/ai/opencode` — providers Go e Zen
+
+**Goal:** dois providers (`opencode-go` sessão obrigatória/sintética, `opencode-zen` sessão opcional) sobre o client da Task 15; catálogo dinâmico com UA `linktor/1.0` no GET público e sem credenciais; Complete/ClassifyIntent/AnalyzeSentiment espelhando OpenAI com política de sessão; `Embed` = erro explícito (spec §4; critérios 2, 3, 4, 6, 7; B5-1).
+
+**Depends on:** [1, 5, 9, 15]
+
+**Files:**
+- Create: `internal/adapters/ai/opencode/provider.go`
 - Test: `internal/adapters/ai/opencode/provider_test.go`
 
 **Interfaces:**
-- Consumes: `entity.AIProviderOpenCodeGo/OpenCodeZen` (Task 1); `upstreamerr.New` e `upstreamerr.MaxErrorBodyBytes` (Task 2); `modelcatalog.NewCatalog(modelsURL, userAgent)` (Task 4 — aqui `userAgent = userAgent`); `service.CompletionRequest.ConversationID` (Task 6); `github.com/google/uuid` (go.mod); `openai.Provider` como espelho de Complete/ClassifyIntent/AnalyzeSentiment.
-- Produces (Task 11 consome):
+- Consumes: `entity.AIProviderOpenCodeGo/OpenCodeZen` (Task 1); `modelcatalog.NewCatalog(modelsURL, userAgent)` (Task 5 — aqui `userAgent = userAgent`); `service.CompletionRequest.ConversationID` (Task 9); `newClient`/`chat`/`defaultTimeout`/`userAgent` (Task 15); `egress.NormalizeAPIKey` (existente); `github.com/google/uuid` (go.mod); `openai.Provider` como espelho de Complete/ClassifyIntent/AnalyzeSentiment.
+- Produces (Task 17 consome):
 
 ```go
 const (
 	goBaseURL  = "https://opencode.ai/zen/go/v1"
 	zenBaseURL = "https://opencode.ai/zen/v1"
-	userAgent  = "linktor/1.0"
-
-	defaultTimeout = 60 * time.Second
 
 	goDefaultModel  = "deepseek-v4.1-flash"      // overridden by OPENCODE_GO_DEFAULT_MODEL
 	zenDefaultModel = "deepseek-v4.1-flash-free" // overridden by OPENCODE_ZEN_DEFAULT_MODEL
@@ -982,11 +1309,7 @@ func NewGoProvider(config *ProviderConfig) *Provider
 func NewZenProvider(config *ProviderConfig) *Provider
 ```
 
-`client.go` (não exportado): `client` com `httpClient` (timeout de `config.Timeout`; `0` → `defaultTimeout` 60s), `baseURL`, `apiKey`; tipos mínimos do subconjunto OpenAI-compatible usado (`chatMessage`, `chatRequest` com `response_format`, `chatResponse`/`chatChoice`/`chatUsage`); `newClient(baseURL, apiKey string, timeout time.Duration) *client`; `(*client).chat(ctx, req *chatRequest, sessionID string) (*chatResponse, error)` — `POST {base}/chat/completions`, headers `Content-Type`, `Authorization: Bearer <key>`, `User-Agent: linktor/1.0` e `x-opencode-session: <sessionID>` **somente quando não vazio**. Sem rate limiter nem `GET /models` no client (decisão 6 — catálogo no `modelcatalog`).
-
-Após `defer resp.Body.Close()`, verificar o status antes de ler. Em não-200, `raw, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamerr.MaxErrorBodyBytes))`; tentar o parse do envelope `{"type":"error","error":{"type":"<Tipo>","message":"..."}}` apenas sobre `raw`. Diagnóstico = `"<Tipo>: <mensagem>"` quando `error.type` não vazio, só `error.message` quando apenas a mensagem existe, senão os bytes brutos capturados (incluindo prefixo em corpo interrompido/maior que o teto). Sempre devolver `upstreamerr.New(resp.StatusCode, body, c.apiKey)` (redação antes do truncamento de saída). Só no 200, usar `io.ReadAll(resp.Body)` sem teto do diagnóstico; erro de leitura → `fmt.Errorf("read response: %w", err)`, senão parse JSON.
-
-`provider.go`: `Provider` com `client`, `providerType`, `requireSession`, `defaultModel`, `catalog`, `apiKey`; política de sessão:
+`Provider` com `client`, `providerType`, `requireSession`, `defaultModel`, `catalog`, `apiKey` (chave efetiva normalizada).
 
 ```go
 // sessionFor resolves the x-opencode-session value: the conversation id when
@@ -995,19 +1318,7 @@ Após `defer resp.Body.Close()`, verificar o status antes de ler. Em não-200, `
 func (p *Provider) sessionFor(conversationID string) string
 ```
 
-`Complete` espelha `openai.Provider.Complete` (defaults 1024/0.7, system prompt, mapeamento de resposta) e passa `p.sessionFor(req.ConversationID)`; erros → `fmt.Errorf("%s completion failed: %w", p.providerType, err)` (o `*upstreamerr.UpstreamError` já vem do client). `ClassifyIntent`/`AnalyzeSentiment` espelham o adapter OpenAI (mesmos prompts/JSON/fallbacks) passando `p.sessionFor("")`. `Embed` → `fmt.Errorf("%s: embeddings are not supported", p.providerType)`. `Models()`/`DefaultModel()`/`Name()`/`IsAvailable()` como nos adapters existentes; construção: `newClient(base, config.APIKey, config.Timeout)`, `catalog := modelcatalog.NewCatalog(base+"/models", userAgent)` (GET público com `User-Agent: linktor/1.0` e **sem** credenciais) + `Refresh` best-effort do catálogo + warn.
-
-- [ ] **Step 1: Testes que falham — client** (`client_test.go`, httptest)
-
-- `TestClient_Chat_SendsAuthUAAndSession`: headers `Authorization: Bearer sk-oc-test`, `User-Agent: linktor/1.0`; com `sessionID: "conv-1"` → `x-opencode-session: conv-1`; com `""` → header ausente.
-- `TestClient_Chat_ParsesErrorEnvelope`: tabela 403 `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}` e 400 `{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}` → erro satisfaz `errors.As` para `interface{ SanitizedUpstreamDiagnostic() string }`; diagnóstico contém `API error (403)`/`API error (400)`, o **tipo** (`EntitlementError`/`MissingSessionID`) e a mensagem do envelope.
-- `TestClient_Chat_RedactsKeyInErrorBody`: corpo/mensagem do envelope com a key → diagnóstico contém `[redacted]`, não contém a key.
-- `TestClient_Chat_FallsBackToRawBody`: 500 com corpo não-JSON → diagnóstico contém o corpo bruto (truncado).
-- `TestClient_Chat_InterruptedBodyKeepsStatusAndRedacts`: servidor responde 403 anunciando `Content-Length` maior que o corpo parcial escrito (conexão encerrada no meio), com a key no trecho parcial → diagnóstico contém `API error (403)`, `[redacted]` e o trecho parcial, e não contém a key (leitura best-effort).
-- `TestClient_Chat_OversizedBodyLimitsReadAndRedacts`: `httptest` responde 429 com texto maior que `upstreamerr.MaxErrorBodyBytes`, com a key no início. Envolver `resp.Body` no transporte do teste para contar os bytes devolvidos por `Read` (mesma técnica da Task 3); exigir exatamente `MaxErrorBodyBytes` lidos, `errors.As` para `*upstreamerr.UpstreamError` com `StatusCode == 429`, corpo com `[redacted]`, sem a key e com `MaxDiagnosticRunes` runas.
-- `TestClient_TimeoutDefaultAndConfigurable`: `newClient(srv.URL, "sk", 0).httpClient.Timeout == 60*time.Second`; `newClient(srv.URL, "sk", 20*time.Millisecond)` contra httptest cujo handler de `/chat/completions` dorme (ex.: 100ms) → `chat` devolve erro de timeout.
-
-- [ ] **Step 2: Testes que falham — provider** (`provider_test.go`, httptest via `baseURL`)
+- [ ] **Step 1: Testes que falham — provider** (`provider_test.go`, httptest via `baseURL`)
 
 - `TestVariantBaseURLs`: `goBaseURL == "https://opencode.ai/zen/go/v1"` e `zenBaseURL == "https://opencode.ai/zen/v1"` (pinam os valores da spec).
 - `TestGoProvider_SessionPolicy`: `ConversationID: "conv-1"` em duas chamadas → header `conv-1` nas duas; `ConversationID: ""` → header presente e parseável por `uuid.Parse`, **diferente** entre duas chamadas (UUID por request).
@@ -1016,41 +1327,44 @@ func (p *Provider) sessionFor(conversationID string) string
 - `TestOpencodeProvider_Complete_MapsResponseAndDefaults`: defaults/mapeamento como no OpenAI.
 - `TestOpencodeProvider_ClassifyIntent_AnalyzeSentiment`: JSON parseado + fallbacks (espelho OpenAI).
 - `TestOpencodeProvider_Embed_NotSupported`: erro contém `embeddings are not supported` (cada variante).
-- `TestOpencodeProvider_ModelsFromCatalog` + `TestOpencodeProvider_CatalogFailureKeepsProviderUsable` (mesma mecânica da Task 9).
+- `TestOpencodeProvider_ModelsFromCatalog` + `TestOpencodeProvider_CatalogFailureKeepsProviderUsable` (mesma mecânica da Task 14).
 - `TestProvider_CatalogFetchSendsUAWithoutAuth` (Go e Zen): o GET `/models` disparado na construção chega com `User-Agent: linktor/1.0` e **sem** header `Authorization` (catálogo público, nenhuma credencial enviada).
 - `TestProvider_ChatTimeoutConfigurable`: `ProviderConfig{APIKey: "sk", baseURL: srv.URL, Timeout: 20 * time.Millisecond}` contra servidor `/chat/completions` lento → `Complete` devolve erro de timeout.
+- `TestOpencodeProvider_IsAvailableUsesEffectiveKey` (B5-1): `ProviderConfig{APIKey: " \t ", baseURL: srv.URL}` → `IsAvailable()` false (chave efetiva vazia); key normal → true.
 - `var _ service.AIProvider = (*Provider)(nil)` (mesmo tipo para as duas variantes) + teste de `Name()`: Go → `entity.AIProviderOpenCodeGo`, Zen → `entity.AIProviderOpenCodeZen`.
 
-- [ ] **Step 3: Rodar e verificar falha**
+- [ ] **Step 2: Rodar e verificar falha**
 
 Run: `go test ./internal/adapters/ai/opencode/ -v`
-Expected: FAIL — package indefinido.
+Expected: FAIL — símbolos de provider indefinidos (`undefined: NewGoProvider`, etc.).
 
-- [ ] **Step 4: Implementar** `client.go` (~180 linhas) + `provider.go` (~200 linhas) conforme as interfaces acima. Construtores: `NewGoProvider`/`NewZenProvider` chamam implementação interna compartilhada (`newProvider(config, providerType, requireSession, variantBaseURL, variantDefaultModel)`), que usa `config.Timeout` no client e passa `userAgent` ao `modelcatalog`; godocs de sessão conforme os blocos acima (exigência da spec: sessão sintética do Go documentada no godoc).
+- [ ] **Step 3: Implementar** `provider.go` (~200 linhas) conforme as interfaces acima. Construtores: `NewGoProvider`/`NewZenProvider` chamam implementação interna compartilhada (`newProvider(config, providerType, requireSession, variantBaseURL, variantDefaultModel)`), que normaliza `apiKey := egress.NormalizeAPIKey(config.APIKey)` (B5-1: usada em `IsAvailable` e passada ao `newClient`, que normaliza novamente por defesa), usa `config.Timeout` no client e passa `userAgent` ao `modelcatalog`; godocs de sessão conforme os blocos acima (exigência da spec: sessão sintética do Go documentada no godoc). `Complete` espelha `openai.Provider.Complete` (defaults 1024/0.7, system prompt, mapeamento de resposta) e passa `p.sessionFor(req.ConversationID)`; erros → `fmt.Errorf("%s completion failed: %w", p.providerType, err)` (o `*upstreamerr.UpstreamError` já vem do client). `ClassifyIntent`/`AnalyzeSentiment` espelham o adapter OpenAI (mesmos prompts/JSON/fallbacks) passando `p.sessionFor("")`. `Embed` → `fmt.Errorf("%s: embeddings are not supported", p.providerType)`. `Models()`/`DefaultModel()`/`Name()`/`IsAvailable()` como nos adapters existentes; construção: `newClient(base, apiKey, config.Timeout)`, `catalog := modelcatalog.NewCatalog(base+"/models", userAgent)` (GET público com `User-Agent: linktor/1.0` e **sem** credenciais) + `Refresh` best-effort do catálogo + warn via `logger.Warn`.
 
-- [ ] **Step 5: Rodar e verificar**
+- [ ] **Step 4: Rodar e verificar**
 
 Run: `go test ./internal/adapters/ai/opencode/ -v`
-Expected: PASS — todos os testes acima.
+Expected: PASS — todos os testes de `client_test.go` e `provider_test.go`.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
-git add internal/adapters/ai/opencode/
-git commit -m "Task 10: Adapters - provedores Opencode Go/Zen com sessão, UA, timeout configurável e envelope de erro"
+git add internal/adapters/ai/opencode/provider.go internal/adapters/ai/opencode/provider_test.go
+git commit -m "Task 16: Adapters - provedores Opencode Go/Zen com sessao, catalogo e timeout"
 ```
 
-**Critério de pronto:** critérios 2, 3, 4, 6, 7 da spec (recortes Opencode) — sessão estável por conversa; sintética por request no Go sem conversa; Zen omite/envia conforme; UA próprio no chat e no catálogo público (sem credenciais); timeout configurável com default 60s; envelope com tipo retido + leitura não-200 limitada e best-effort + sanitização; catálogo dinâmico; Embed explícito.
+**Critério de pronto:** critérios 2, 3, 4, 6, 7 da spec (recortes Opencode) + B5 — sessão estável por conversa; sintética por request no Go sem conversa; Zen omite/envia conforme; UA próprio no chat e no catálogo público (sem credenciais); timeout configurável com default 60s; envelope com tipo retido + leitura não-200 limitada e best-effort + sanitização; `IsAvailable` usa chave efetiva; catálogo dinâmico; Embed explícito.
 
 ---
 
-## Fase 4 — Registro e env (Task 11)
+## Fase 4 — Registro e env (Task 17)
 
-### Task 11: Registro em `cmd/server/main.go` + `.env.example`
+### Task 17: Registro em `cmd/server/main.go` + `.env.example`
 
-**Goal:** registro condicional à key — `OPENROUTER_API_KEY` → openrouter; `OPENCODE_API_KEY` → os dois providers Opencode; defaults por env; warn quando ausente (padrão OpenAI) (spec §6; critério 1).
+**Goal:** registro condicional à key — `OPENROUTER_API_KEY` → openrouter; `OPENCODE_API_KEY` → os dois providers Opencode; defaults por env; warn quando ausente (padrão OpenAI) (spec §6; critério 1). As chaves são normalizadas dentro dos adapters (Tasks 14/16; B5-1), então o env pode ser repassado como está.
 
-**Depends on:** [9, 10]
+**Depends on:** [14, 16]
 
 **Files:**
 - Modify: `cmd/server/main.go` (nova função `registerDedicatedAIProviders` ao lado de `buildCustomAIProvider` ~linha 2336; chamada no `main()` após o registro do Ollama ~linha 289; imports dos adapters)
@@ -1058,7 +1372,7 @@ git commit -m "Task 10: Adapters - provedores Opencode Go/Zen com sessão, UA, t
 - Modify: `.env.example` (fim do bloco "Provedores de IA", após `#LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=false` linha 161 — não dividir o bloco: as linhas 158–161 ainda pertencem a ele)
 
 **Interfaces:**
-- Consumes: `openrouter.NewProvider`, `opencode.NewGoProvider`, `opencode.NewZenProvider` (Tasks 9, 10); `service.AIProviderFactory`.
+- Consumes: `openrouter.NewProvider` (Task 14), `opencode.NewGoProvider`, `opencode.NewZenProvider` (Task 16); `service.AIProviderFactory`.
 - Produces: `registerDedicatedAIProviders(aiFactory *service.AIProviderFactory)` (usada só pelo `main()`); envs documentadas.
 
 - [ ] **Step 1: Teste que falha** (`dedicated_providers_test.go`)
@@ -1139,33 +1453,34 @@ OPENCODE_API_KEY=
 Run: `go test ./cmd/server/ -run TestRegisterDedicatedAIProviders -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
 git add cmd/server/main.go cmd/server/dedicated_providers_test.go .env.example
-git commit -m "Task 11: Server - registro dos provedores dedicados por env e .env.example"
+git commit -m "Task 17: Server - registro dos provedores dedicados por env e .env.example"
 ```
 
 **Critério de pronto:** spec critério 1 — factory resolve por tipo quando a key existe; sem key, `GetForBot`/`Get` devolvem erro claro (`AI provider not found`/`not available` — comportamento existente, coberto por teste via `GetForBot`); `.env.example` documenta as vars e o repasse no Compose de produção.
 
 ---
 
-## Fase 5 — Docs (Task 12)
+## Fase 5 — Docs e Swagger (Tasks 18–19)
 
-### Task 12: Docs — lista de providers, guia de produção e regeneração do swagger
+### Task 18: Docs — lista de providers e guia de produção
 
-**Goal:** `web/docs/docs/api/bots-e-ia.md` lista os providers aceitos incluindo os três novos; `web/docs/docs/implantar/producao.md` cita as novas envs na tabela de variáveis não repassadas pelo Compose; regenerar os artefatos Swagger (`docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml`), pois a Task 1 alterou os comentários de `entity.Bot.Provider` e `handlers.CreateBotRequest.Provider`, que já aparecem nos schemas (spec §6).
+**Goal:** `web/docs/docs/api/bots-e-ia.md` lista os providers aceitos incluindo os três novos; `web/docs/docs/implantar/producao.md` cita as novas envs na tabela de variáveis não repassadas pelo Compose (spec §6).
 
-**Depends on:** [8, 11]
+**Depends on:** [12] (contrato final da allowlist `/ai/complete`)
 
 **Files:**
 - Modify: `web/docs/docs/api/bots-e-ia.md` (linha ~98: tabela de campos do create; linha ~691: restrição de provider do `/ai/complete`)
 - Modify: `web/docs/docs/implantar/producao.md` (linha ~284: linha "Bots com IA" da tabela "Variáveis que o Compose de produção não repassa")
-- Modify: `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` (regenerados pelo `swag`)
 
 **Interfaces:**
-- Consumes: conjunto final de providers aceitos (`openai`, `anthropic`, `ollama`, `custom`, `openrouter`, `opencode-go`, `opencode-zen` — a doc hoje omite `custom`; decisão 9: adicionar só os três e reportar o gap); comentários de provider atualizados nas Tasks 1 e 8.
-- Produces: docs atualizadas + artefatos Swagger em sincronia com os schemas Go.
+- Consumes: conjunto final de providers aceitos (`openai`, `anthropic`, `ollama`, `custom`, `openrouter`, `opencode-go`, `opencode-zen` — a doc hoje omite `custom`; decisão 9: adicionar só os três e reportar o gap).
+- Produces: docs de API e implantação alinhadas.
 
 - [ ] **Step 1: Atualizar a lista de providers**
 
@@ -1183,7 +1498,40 @@ Em `web/docs/docs/implantar/producao.md` (~linha 284), na tabela "Variáveis que
 
 Não alterar o restante da página (a instrução de aplicar com `docker compose` já está logo abaixo, ~linha 290).
 
-- [ ] **Step 3: Regenerar o Swagger e verificar dois deltas separados**
+- [ ] **Step 3: Verificar**
+
+Run (raiz do repo):
+```powershell
+Select-String -Path web/docs/docs/api/bots-e-ia.md -Pattern "openrouter.*opencode-go.*opencode-zen"
+Select-String -Path web/docs/docs/implantar/producao.md -Pattern "OPENROUTER_API_KEY.*OPENCODE_API_KEY"
+```
+Expected: ambos imprimem a linha atualizada; `git diff --stat -- web/docs/` lista apenas os dois arquivos (só as linhas alteradas).
+
+- [ ] **Step 4: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
+
+```bash
+git add web/docs/docs/api/bots-e-ia.md web/docs/docs/implantar/producao.md
+git commit -m "Task 18: Docs - lista de providers e repasse no Compose"
+```
+
+**Critério de pronto:** spec §6 (docs) — lista de `/bots` e `/ai/complete` atualizada com os três novos (sem `custom`, decisão 9); guia de produção cita as novas envs no repasse do Compose; nenhuma outra alteração nas páginas.
+
+### Task 19: Swagger — regeneração e gate de deltas (baseline vs feature)
+
+**Goal:** regenerar os artefatos Swagger (`docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml`), pois a Task 1 alterou os comentários de `entity.Bot.Provider` e `handlers.CreateBotRequest.Provider` (já presentes nos schemas), e a Task 12 ajustou o godoc de `CompletionRequest.Provider`; aceitar apenas o drift conhecido da base e o delta da feature (spec §6; B8/R4).
+
+**Depends on:** [1, 12]
+
+**Files:**
+- Modify: `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` (regenerados pelo `swag`)
+
+**Interfaces:**
+- Consumes: comentários de provider atualizados nas Tasks 1 e 12; CLI `swag v1.16.4`; comando documentado em `VERIFICACAO_FINAL.md:91`.
+- Produces: artefatos Swagger em sincronia com os schemas Go.
+
+- [ ] **Step 1: Regenerar em dois runs e verificar dois deltas separados**
 
 A ausência de `@Router` em `internal/api/handlers/ai.go` **não** dispensa a regeneração: a Task 1 alterou o comentário de `entity.Bot.Provider` (schema publicado e referenciado pelo `POST /bots`, junto com `handlers.CreateBotRequest`) e o de `handlers.CreateBotRequest.Provider`.
 
@@ -1232,28 +1580,39 @@ foreach ($file in $artifacts) {
 git diff --stat -- docs/
 ```
 
-Expected B (base regenerada → branch regenerada): **somente** as descrições de `entity.Bot.provider` e `handlers.CreateBotRequest.provider` com `openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen`, e `entity.AIProviderType` com os três novos valores, varnames e comentários correspondentes. Nenhum delta novo nos schemas de update, em outros campos ou em paths/operações. Em ambos os loops o exit 1 do `git diff --no-index` indica diferença, não aprova seu conteúdo. Conferir A e B separadamente nos três formatos e anexar os dois diffs à evidência da revisão; rejeitar qualquer mudança além das listas A/B. `git diff --stat -- docs/` deve listar só os três artefatos; não editar à mão nem commitar a cópia temporária.
+Expected B (base regenerada → branch regenerada): **somente** as descrições de `entity.Bot.provider` e `handlers.CreateBotRequest.provider` com `openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen`, e `entity.AIProviderType` com os três novos valores, varnames e comentários correspondentes (mais eventual descrição do campo `Provider` de `handlers.CompletionRequest` se os schemas anotados a incluírem). Nenhum delta novo nos schemas de update, em outros campos ou em paths/operações. Em ambos os loops o exit 1 do `git diff --no-index` indica diferença, não aprova seu conteúdo. Conferir A e B separadamente nos três formatos e anexar os dois diffs à evidência da revisão; rejeitar qualquer mudança além das listas A/B. `git diff --stat -- docs/` deve listar só os três artefatos; não editar à mão nem commitar a cópia temporária.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 2: Rodar e verificar**
+
+Run: `git status --short -- docs/`
+Expected: apenas `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` modificados (os dois deltas conferidos no Step 1).
+
+- [ ] **Step 3: Atualizar índice e commit**
+
+Gate (AGENTS.md:7–9; raiz do repo): run `code-review-graph update`. Expected: índice atualizado na branch atual; se a saída informar índice construído em outra branch, run `code-review-graph build` — Expected: índice reconstruído na branch atual.
 
 ```bash
-git add web/docs/docs/api/bots-e-ia.md web/docs/docs/implantar/producao.md docs/docs.go docs/swagger.json docs/swagger.yaml
-git commit -m "Task 12: Docs - lista de providers, repasse no Compose e regeneração do Swagger"
+git add docs/docs.go docs/swagger.json docs/swagger.yaml
+git commit -m "Task 19: Docs - regeneracao do Swagger"
 ```
 
-**Critério de pronto:** spec §6 (docs) — lista atualizada; guia de produção cita as novas envs no repasse do Compose; Swagger regenerado com o comando documentado; diff aceito apenas como soma do drift de baseline identificado em A e das mudanças da feature em B.
+**Critério de pronto:** spec §6 (regeneração do swagger) — Swagger regenerado com o comando documentado; diff aceito apenas como soma do drift de baseline identificado em A e das mudanças da feature em B; nenhum arquivo além dos três artefatos.
 
 ---
 
-## Fase 6 — Verificação global (Task 13)
+## Fase 6 — Verificação global (Task 20)
 
-### Task 13: Verificação global da branch
+### Task 20: Verificação global da branch
 
-**Goal:** confirmar os critérios de aceite globais (9, 11) e a integridade de toda a branch antes do PR.
+**Goal:** confirmar os critérios de aceite globais (9, 11), a integridade de toda a branch e a evidência do roteiro manual do admin antes do PR.
 
-**Depends on:** [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+**Depends on:** [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
 
 **Files:** nenhum (somente verificação; correções voltam ao arquivo da task dona com commit `Task N: ...`).
+
+**Interfaces:**
+- Consumes: todos os artefatos das Tasks 1–19.
+- Produces: nenhum (branch verificada; sem arquivos alterados nesta task).
 
 - [ ] **Step 1: Build e testes Go (pacotes afetados)**
 
@@ -1277,7 +1636,7 @@ Expected: exit 0.
 Run: `npm run typecheck --prefix mcp/linktor-mcp-server`
 Expected: exit 0.
 
-- [ ] **Step 4: Sanity greps (critérios 1, 8, 9)**
+- [ ] **Step 4: Sanity greps (critérios 1, 8, 9 e B5-1)**
 
 Run (raiz do repo):
 ```powershell
@@ -1285,21 +1644,34 @@ Select-String -Path internal/api/handlers/ai.go -Pattern "AIProviderOpenRouter|A
 Select-String -Path .env.example -Pattern "OPENROUTER_API_KEY|OPENCODE_API_KEY"
 Select-String -Path internal/application/service/bot.go -Pattern "AIProviderOpenRouter"
 Select-String -Path docs/swagger.json -Pattern "opencode-go"
+Select-String -Path internal/adapters/ai/upstreamerr/upstreamerr.go, internal/adapters/ai/openrouter/provider.go, internal/adapters/ai/opencode/client.go, internal/adapters/ai/opencode/provider.go -Pattern "NormalizeAPIKey"
 ```
-Expected: allowlist, `.env.example`, `validateProvider` e o schema Swagger citam os três providers.
+Expected: allowlist, `.env.example`, `validateProvider`, o schema Swagger e os quatro pontos de normalização da chave efetiva (upstreamerr/OpenRouter/Opencode client/provider — B5-1) citam os mecanismos esperados.
 
 - [ ] **Step 5: Diff cirúrgico (critério 9)**
 
 Run: `git diff main...HEAD --stat -- internal/adapters/ai/openai/ internal/adapters/ai/anthropic/ internal/adapters/ai/ollama/`
 Expected: apenas `internal/adapters/ai/openai/client.go` (+`client_test.go`) modificado; anthropic/ollama intocados. Nenhum outro arquivo de comportamento existente fora do previsto em `File Structure`.
 
+- [ ] **Step 6: Evidência do roteiro manual do admin (critério 10; B5-2)**
+
+Confirmar que os roteiros manuais das Tasks 7 (Step 4) e 8 (Step 5), executados após a Task 17 (providers registrados por env), foram rodados sem defeito — em especial o caso B5-2 (save sem alterações efetivas preserva o catálogo dinâmico do detalhe e não cai no fallback). Expected: resultado registrado na evidência da revisão; qualquer falha volta para a task dona.
+
 - [ ] **Sem commit** — correções eventuais pertencem à task dona do arquivo.
 
-**Critério de pronto:** critérios 9 e 11 da spec; branch pronta para revisão (`revisor-senior` no PR).
+**Critério de pronto:** critérios 9 e 11 da spec + critério 10 evidenciado; branch pronta para revisão (`revisor-senior` no PR).
 
 ---
 
 ## Observações para o revisor
+
+> **Reescrita após terceira rejeição (r5, veredito `plan-review-r5-verdict.md`): REJEITADO → plano reescrito em 20 subtasks de responsabilidade única.**
+> Reescrita (AGENTS.md passo 4): o design validado não mudou; as 13 tasks antigas foram reparticionadas em 20 tasks com write set pequeno, foco único e DAG sem ciclos (mapa completo na Decisão 16): `1→1; 2→2; 3→3+4; 4→5; 5→6+7+8; 6→9+10; 7→11; 8→12+13; 9→14; 10→15+16; 11→17; 12→18+19; 13→20`. Tasks que compartilham arquivo são serializadas por dependência (1→9→11 em `service/bot.go`; 3→4 em `openai/client.go`; 6→7 e 6→8 em arquivos distintos das duas páginas; 12→13 em `ai_test.go`; 15→16 em `opencode`; 1/12→19).
+> B5-1 (redação da chave efetiva): `egress.NormalizeAPIKey` (trim de espaços/tabs finais; `internal/egress/policy.go:82–88`) aplicado nos caminhos dedicados para envio e redação — Global Constraints (item "Chave efetiva nos dedicados"), Decisão 14, Task 2 (`New`/`Wrap` normalizam a key antes do `ReplaceAll` + `TestUpstreamError_New_RedactsEffectiveKey`), Task 14 (`NewProvider` normaliza antes do `openai.Client` e do `Wrap` + `TestOpenRouterProvider_RedactsEchoedEffectiveKey`), Task 15 (`newClient` normaliza para `Authorization` e `upstreamerr.New` + `TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho`), Task 16 (`IsAvailable`/key efetiva + `TestOpencodeProvider_IsAvailableUsesEffectiveKey`), Task 20 (grep). Legado intacto: `openai.Client` não-custom continua com key bruta; `custom` já normalizava.
+> B5-2 (detalhe perde catálogo após save sem alterações): Task 8 Step 3 altera `resetModelDraft` para só chamar `invalidateCustomModels()` quando `activeProvider !== bot?.provider` ou quando o provider não é dinâmico; com mesmo provider dedicado, `customModels` é preservado (React Query mantém a referência de `bot` no GET idêntico e o efeito não refaz o GET). Justificativa na Decisão 15; caso coberto no roteiro manual da Task 8 Step 5 item 5 (trocar modelo e voltar ao salvo → salvar sem PUT → catálogo continua visível) e confirmado na Task 20 Step 6.
+> B5-3 (gate do índice de código, AGENTS.md:7–9): Global Constraints (item "Gate do índice de código (B5-3)"), Setup (checkbox com comando `code-review-graph update` e fallback `code-review-graph build` + Expected) e **todos** os Steps de Commit das Tasks 1–19 repetem o gate com comando e expected explícitos antes de `git add`/`git commit`.
+> B5-4 (evidência do diff `17a1855..68657b3`): item de evidência para o revisor, sem mudança de plano; a spec permanece intocada nesta reescrita (o delta mínimo aprovado da decisão 3/§3 já estava em `68657b3`).
+> Nada de B1–B8 (r2/r3), R1–R5 (r4), B8 (r4) ou dos acordos anteriores foi regredido: retry guard atômico com teste determinístico por canais (Task 5); opt-in `ErrorBodyReadLimit` só no OpenRouter com teste legado `read response: %w` (Tasks 4/14); teto de leitura antes de acumular corpo (Tasks 4/15); nomes de header fixos reservados mesmo sem `OrgID` (Task 3); matriz dos três dedicados + fail-closed escopado + regressão Ollama (Task 12); pin `GetModels` (Task 13); `GetForBot` com/sem chave (Task 17); mensagem `TestBot` dedicada sem mudar legados (Task 11); fixtures completos no service/usecase (Tasks 9/10); gate de Swagger separando baseline/feature (Task 19); nota Compose (Tasks 17/18); UA no catálogo e no chat + timeout configurável (Tasks 5/15/16); escolha explícita durante a carga (Tasks 7/8); preservação do modelo salvo fora do fallback (Task 8).
 
 > **Segunda rejeição de 2026-12-17 (R2 do ciclo, veredito r4): REJEITADO → corrigido no plano.**
 > R1/B2: opt-in `ErrorBodyReadLimit` formalizado na decisão 3/§3 da spec e ativado só no OpenRouter, mesmo sem atribuição; Task 3 cobre `read response: %w` legado e status/corpo parcial no dedicado, Task 9 cobre diagnóstico redigido.
@@ -1307,6 +1679,7 @@ Expected: apenas `internal/adapters/ai/openai/client.go` (+`client_test.go`) mod
 > R3: Task 5 mantém a escolha explícita durante o GET, valida após a resposta antes de permitir envio e cobre no roteiro manual (critério 10).
 > R4/B8: Task 12 compara publicado → base regenerada e base regenerada → feature, com deltas permitidos explícitos. A baseline foi reproduzida com `swag v1.16.4` em `385bedc`, inclusive os dois schemas de update e o drift de `custom`.
 > R5: Task 4 expira a tentativa inicial via fixture, mantém guard de 1 min e coordena o GET bloqueado por canais, sem `Sleep`.
+> (As referências de número de task deste bloco correspondem ao plano da época; o mapa para a numeração reescrita está na Decisão 16.)
 
 > **Revisão r2/r3 de 2026-12-17 (revisor-senior): REJEITADO → corrigido (8 bloqueios; registro histórico, B2/B8 supersedidos pela revisão acima).**
 > B1: retry guard do `modelcatalog` agora reserva a tentativa sob mutex, faz o GET fora do lock e inclui `TestCatalog_Models_ConcurrentRetrySingleFetch` provando um único retry sob concorrência (Task 4).
@@ -1318,8 +1691,9 @@ Expected: apenas `internal/adapters/ai/openai/client.go` (+`client_test.go`) mod
 > B7: matriz dos três dedicados (modelo válido/desconhecido/catálogo vazio) + regressão Ollama com catálogo vazio (Task 8); `GetForBot` com e sem chave (Task 11); `TestBot` expõe a causa do `GetForBot` para os três dedicados e mantém a mensagem dos legados (Task 7).
 > B8: Task 12 atualiza a lista de providers e o guia de produção, regenera `docs/docs.go`/`swagger.json`/`swagger.yaml` com o comando de `VERIFICACAO_FINAL.md:91` e verifica descrições/enum (`entity.Bot`, `CreateBotRequest`, `AIProviderType`); comentário de `CreateBotRequest.Provider` incluído na Task 1.
 > Compose (sugestão aceita): nota no `.env.example` (Task 11) e linha "Bots com IA" da tabela de `producao.md` atualizada na Task 12.
+> (As referências de número de task acima correspondem ao plano da época; o mapa para a numeração reescrita está na Decisão 16.)
 
-> **Revisão de 2026-12-17 (revisor-senior): REJEITADO → corrigido.** B1 resolvido: fail-closed de catálogo vazio agora é implementado em `modelAllowed`, **escopado aos três providers dedicados** (Ollama/legado mantêm o escape hatch de lista vazia — critério 9); a premissa "guardas existentes cobrem fail-closed" era falsa (`ai.go:104-106` devolve `true` com lista vazia). M1: teste de pin `GetModels` adicionado à Task 8. M2: `go test` da Task 13 escopado aos pacotes afetados + baseline das 4 falhas pré-existentes registrada. M3: inserção no `.env.example` após a linha 161 (fim do bloco). M4: redação do estado `customModels` corrigida na Task 5.
+> **Revisão de 2026-12-17 (revisor-senior): REJEITADO → corrigido (referências de task da época; mapa na Decisão 16).** B1 resolvido: fail-closed de catálogo vazio agora é implementado em `modelAllowed`, **escopado aos três providers dedicados** (Ollama/legado mantêm o escape hatch de lista vazia — critério 9); a premissa "guardas existentes cobrem fail-closed" era falsa (`ai.go:104-106` devolve `true` com lista vazia). M1: teste de pin `GetModels` adicionado à Task 8. M2: `go test` da Task 13 escopado aos pacotes afetados + baseline das 4 falhas pré-existentes registrada. M3: inserção no `.env.example` após a linha 161 (fim do bloco). M4: redação do estado `customModels` corrigida na Task 5.
 
 1. **Defaults internos do Opencode** (decisão 3): `deepseek-v4.1-flash` (Go) e `deepseek-v4.1-flash-free` (Zen) não vêm da spec — escolhidos da pesquisa de catálogo dela; envs sobrepõem. → **Validados pelo revisor; manter.**
 2. **Teste de registro em `cmd/server`** executa GET real contra endpoint público de catálogo (decisão 5; nenhuma credencial enviada, asserções independentes do resultado; latência pior-caso ~15s documentada). → **Aceito pelo revisor**; a alternativa sem rede (extrair só o mapeamento env→config como função pura) fica documentada como opção.
