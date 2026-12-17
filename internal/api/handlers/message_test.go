@@ -790,3 +790,63 @@ func TestMessageCursor_Rejects(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageSendAndGet_AttachmentsRoundTripWithPositions(t *testing.T) {
+	handler, msgRepo, convRepo, channelRepo, contactRepo, _ := setupMessageHandler()
+	seedConversation(convRepo, "conv-1", "tenant-1", entity.ConversationStatusOpen)
+	channelRepo.Channels["channel-1"] = &entity.Channel{
+		ID: "channel-1", TenantID: "tenant-1", Type: entity.ChannelTypeWhatsApp,
+	}
+	contactRepo.Contacts["contact-1"] = &entity.Contact{
+		ID: "contact-1", TenantID: "tenant-1", Name: "Test Contact", Phone: "+5511999999999",
+	}
+
+	payload := SendMessageRequest{
+		ContentType: "image",
+		Content:     "duas fotos",
+		Attachments: []MessageAttachmentReq{
+			{URL: "https://cdn/1.png", Type: "image", Filename: "1.png", MimeType: "image/png", SizeBytes: 10},
+			{URL: "https://cdn/2.png", Type: "image", Filename: "2.png", MimeType: "image/png", SizeBytes: 20},
+		},
+	}
+	body, _ := json.Marshal(payload)
+
+	c, w := newMessageAuthContext()
+	c.Params = gin.Params{{Key: "id", Value: "conv-1"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/conversations/conv-1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	handler.Send(c)
+
+	require.Equal(t, http.StatusCreated, w.Code)
+	resp := parseMessageResponse(t, w)
+	require.True(t, resp.Success)
+	data, ok := resp.Data.(map[string]interface{})
+	require.True(t, ok)
+	attachments, ok := data["attachments"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, attachments, 2)
+	first := attachments[0].(map[string]interface{})
+	second := attachments[1].(map[string]interface{})
+	assert.Equal(t, float64(0), first["position"])
+	assert.Equal(t, "https://cdn/1.png", first["url"])
+	assert.Equal(t, "pending", first["delivery_status"])
+	assert.Equal(t, float64(1), second["position"])
+	assert.Equal(t, "https://cdn/2.png", second["url"])
+
+	// Round-trip pela leitura: a mensagem persistida no mock devolve os mesmos anexos na ordem.
+	msgID := data["id"].(string)
+	require.NotNil(t, msgRepo.Messages[msgID])
+	require.Len(t, msgRepo.Messages[msgID].Attachments, 2)
+
+	c2, w2 := newMessageAuthContext()
+	c2.Params = gin.Params{{Key: "id", Value: msgID}}
+	c2.Request = httptest.NewRequest(http.MethodGet, "/messages/"+msgID, nil)
+	handler.Get(c2)
+	require.Equal(t, http.StatusOK, w2.Code)
+	resp2 := parseMessageResponse(t, w2)
+	data2 := resp2.Data.(map[string]interface{})
+	atts2 := data2["attachments"].([]interface{})
+	require.Len(t, atts2, 2)
+	assert.Equal(t, float64(0), atts2[0].(map[string]interface{})["position"])
+	assert.Equal(t, float64(1), atts2[1].(map[string]interface{})["position"])
+}
