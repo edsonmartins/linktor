@@ -792,10 +792,15 @@ export default function BotDetailPage() {
                       // rejects clear + new key together.
                       setClearProviderToken(false)
                       clearDiscovery()
+                      setHasChanges(true)
                     }}
                     onValidate={() => void handleValidate()}
                     validating={validating}
                     disabled={customTokenless}
+                    // Tokenless custom discovery does not use the typed token:
+                    // [Validar] stays clickable (tokenless branch) while the
+                    // input remains disabled.
+                    validateDisabled={false}
                     optional={selectedProviderInfo?.credential_policy === 'optional'}
                     placeholder={t('customApiKeyKeepPlaceholder')}
                     statusText={tokenStatusText}

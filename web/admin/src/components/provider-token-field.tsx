@@ -16,6 +16,10 @@ export interface ProviderTokenFieldProps {
   validating: boolean
   optional?: boolean
   disabled?: boolean
+  // Keeps [Validar] clickable while the input stays disabled (edit page:
+  // tokenless custom discovery does not use the typed token). Defaults to
+  // `disabled` when omitted.
+  validateDisabled?: boolean
   placeholder: string
   statusText?: string
   savedTokenLabel?: string
@@ -39,6 +43,7 @@ export function ProviderTokenField({
   validating,
   optional,
   disabled,
+  validateDisabled,
   placeholder,
   statusText,
   savedTokenLabel,
@@ -82,7 +87,7 @@ export function ProviderTokenField({
         <Button
           type="button"
           onClick={onValidate}
-          disabled={disabled}
+          disabled={validateDisabled ?? disabled}
           loading={validating}
         >
           {validating ? t('validating') : t('validate')}
