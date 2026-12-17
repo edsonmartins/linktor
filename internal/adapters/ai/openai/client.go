@@ -23,14 +23,15 @@ const (
 
 // Client is an OpenAI API client
 type Client struct {
-	httpClient     *http.Client
-	baseURL        string
-	apiKey         string
-	orgID          string
-	rateLimiter    *rate.Limiter
-	customEndpoint bool
-	extraHeaders   map[string]string
-	mu             sync.RWMutex
+	httpClient         *http.Client
+	baseURL            string
+	apiKey             string
+	orgID              string
+	rateLimiter        *rate.Limiter
+	customEndpoint     bool
+	extraHeaders       map[string]string
+	errorBodyReadLimit int64
+	mu                 sync.RWMutex
 }
 
 // ClientConfig holds configuration for the OpenAI client
@@ -48,6 +49,10 @@ type ClientConfig struct {
 	// are reserved and win any collision even when their fixed value is
 	// omitted. nil is a no-op: requests stay byte-identical.
 	ExtraHeaders map[string]string
+	// ErrorBodyReadLimit, when positive, caps non-200 response body reads
+	// and keeps partial bytes on read errors. A non-positive value preserves
+	// legacy reads. It does not affect successful or custom responses.
+	ErrorBodyReadLimit int64
 }
 
 // NewClient creates a new OpenAI client
@@ -76,13 +81,14 @@ func NewClient(config *ClientConfig) *Client {
 		apiKey = egress.NormalizeAPIKey(apiKey)
 	}
 	return &Client{
-		httpClient:     httpClient,
-		baseURL:        baseURL,
-		apiKey:         apiKey,
-		orgID:          config.OrgID,
-		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
-		customEndpoint: config.CustomEndpoint,
-		extraHeaders:   config.ExtraHeaders,
+		httpClient:         httpClient,
+		baseURL:            baseURL,
+		apiKey:             apiKey,
+		orgID:              config.OrgID,
+		rateLimiter:        rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		customEndpoint:     config.CustomEndpoint,
+		extraHeaders:       config.ExtraHeaders,
+		errorBodyReadLimit: config.ErrorBodyReadLimit,
 	}
 }
 
@@ -204,9 +210,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := c.readResponseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -258,9 +264,9 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := c.readResponseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -277,6 +283,19 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 	}
 
 	return &result, nil
+}
+
+func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
+	if resp.StatusCode != http.StatusOK && c.errorBodyReadLimit > 0 {
+		// Preserve the status and available body even if the read fails.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, c.errorBodyReadLimit))
+		return body, nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	return body, nil
 }
 
 func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
