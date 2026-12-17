@@ -295,6 +295,7 @@ por `WriteAudio`.
 
 #### 2. Bots com Inteligência Artificial
 - **Múltiplos Provedores**: OpenAI (GPT-4o, GPT-4), Anthropic (Claude 4 Opus/Sonnet), Ollama (modelos locais)
+- **Credenciais em camadas**: cada bot pode ter seu próprio token do provedor; a precedência efetiva é **token do bot > credencial global da UI > env** (operações sem bot: global da UI > env). Os tokens globais são gerenciados em **Configurações → Provedores de IA** (papel admin/owner, tabela `ai_provider_credentials` cifrada com AES-256-GCM, migration aplicada automaticamente no boot); as envs (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`) são fallback lido uma vez no boot — mudar exige reiniciar, mudar pela UI vale na hora
 - **Configuração por Bot**: Temperatura, max tokens, system prompt personalizado
 - **Regras de Escalação**: Por confiança baixa, sentimento negativo, keywords ou intenção
 - **Horário de Funcionamento**: Bots ativos apenas em horários configurados
@@ -1081,6 +1082,14 @@ MINIO_USE_SSL=false
 #LINKTOR_VENDAX_BRIDGE_ENABLED=true
 
 # ── Provedores de IA (opcionais) ────────────────────────────────────────────
+# As chaves de API abaixo são bootstrap/fallback: lidas uma vez no boot —
+# mudar o .env exige reiniciar o backend. Os tokens globais também são
+# gerenciados pela UI admin (Configurações → Provedores de IA) e ficam na
+# tabela `ai_provider_credentials`, cifrados (AES-256-GCM); a mudança pela UI
+# vale na hora. Precedência efetiva: token do bot > credencial global da UI >
+# env (operações sem bot: global da UI > env). Ollama e Custom têm token
+# opcional; Custom só por bot (sem credencial global). A env não pode ser
+# "desconectada" pela UI: remover o token na UI volta a usar a env.
 OPENAI_API_KEY=
 #OPENAI_ORG_ID=
 #OPENAI_DEFAULT_MODEL=
@@ -1092,6 +1101,18 @@ OLLAMA_BASE_URL=
 # bloqueia endpoints locais/privados por padrão; defina true para liberar
 # loopback/rede privada (ex.: mock ou endpoint interno). Default false.
 #LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=false
+# Provedores dedicados (globais por env). OPENCODE_API_KEY: a mesma chave vale
+# para os dois provedores Opencode (Go e Zen).
+# No Compose de produção, além do .env, acrescente estas variáveis ao bloco
+# `environment` do backend em deploy/docker-compose.prod.yml (ver
+# web/docs/docs/implantar/producao.md).
+OPENROUTER_API_KEY=
+#OPENROUTER_DEFAULT_MODEL=openai/gpt-4o-mini
+#OPENROUTER_SITE_URL=
+#OPENROUTER_APP_TITLE=
+OPENCODE_API_KEY=
+#OPENCODE_GO_DEFAULT_MODEL=deepseek-v4.1-flash
+#OPENCODE_ZEN_DEFAULT_MODEL=deepseek-v4.1-flash-free
 
 # ── VRE (Visual Response Engine) ────────────────────────────────────────────
 #VRE_UPLOAD_DIR=./uploads/vre
