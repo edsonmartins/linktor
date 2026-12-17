@@ -50,7 +50,10 @@ type chatMessage struct {
 
 // chatRequest is the OpenAI-compatible chat completion payload.
 type chatRequest struct {
+	Model          string              `json:"model,omitempty"`
 	Messages       []chatMessage       `json:"messages"`
+	MaxTokens      int                 `json:"max_tokens,omitempty"`
+	Temperature    float64             `json:"temperature,omitempty"`
 	ResponseFormat *chatResponseFormat `json:"response_format,omitempty"`
 }
 
@@ -63,6 +66,7 @@ type chatResponseFormat struct {
 type chatResponse struct {
 	ID      string       `json:"id"`
 	Object  string       `json:"object"`
+	Model   string       `json:"model,omitempty"`
 	Choices []chatChoice `json:"choices"`
 	Usage   chatUsage    `json:"usage"`
 }
