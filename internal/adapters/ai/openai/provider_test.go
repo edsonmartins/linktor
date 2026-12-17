@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
@@ -259,4 +261,112 @@ func TestProvider_Embed_Error(t *testing.T) {
 	assert.Nil(t, resp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "OpenAI embedding failed")
+}
+
+func TestOpenAIProvider_ListModels_RequestShape(t *testing.T) {
+	var (
+		capturedMethod string
+		capturedPath   string
+		capturedHeader http.Header
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedMethod = r.Method
+		capturedPath = r.URL.Path
+		capturedHeader = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4"}]}`))
+	}))
+	defer server.Close()
+
+	t.Run("sends org header when OrgID is set", func(t *testing.T) {
+		p := NewProvider(&ProviderConfig{APIKey: "sk-test", OrgID: "org-123", BaseURL: server.URL})
+		models, err := p.ListModels(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"gpt-4"}, models)
+		assert.Equal(t, http.MethodGet, capturedMethod)
+		assert.Equal(t, "/models", capturedPath)
+		assert.Equal(t, "Bearer sk-test", capturedHeader.Get("Authorization"))
+		assert.Equal(t, "org-123", capturedHeader.Get("OpenAI-Organization"))
+	})
+
+	t.Run("omits org header when OrgID is empty", func(t *testing.T) {
+		p := NewProvider(&ProviderConfig{APIKey: "sk-test", BaseURL: server.URL})
+		_, err := p.ListModels(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "Bearer sk-test", capturedHeader.Get("Authorization"))
+		assert.Empty(t, capturedHeader.Get("OpenAI-Organization"))
+	})
+}
+
+func TestOpenAIProvider_ListModels_ParsesDataIDs(t *testing.T) {
+	longID := strings.Repeat("x", entity.MaxBotModelLength+1)
+	payload := `{"data":[{"id":"a"},{"id":""},{"id":"` + longID + `"}]}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-test", BaseURL: server.URL})
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, models)
+}
+
+func TestOpenAIProvider_ListModels_FiltersKeyForms(t *testing.T) {
+	const key = `sk-test"key/`
+	jsonKey, err := json.Marshal(key)
+	require.NoError(t, err)
+	jsonForm := string(jsonKey[1 : len(jsonKey)-1])
+	urlForm := url.PathEscape(key)
+
+	type modelEntry struct {
+		ID string `json:"id"`
+	}
+	body, err := json.Marshal(struct {
+		Data []modelEntry `json:"data"`
+	}{Data: []modelEntry{
+		{ID: "keep-me"},
+		{ID: "echo-" + key},
+		{ID: "echo-" + jsonForm},
+		{ID: "echo-" + urlForm},
+	}})
+	require.NoError(t, err)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: key, BaseURL: server.URL})
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep-me"}, models)
+}
+
+func TestOpenAIProvider_ListModels_ErrorOnNonOK(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"Incorrect API key provided: sk-secret-echo","type":"invalid_request_error","code":"invalid_api_key"}}`))
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-secret-echo", BaseURL: server.URL})
+	models, err := p.ListModels(context.Background())
+	assert.Nil(t, models)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+	assert.NotContains(t, err.Error(), "sk-secret-echo")
+}
+
+func TestOpenAIProvider_ListModels_ErrorOnInvalidJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data": [`))
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-test", BaseURL: server.URL})
+	models, err := p.ListModels(context.Background())
+	assert.Nil(t, models)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "sk-test")
 }
