@@ -150,7 +150,6 @@ type ListConversationsParams struct {
 
 // SendMessageInput is the body of POST /conversations/{id}/messages.
 type SendMessageInput struct {
-	Text        string                 `json:"text,omitempty"` // Temporário: SendText legado até a migração do chamador.
 	Content     string                 `json:"content,omitempty"`
 	ContentType string                 `json:"content_type,omitempty"`
 	Attachments []AttachmentInput      `json:"attachments,omitempty"`
