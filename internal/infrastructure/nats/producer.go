@@ -107,6 +107,7 @@ type StatusPricing struct {
 
 // AttachmentData represents attachment information
 type AttachmentData struct {
+	ID           string            `json:"id,omitempty"`
 	Type         string            `json:"type"`
 	URL          string            `json:"url"`
 	Filename     string            `json:"filename,omitempty"`
