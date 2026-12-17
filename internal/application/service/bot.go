@@ -429,12 +429,13 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	// Generate completion
 	startTime := time.Now()
 	completion, err := provider.Complete(ctx, &CompletionRequest{
-		Messages:    messages,
-		Model:       bot.Model,
-		MaxTokens:   bot.Config.MaxTokens,
-		Temperature: bot.Config.Temperature,
-		Tools:       tools,
-		ToolChoice:  bot.Config.ToolChoice,
+		Messages:       messages,
+		Model:          bot.Model,
+		MaxTokens:      bot.Config.MaxTokens,
+		Temperature:    bot.Config.Temperature,
+		Tools:          tools,
+		ToolChoice:     bot.Config.ToolChoice,
+		ConversationID: conversation.ID,
 	})
 	if err != nil {
 		// Use fallback message
