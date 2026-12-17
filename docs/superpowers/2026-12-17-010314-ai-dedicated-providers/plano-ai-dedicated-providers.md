@@ -34,7 +34,7 @@
 - **Gate do índice de código (B5-3; AGENTS.md:7–9) e commits do controlador (R6-2):** implementadores **nunca** executam `git add`, `git commit`, `git stash`, `git checkout` ou qualquer escrita no índice. O **controlador** commita serialmente, apenas o arquivo de `Files:` da task, com `git add -N -- <arquivo>` (novos) e `git commit --only -m "Task N: <mensagem>" -- <arquivo>` (nunca `git add -A`, nunca `git commit -a`, nunca bare `git commit`). Antes de **cada** commit do controlador — inclusive commits de rodada de correção —, na raiz do repo, rodar `code-review-graph update`; se a saída informar que o índice foi construído em outra branch, rodar `code-review-graph build`. Protocolo completo e mensagens na seção "Commits do controlador".
 - AGENTS.md: TDD obrigatório (no plano de grafo: teste escrito na task de teste e verde na task de implementação dependente); DRY/KISS/YAGNI; mudanças cirúrgicas; arquivos ≤150–300 linhas; godoc/código em **inglês** (código existente é inglês); commits seguem o padrão do repo `Task N: <descrição>` (histórico da branch em português), feitos exclusivamente pelo controlador.
 - Nada é cherry-picked da branch `fix/custom-provider-headers` — apenas o padrão conceitual (duck-typing ≈8 linhas do `TestBot`) é portado.
-- Frontend/MCP sem testes de runtime: verificação = typecheck **do admin com `npm exec -- tsc --noEmit` executado em `web/admin`** (R6-5: a raiz não é pacote npm; `web/admin/package.json:50–60` declara `typescript`) e **do MCP com `npm run typecheck --prefix mcp/linktor-mcp-server`**, mais roteiro manual consolidado no "Gate final de UI" (executado pelo controlador após todas as tasks, incluindo o registro no backend; não é pré-condição de commit).
+- Frontend/MCP sem testes de runtime: verificação = typecheck **do admin com `npm exec -- tsc --noEmit --incremental false` executado em `web/admin`** (R6-5: resolve o TypeScript local; R7-4: não grava `tsconfig.tsbuildinfo`) e **do MCP com `npm run typecheck --prefix mcp/linktor-mcp-server`**, mais roteiro manual consolidado no "Gate final de UI" (executado pelo controlador após todas as tasks, incluindo o registro no backend; não é pré-condição de commit).
 
 ## Review Focus
 
@@ -64,9 +64,9 @@ Decisões que a spec delegou ao plano (YAGNI — nada além do pedido):
 12. **Opt-in de diagnóstico no `openai.Client`** (decisão 3/§3 da spec): `ErrorBodyReadLimit` positivo habilita leitura limitada e best-effort em não-200 de chat/embedding. Só o OpenRouter ativa, mesmo sem atribuição. Sem opt-in, falha de leitura continua `read response: %w`; 200, `postCustom` e requests inalterados. O teto compartilhado de 8 KiB dá margem ao JSON/UTF-8 antes do corte do diagnóstico em 512 runas e não depende de `Content-Length`.
 13. **UA no catálogo compartilhado**: `modelcatalog.NewCatalog(modelsURL, userAgent)` envia `User-Agent` apenas quando `userAgent != ""`, nunca credenciais; o Opencode passa `linktor/1.0` (decisão 10 exige UA em toda request do adapter, inclusive o `GET /models` público) e o OpenRouter passa `""` (sem exigência de UA próprio).
 14. **Normalização da chave efetiva nos dedicados (B5-1)**: reusar `egress.NormalizeAPIKey` (já existente; `internal/egress/policy.go:82–88`; mesmo helper usado pelo caminho `custom`). O OpenRouter normaliza `config.APIKey` em `NewProvider` antes de passar ao `openai.Client` e guarda a chave efetiva para `upstreamerr.Wrap`; o client Opencode normaliza em `newClient` e usa a chave efetiva no `Authorization` e em `upstreamerr.New`; `upstreamerr.New`/`Wrap` normalizam a key recebida antes do `ReplaceAll` (defesa em profundidade); o helper de registro normaliza a env antes de decidir registrar (R6-4). Justificativa: `net/http` remove espaços/tabs finais do header; sem isso, uma key configurada com espaço/tab final e ecoada pelo gateway não seria encontrada pela redação. Nenhum caminho legado é alterado (OpenAI não-custom continua com a key bruta; `custom` já normaliza).
-15. **Catálogo preservado no detalhe em save no mesmo provider (B5-2 + R6-3)**: a carga do catálogo é vinculada à identidade do bot e ao provider efetivo — o `useEffect` depende de `bot?.id` (derivado em `botId`) e `activeProvider`, não do objeto `bot` inteiro, e a limpeza de `customModels` só ocorre quando a chave `botId:provider` muda (`loadedCatalogKeyRef`). Um PUT de configuração no backend troca `bot` (`service/bot.go:658–680`) e refaz o GET do detalhe (`bots/[id]/page.tsx:348–368`), mas `bot.id` e `activeProvider` continuam iguais: o efeito não reexecuta, o catálogo já carregado não é limpo e um GET que falhe não deixa só o fallback. `resetModelDraft` só chama `invalidateCustomModels()` quando o provider efetivo mudou (`activeProvider !== bot?.provider`) ou quando o provider não é dinâmico (fluxo custom preservado). Assim, tanto o save sem alterações efetivas (payloads vazios, sem PUT; React Query devolve o mesmo objeto `bot`) quanto o save com PUT de configuração mantêm o catálogo carregado. Alternativa rejeitada: refazer o GET dentro do `onSuccess` (poderia buscar o provider antigo durante o refetch do bot). Coberto no Gate final de UI item 9.
+15. **Catálogo preservado no detalhe em save no mesmo provider (B5-2 + R6-3)**: a carga do catálogo é vinculada à identidade do bot carregado e ao provider efetivo — o `useEffect` depende de `loadedBotId` (`bot?.id`) e `activeProvider`, não do objeto `bot` inteiro, e o fetch só limpa `customModels` quando a chave `loadedBotId:provider` muda (`loadedCatalogKeyRef`). O `botId` da rota permanece na query e nas mutations. Um PUT de configuração no backend troca `bot` (`service/bot.go:658–680`) e refaz o GET do detalhe (`bots/[id]/page.tsx:348–368`), mas `bot.id` e `activeProvider` continuam iguais: o efeito não reexecuta, o catálogo já carregado não é limpo e um GET que falhe não deixa só o fallback. `resetModelDraft` só chama `invalidateCustomModels()` quando o provider efetivo mudou (`activeProvider !== bot?.provider`) ou quando o provider não é dinâmico (fluxo custom preservado). Assim, tanto o save sem alterações efetivas (payloads vazios, sem PUT; React Query devolve o mesmo objeto `bot`) quanto o save com PUT de configuração mantêm o catálogo carregado. Alternativa rejeitada: refazer o GET dentro do `onSuccess` (poderia buscar o provider antigo durante o refetch do bot). Coberto no Gate final de UI item 9.
 16. **Reescrita em subtasks de responsabilidade única (r5)**: o design aprovado não mudou; o plano foi reparticionado em 20 tasks pequenas com write sets disjuntos/serializados e DAG sem ciclos. Mapa das tasks antigas (13) → (20): 1→1; 2→2; 3→3+4 (ExtraHeaders / opt-in ErrorBodyReadLimit); 4→5; 5→6+7+8 (tipos+fallback / criação / detalhe+B5-2); 6→9+10 (service / usecase); 7→11; 8→12+13 (allowlist+fail-closed / pin GetModels); 9→14; 10→15+16 (client / providers Go-Zen); 11→17; 12→18+19 (docs markdown / Swagger); 13→20. O gate `code-review-graph` (B5-3) aparece em todos os passos de commit. *(Histórico; a numeração vigente após R6 está na Decisão 17.)*
-17. **Repartição por arquivo para o contrato SDD (r6)**: cada task grava exatamente um arquivo (código **ou** teste), com tasks de teste antes das de implementação (o teste falha pelo motivo declarado; a implementação dependente o faz passar) e arquivos compartilhados serializados por dependência. As 20 tasks da reescrita r5 viraram 42 tasks: `1→1+2+10+17; 2→5+11; 3→7+13; 4→18+25; 5→6+12; 6→3+4+9+16; 7→24; 8→23; 9→8+27+33; 10→15+20; 11→36+38; 12→14+19; 13→26; 14→21+34; 15→22+28; 16→35+37; 17→39+40+41; 18→29+42; 19→30+31+32; 20→Gate de verificação do controlador (não numerado)`. Os roteiros manuais de UI saíram das tasks 7/8 e viraram o "Gate final de UI". Commits, pathspec `--only`, gate do índice (inclusive em rodadas de correção) e mensagens estão em "Commits do controlador". R6-3 (carga do catálogo por `bot.id` + provider efetivo), R6-4 (registro pela chave efetiva; fixture `" \t "`) e R6-5 (`npm exec -- tsc --noEmit` em `web/admin`) aplicados nas Tasks 23, 39, 40 e em todos os gates de typecheck.
+17. **Repartição por arquivo para o contrato SDD (r6)**: cada task grava exatamente um arquivo (código **ou** teste), com tasks de teste antes das de implementação (o teste falha pelo motivo declarado; a implementação dependente o faz passar) e arquivos compartilhados serializados por dependência. As 20 tasks da reescrita r5 viraram 42 tasks: `1→1+2+10+17; 2→5+11; 3→7+13; 4→18+25; 5→6+12; 6→3+4+9+16; 7→24; 8→23; 9→8+27+33; 10→15+20; 11→36+38; 12→14+19; 13→26; 14→21+34; 15→22+28; 16→35+37; 17→39+40+41; 18→29+42; 19→30+31+32; 20→Gate de verificação do controlador (não numerado)`. Os roteiros manuais de UI saíram das tasks 7/8 e viraram o "Gate final de UI". Commits, pathspec `--only`, gate do índice (inclusive em rodadas de correção) e mensagens estão em "Commits do controlador". R6-3 (carga do catálogo por `bot.id` + provider efetivo), R6-4 (registro pela chave efetiva; fixture `" \t "`) e R6-5 (typecheck executado em `web/admin`) aplicados nas Tasks 23, 39, 40 e em todos os gates de typecheck do admin.
 
 ## File Structure
 
@@ -127,9 +127,9 @@ Expected: PASS. `git status --short -- mcp/linktor-mcp-server/package-lock.json`
 Run: `go version; golangci-lint --version`
 Expected: ambos imprimem versão (golangci-lint com a config `.golangci.yml` da raiz).
 
-- [ ] Confirmar os comandos de typecheck (R6-5).
+- [ ] Confirmar os comandos de typecheck (R6-5/R7-4).
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: exit 0 (o bin?rio `tsc` vem de `web/admin/node_modules`; a raiz n?o ? pacote npm, ent?o o compilador instalado n?o ? resolvido a partir dela).
 Run (raiz do repo): `npm run typecheck --prefix mcp/linktor-mcp-server`
 Expected: exit 0 (`tsc --noEmit`).
@@ -204,7 +204,7 @@ Relatar: caminho entregue, resumo do diff, comandos e saídas. Não executar `gi
 **Files:**
 - Modify: `internal/api/handlers/bot.go` (comentário do campo `Provider` de `CreateBotRequest`, linha 48 — somente comentário)
 
-**Verify:** `go test ./internal/api/handlers/` — Expected: PASS (comportamento inalterado); `Select-String -Path internal/api/handlers/bot.go -Pattern "openrouter, opencode-go, opencode-zen"` imprime a linha do comentário.
+**Verify:** `go test ./internal/api/handlers/ -run '^TestBotHandler_'` — Expected: PASS (comportamento inalterado); `Select-String -Path internal/api/handlers/bot.go -Pattern "openrouter, opencode-go, opencode-zen"` imprime a linha do comentário.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -219,8 +219,8 @@ Em `internal/api/handlers/bot.go:48`, trocar o comentário do campo `Provider` d
 
 - [ ] **Step 2: Verificar**
 
-Run: `go test ./internal/api/handlers/`
-Expected: PASS (suíte existente inalterada).
+Run: `go test ./internal/api/handlers/ -run '^TestBotHandler_'`
+Expected: PASS nos testes de `BotHandler`, sem executar os casos de AI da Task 14, que podem estar vermelhos até a Task 19.
 Run: `Select-String -Path internal/api/handlers/bot.go -Pattern "openrouter, opencode-go, opencode-zen"`
 Expected: imprime a linha do comentário.
 
@@ -228,7 +228,7 @@ Expected: imprime a linha do comentário.
 
 Relatar caminho, diff e verificações. Sem staging/commit.
 
-**Critério de pronto:** somente o comentário alterado; testes existentes verdes; comentário em sincronia com a lista de providers das Tasks 1 e 19.
+**Critério de pronto:** somente o comentário alterado; testes de `BotHandler` verdes; comentário em sincronia com a lista de providers das Tasks 1 e 19.
 
 ### Task 3: Admin — union `AIProvider` com os provedores dedicados
 
@@ -239,7 +239,7 @@ Relatar caminho, diff e verificações. Sem staging/commit.
 **Files:**
 - Modify: `web/admin/src/types/index.ts` (linha 650)
 
-**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit` — Expected: FAIL — `providerConfigs` nas duas páginas está tipado como `Record<AIProvider, ...>` e faltam as chaves `openrouter`, `opencode-go`, `opencode-zen` (`Property 'openrouter' is missing...`). Vermelho esperado até as Tasks 9 e 16 (entradas de `providerConfigs`); nenhum outro arquivo alterado.
+**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false` — Expected: FAIL — `providerConfigs` nas duas páginas está tipado como `Record<AIProvider, ...>` e faltam as chaves `openrouter`, `opencode-go`, `opencode-zen` (`Property 'openrouter' is missing...`). Vermelho esperado até as Tasks 9 e 16 (entradas de `providerConfigs`); nenhum outro arquivo alterado.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -255,7 +255,7 @@ export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom' | 'openrou
 
 - [ ] **Step 2: Verificar (vermelho TDD de tipos)**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: FAIL — somente diagnósticos de `providerConfigs` faltando as três chaves nas duas páginas (`bots/page.tsx` e `bots/[id]/page.tsx`), fechados nas Tasks 9 e 16.
 
 - [ ] **Step 3: Entregar (sem commit)**
@@ -418,7 +418,7 @@ Relatar caminho, testes e saída. Não alterar produção; sem staging/commit.
 **Files:**
 - Modify: `internal/application/service/ai_provider.go` (struct `CompletionRequest`, ~linhas 18–26)
 
-**Verify:** Run: `go test ./internal/application/service/` — Expected: PASS (suíte existente compila e passa; o campo novo com `omitempty` não altera o wire). O teste de comportamento vem na Task 27.
+**Verify:** Run: `go test ./internal/application/service/ -run '^TestAIProviderFactory_'` — Expected: PASS nos testes da factory. Conferir a tag `json:"conversation_id,omitempty"` no diff; o teste de propagação vem na Task 27.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -437,14 +437,14 @@ Relatar caminho, testes e saída. Não alterar produção; sem staging/commit.
 
 - [ ] **Step 2: Verificar**
 
-Run: `go test ./internal/application/service/`
-Expected: PASS — suíte existente inalterada.
+Run: `go test ./internal/application/service/ -run '^TestAIProviderFactory_'`
+Expected: PASS nos testes da factory, sem executar os casos de `BotService` da Task 10, que podem estar vermelhos até a Task 17.
 
 - [ ] **Step 3: Entregar (sem commit)**
 
 Relatar caminho, diff e saída. Sem staging/commit.
 
-**Critério de pronto:** campo presente com tag `conversation_id,omitempty`; pacote compila e suíte existente verde; Tasks 27/33/35 consomem o campo.
+**Critério de pronto:** campo presente com tag `conversation_id,omitempty`; pacote compila e testes da factory verdes; Tasks 27/33/35 consomem o campo.
 
 ---
 
@@ -461,7 +461,7 @@ Relatar caminho, diff e saída. Sem staging/commit.
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/page.tsx` (somente `providerConfigs` ~linhas 96–113)
 
-**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit` — Expected: FAIL — restam apenas diagnósticos em `src/app/(dashboard)/bots/[id]/page.tsx` (`Property 'openrouter' is missing...`), nenhum em `bots/page.tsx`. Verde na Task 16.
+**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false` — Expected: FAIL — restam apenas diagnósticos em `src/app/(dashboard)/bots/[id]/page.tsx` (`Property 'openrouter' is missing...`), nenhum em `bots/page.tsx`. Verde na Task 16.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -490,7 +490,7 @@ Modelos = sugestões fallback validadas na pesquisa da spec; o catálogo dinâmi
 
 - [ ] **Step 2: Verificar (vermelho residual só no arquivo da Task 16)**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: FAIL — somente diagnósticos de `providerConfigs` faltando chaves em `src/app/(dashboard)/bots/[id]/page.tsx`; nenhum diagnóstico em `bots/page.tsx`.
 
 - [ ] **Step 3: Entregar (sem commit)**
@@ -826,7 +826,7 @@ Relatar caminho, teste e saída. Sem staging/commit.
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` (somente `providerConfigs` ~linha 73)
 
-**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit` — Expected: exit 0, sem diagnósticos.
+**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false` — Expected: exit 0, sem diagnósticos.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -853,7 +853,7 @@ Relatar caminho, teste e saída. Sem staging/commit.
 
 - [ ] **Step 2: Verificar**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: exit 0, sem diagnósticos.
 
 - [ ] **Step 3: Entregar (sem commit)**
@@ -1111,7 +1111,7 @@ Relatar caminho, testes e saída. Sem staging/commit.
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` (`providerConfigs` já atualizado na Task 16; `canSaveModel` ~linhas 314–316; `resetModelDraft` ~linhas 325–331; fetch/estado ~linhas 250–261 e 482; `useEffect` de carga na abertura + `onValueChange` ~linhas 657–662; `disabled` e options do model select ~linhas 677–690; import `useEffect`)
 
-**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit` — Expected: exit 0, sem diagnósticos.
+**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false` — Expected: exit 0, sem diagnósticos.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -1148,14 +1148,14 @@ const fetchDynamicModels = async (provider: AIProvider, catalogKey: string) => {
 }
 ```
 
-- **Carregar o catálogo do provider dedicado ativo na abertura e na troca de provider, ligado à identidade do bot e ao provider efetivo** (não ao objeto `bot` inteiro): o `useEffect` depende de `botId` (derivado de `bot?.id`) e `activeProvider`, então um save que substitui a referência de `bot` no refetch (PUT de configuração no backend muda `bot`, `service/bot.go:658–680`; o detalhe refaz o GET em `bots/[id]/page.tsx:348–368`) **não** reexecuta a carga nem limpa o catálogo; se um GET já em andamento falhar, o catálogo carregado permanece (o `setCustomModels(null)` só roda quando a chave `botId:provider` muda). `useEffect` junto dos demais hooks, antes dos early returns:
+- **Carregar o catálogo do provider dedicado ativo na abertura e na troca de provider, ligado à identidade do bot carregado e ao provider efetivo** (não ao objeto `bot` inteiro). Manter `const botId = params.id as string` e seus usos na query e nas mutations. Inserir o `useEffect` após a query de `bot`, o cálculo de `activeProvider` e a definição de `fetchDynamicModels`, antes dos early returns. O efeito depende de `loadedBotId` (`bot?.id`) e `activeProvider`: se apenas a referência de `bot` mudar após o save, ele **não** refaz a carga nem limpa o catálogo. O fetch só limpa `customModels` quando a chave `loadedBotId:provider` muda; se um GET já em andamento falhar para a mesma chave, mantém o catálogo carregado.
 
 ```ts
-const botId = bot?.id
+const loadedBotId = bot?.id
 useEffect(() => {
-  if (!botId || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) return
-  void fetchDynamicModels(activeProvider, `${botId}:${activeProvider}`)
-}, [botId, activeProvider])
+  if (!loadedBotId || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) return
+  void fetchDynamicModels(activeProvider, `${loadedBotId}:${activeProvider}`)
+}, [loadedBotId, activeProvider])
 ```
 
 O fetch em segundo plano não altera `selectedModel`; com `selectedModel` nulo, `activeModel` continua sendo `bot.model` (modelo salvo preservado). No `onValueChange` do provider (~linha 657), manter `setSelectedProvider`, `setSelectedModel(null)`, `invalidateCustomModels()` e `setHasChanges(true)`; a troca de provider muda `activeProvider` e dispara o efeito; `invalidateCustomModels()` incrementa o request id, descartando respostas pendentes do provider anterior. Não duplicar a chamada de fetch dentro do `onValueChange`.
@@ -1214,11 +1214,11 @@ const resetModelDraft = () => {
 }
 ```
 
-Justificativa (decisão 15): trocar o modelo e voltar ao salvo habilita o botão mas gera mutation com `botPayload`/`configPayload` vazios (sem PUT); sem esta guarda, o `onSuccess` limpava `customModels`, o efeito não refaria o GET (mesma chave `botId:provider`) e o formulário ficaria só com o fallback. O mesmo vale para um PUT de configuração real no mesmo provider: `bot` muda de referência no refetch, mas o efeito não reexecuta nem limpa o catálogo, e a guarda mantém `customModels` no lugar de cair no fallback se o GET subsequente falhar (R6-3). Quando o provider realmente muda, a invalidação continua e o efeito refaz o GET para o novo provider após o refetch do bot (o request id descarta respostas obsoletas).
+Justificativa (decisão 15): trocar o modelo e voltar ao salvo habilita o botão mas gera mutation com `botPayload`/`configPayload` vazios (sem PUT); sem esta guarda, o `onSuccess` limpava `customModels`, o efeito não refaria o GET (mesma chave `loadedBotId:provider`) e o formulário ficaria só com o fallback. O mesmo vale para um PUT de configuração real no mesmo provider: `bot` muda de referência no refetch, mas o efeito não reexecuta nem limpa o catálogo, e a guarda mantém `customModels` no lugar de cair no fallback (R6-3). Quando o provider realmente muda, a invalidação continua e o efeito refaz o GET para o novo provider (o request id descarta respostas obsoletas).
 
 - [ ] **Step 4: Verificar (typecheck)**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: exit 0, sem diagnósticos.
 
 - [ ] **Step 5: Entregar (sem commit)**
@@ -1236,7 +1236,7 @@ Relatar caminho, diff e saída do typecheck. A verificação manual está no **G
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/page.tsx` (`providerConfigs` já atualizado na Task 9; estado `customModels`/`modelsRequestRef`/`invalidateCustomModels` ~linhas 254–264; `handleSubmit` e `availableModels` ~linhas 354–371; selects ~linhas 425–470; botão de envio ~linha 537)
 
-**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit` — Expected: exit 0, sem diagnósticos.
+**Verify:** Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false` — Expected: exit 0, sem diagnósticos.
 
 **Commit (controller only):** O implementador deixa o arquivo sem staging/commit; o controlador commita apenas esse arquivo após o relatório, antes da revisão da task, seguindo "Commits do controlador".
 
@@ -1278,7 +1278,7 @@ Calcular antes de `handleSubmit`: `isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.i
 
 - [ ] **Step 3: Verificar (typecheck)**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: exit 0, sem diagnósticos.
 
 - [ ] **Step 4: Entregar (sem commit)**
@@ -2295,9 +2295,11 @@ Relatar caminho, diff e saída. Sem staging/commit.
 ## Commits do controlador (não numerado; aplicar após cada task e em cada rodada de correção)
 
 - **Propriedade:** implementadores **nunca** executam `git add`, `git commit`, `git stash`, `git checkout` ou qualquer escrita no índice (`SKILL.md:461–472,522–567`). Cada task termina com o arquivo de `Files:` entregue e o relatório (caminho, diff, comandos/saídas); o controlador faz o staging e o commit.
-- **Ordem serial:** o controlador commita uma task por vez, em ordem crescente de ID (1→42), mesmo quando tasks terminam fora de ordem; novas tasks só são despachadas quando suas dependências estão aprovadas **e** commitadas e seu arquivo está livre.
+- **Commits seriais por entrega elegível (SDD §§1–4, 6):** processar cada entrega inicial ou correção quando chegar. Com o relatório elegível (`DONE` ou `DONE_WITH_CONCERNS` após resolver as ressalvas), commitar seu arquivo assim que o controlador estiver livre, sem esperar IDs menores ou o restante da fase, e disparar a revisão dessa entrega. Assim que commit **e** aprovação estiverem registrados, reavaliar e despachar as dependentes que estiverem prontas (demais dependências aprovadas e commitadas, reservas e slot livres). Se a Task 5 entregar primeiro, seu commit e sua revisão não esperam a Task 4, nem a Task 11 espera a Task 4 para ser liberada.
+- **Fallback só para harness batch-only:** na ausência de eventos por entrega, processar os resultados retornados pelo lote em ordem crescente de ID e reduzir o lote (até um agente, se preciso) para que o fim do lote não segure commit, revisão ou correção elegível. Registrar no ledger `Harness: batch-only — no arrival order; results in task-ID order`.
 - **Gate do índice antes de CADA commit (B5-3; AGENTS.md:7–9):** na raiz do repo, rodar `code-review-graph update`; Expected: índice atualizado para a branch atual. Se a saída informar que o índice foi construído em outra branch, rodar `code-review-graph build`; Expected: índice reconstruído na branch atual. O gate vale também para **todos** os commits de rodada de correção (fix loop de task, achados do revisor da task, ajustes pedidos pelo revisor do PR). Nunca commitar sem rodar o gate.
 - **Pathspec escopado (uma task, um arquivo):**
+  - Antes de tocar no índice, conferir `git status --porcelain -uall` e `git diff --cached --name-only`, mapear as alterações às reservas e deixar os demais caminhos intactos. Se o caminho da task tiver versões staged e unstaged diferentes, resolver a proveniência antes de commitar (`SKILL.md` §3).
   1. Registrar `BASE_N = git rev-parse HEAD`.
   2. Arquivo novo (Create): `git add -N -- <arquivo>` (intent-to-add, sem conteúdo). Arquivo existente (Modify): não é preciso stage — `--only` usa a árvore de trabalho.
   3. `git commit --only -m "Task N: <mensagem da tabela>" -- <arquivo>` (o único caminho de `Files:`). `--only` registra apenas esse caminho e deixa qualquer outro staged intacto.
@@ -2369,8 +2371,8 @@ Roteiro manual consolidado das antigas Tasks 7/8 (repo sem infra de testes de UI
 7. **Troca de provider com resposta pendente:** com a requisição do catálogo pendente (throttling no DevTools), trocar o provider (ex.: `opencode-go` → `openrouter`) antes da resposta chegar → a resposta antiga é descartada pelo request id e o dropdown passa a mostrar as opções/catálogo do novo provider. Expected: nenhuma opção do provider antigo sobrescreve o novo dropdown.
 8. **Escolha explícita durante a carga (detalhe):** segurar o GET dedicado com throttling e controlar `data.models` com override da resposta. Antes de concluir a carga, selecionar deliberadamente um modelo do fallback diferente do salvo/atual; o botão fica bloqueado e nenhum PUT é enviado. Retomar com catálogo não vazio que **omite** a escolha → o mesmo ID permanece visível, inválido e desabilitado como opção, com `aria-invalid`; não há substituição silenciosa nem envio. Escolher um ID do catálogo → botão habilita e o payload do PUT usa o ID escolhido. Repetir com catálogo que **contém** a escolha → a seleção não muda e o salvar habilita ao concluir. Repetir o caso de erro/lista vazia para confirmar que a escolha do fallback continua válida ao concluir.
 9. **Save sem alterações efetivas e save com PUT de configuração (B5-2/R6-3):** abrir um bot `opencode-go` salvo com modelo do catálogo fora do fallback e confirmar que o dropdown dinâmico lista o catálogo completo.
-   - (a) Trocar o modelo para outro e voltar ao modelo salvo; clicar em Salvar → o payload de `/bots` fica vazio (nenhum PUT de bot/config é emitido, apenas a invalidação da query), o botão volta a desabilitar e o catálogo dinâmico **continua visível** (não cai no fallback estático), com o modelo salvo selecionado e editável.
-   - (b) Com o GET do catálogo **bloqueado no DevTools** (para provar que nenhuma nova carga/limpeza o substitui), alterar uma configuração real (ex.: temperatura) no mesmo provider e salvar → o PUT `/bots/:id/config` muda o objeto `bot` no refetch, mas o catálogo dinâmico (incluindo modelos fora do fallback) **continua visível e selecionável**, sem cair no fallback estático: o efeito ligado a `bot.id` + provider não reexecuta e o `fetchDynamicModels` (chave `botId:provider`) + `resetModelDraft` preservam `customModels`.
+   - (a) Trocar o modelo para outro e voltar ao modelo salvo; clicar em Salvar → `botPayload` e `configPayload` ficam vazios. Confirmar no log de rede que não houve PUT de bot/config nem novo GET do catálogo; o botão volta a desabilitar e o catálogo dinâmico **continua visível** (não cai no fallback estático), com o modelo salvo selecionado e editável.
+   - (b) Após a carga inicial, **bloquear o GET do catálogo no DevTools** e limpar o log de rede; alterar uma configuração real (ex.: temperatura) no mesmo provider e salvar. Confirmar o PUT `/bots/:id/config` e o refetch do detalhe, sem nova tentativa de GET do catálogo: o efeito depende de `loadedBotId` (`bot?.id`) + `activeProvider`, não da referência de `bot`. O catálogo dinâmico, incluindo modelos fora do fallback, **continua visível e selecionável**; `resetModelDraft` não limpa `customModels` no mesmo provider dedicado.
    Expected: catálogo preservado após save sem alterações efetivas e após PUT de configuração no mesmo provider; nenhuma perda para o fallback.
 
 ## Gate de verificação do controlador (não numerado; executar após todas as Tasks 1–42)
@@ -2392,9 +2394,9 @@ Expected: PASS — os pacotes tocados pela branch (a própria spec "Verificaçã
 Run: `golangci-lint run`
 Expected: limpo (critério 11; config `.golangci.yml`).
 
-- [ ] **Step 3: Typecheck frontend/MCP (R6-5)**
+- [ ] **Step 3: Typecheck frontend/MCP (R6-5/R7-4)**
 
-Run (no diretório `web/admin`): `npm exec -- tsc --noEmit`
+Run (no diretório `web/admin`): `npm exec -- tsc --noEmit --incremental false`
 Expected: exit 0.
 Run (raiz do repo): `npm run typecheck --prefix mcp/linktor-mcp-server`
 Expected: exit 0.
@@ -2428,12 +2430,18 @@ Confirmar que o roteiro consolidado do **Gate final de UI** (itens 1–9; execut
 
 ## Observações para o revisor
 
+> **Correções R7 (segunda rejeição do ciclo reiniciado, `plan-review-r7-verdict.md`):**
+> - **R7-1:** "Commits do controlador" processa entregas elegíveis conforme chegam, com commits seriais, pathspec e gate `update`/`build` também nas correções; dependentes saem após commit e aprovação, sem esperar IDs menores. Ordenação por ID só no fallback batch-only do SDD.
+> - **R7-2:** Task 23, Step 1, mantém `botId` da rota para a query/mutations e usa `loadedBotId = bot?.id` no efeito e na chave do catálogo. Typecheck do admin mantido; Gate final de UI 9(a)/(b) cobre save sem PUT e PUT real com GET do catálogo bloqueado.
+> - **R7-3:** Tasks 2 (`CreateBotRequest`) e 8 (`CompletionRequest`) verificam alvos focados com `-run`, sem depender dos vermelhos das Tasks 14 e 10. Tasks 10/27/36 já executavam apenas os alvos da rodada; as suítes completas ficam nas implementações que fecham os vermelhos, como 19/17/33/38, e no gate global. DAG e fases inalterados.
+> - **R7-4:** Global Constraints, Setup, Tasks 3/9/16/23/24 e gate global usam `--noEmit --incremental false` no admin, sem gravar `tsconfig.tsbuildinfo`; comando do MCP inalterado.
+
 > **Correções R6 (primeira rejeição do ciclo reiniciado, veredito `plan-review-r6-verdict.md`) → corrigido:**
 > **R6-1 (DAG vs pré-flight SDD):** o plano agora tem 42 tasks, cada uma gravando exatamente um arquivo (código **ou** teste), com IDs 1–42, todas as arestas para IDs menores e fases recalculadas (`1 + max(dep)`): Fase 1 (1–8), Fase 2 (9–15), Fase 3 (16–22), Fase 4 (23–32), Fase 5 (33–35), Fase 6 (36–37), Fase 7 (38–39), Fase 8 (40), Fase 9 (41), Fase 10 (42). Tasks de teste (5, 6, 7, 10, 14, 15, 18, 21, 22, 27, 35, 36, 39) escrevem o teste (vermelho pelo motivo declarado) e a task de implementação dependente o faz passar; tasks sem teste próprio verificam com teste existente/probe sem escrita. A antiga Task 20 (verificação global sem arquivo) virou o "Gate de verificação do controlador" não numerado, após o DAG. Todo arquivo do File Structure está mapeado às tasks que o gravam; nenhum arquivo sem task; nenhuma task sem arquivo. Mapa 20→42 na Decisão 17.
 > **R6-2 (commits vs fluxo SDD):** removidos todos os `git add`/`git commit` das tasks; cada task termina com entrega + relatório (o implementador nunca faz staging/commit). A seção "Commits do controlador" documenta ordem serial, pathspec `git add -N -- <novo>` + `git commit --only -m "Task N: ..." -- <arquivo>`, mensagens das 42 tasks e o gate `code-review-graph update` (fallback `build`) antes de CADA commit do controlador, incluindo commits de rodada de correção. Os roteiros manuais das Tasks 7/8 saíram das tasks e viraram o "Gate final de UI" consolidado (itens 1–9), executado após as tasks de UI e o registro (Tasks 39–40), fora do caminho de commit.
-> **R6-3 (detalhe perde catálogo após PUT no mesmo provider):** Task 23 vincula a carga ao `botId` (derivado de `bot?.id`) + `activeProvider` (`useEffect` em `[botId, activeProvider]`, não no objeto `bot` inteiro) e só limpa `customModels` quando a chave `botId:provider` muda (`loadedCatalogKeyRef`); um PUT de configuração que troca a referência de `bot` (`service/bot.go:658–680`; refetch em `bots/[id]/page.tsx:348–368`) não reexecuta a carga nem limpa o catálogo, e um GET que falhe não deixa só o fallback. A guarda do `resetModelDraft` (B5-2) permanece e cobre os dois casos (sem PUT e com PUT). O Gate final de UI item 9(b) cobre o save de configuração com o GET bloqueado mantendo o catálogo carregado (spec §7, critério 10). Fecha o B5-2 restante.
+> **R6-3 (detalhe perde catálogo após PUT no mesmo provider):** Task 23 vincula a carga ao ID de `bot?.id` (nomeado `loadedBotId` após R7-2) + `activeProvider`, não ao objeto `bot` inteiro. O fetch só limpa `customModels` quando a chave de catálogo muda (`loadedCatalogKeyRef`); um PUT de configuração que troca a referência de `bot` (`service/bot.go:658–680`; refetch em `bots/[id]/page.tsx:348–368`) não reexecuta a carga nem limpa o catálogo, e um GET que falhe não deixa só o fallback. A guarda do `resetModelDraft` (B5-2) permanece e cobre os dois casos (sem PUT e com PUT). O Gate final de UI item 9(b) cobre o save de configuração com o GET bloqueado mantendo o catálogo carregado (spec §7, critério 10). Fecha o B5-2 restante.
 > **R6-4 (teste de chave vazia + registro):** fixture da chave vazia no OpenRouter trocado para `" \t "` (Task 21), com nota explícita de que `"sk \t "` normaliza para `"sk"` (`policy.go:82–88`); o helper de registro (Task 40) usa `egress.NormalizeAPIKey(os.Getenv(...))` e só registra/warn conforme a chave efetiva (vazia → warn + NÃO registra; spec §6); os testes da Task 39 cobrem `""` e `" \t "` (whitespace-only) → `AI provider not found` para os três (`openai.Client.IsConfigured` aceita qualquer chave não vazia — `client.go:398–403` — por isso a normalização acontece antes do registro).
-> **R6-5 (gate TypeScript):** todos os gates do admin usam `npm exec -- tsc --noEmit` executado no diretório `web/admin` (Tasks 3, 9, 16, 23, 24 e Gate de verificação); o gate do MCP permanece `npm run typecheck --prefix mcp/linktor-mcp-server` (Setup incluído).
+> **R6-5 (gate TypeScript):** Setup, Tasks 3, 9, 16, 23, 24 e Gate de verificação resolvem o `tsc` instalado em `web/admin` com `npm exec` nesse diretório (R7-4 acrescenta `--incremental false` aos comandos vigentes); o gate do MCP permanece `npm run typecheck --prefix mcp/linktor-mcp-server`.
 > **Retestes preservados:** B1–B8, R1–R5 e B5-1..B5-4 seguem endereçados — reserva atômica/GET fora do mutex/teste por canais (Tasks 6/12); opt-in `ErrorBodyReadLimit` só no OpenRouter com teste legado `read response: %w` e teto antes da leitura (Tasks 17/18/25/34); headers fixos reservados sem `OrgID` (Tasks 7/13); matriz dos três dedicados + fail-closed escopado + regressão Ollama (Tasks 14/19); pin `GetModels` (Task 26); `GetForBot` com/sem chave + whitespace-only (Tasks 39/40); `TestBot` com causa dedicada sem mudar legados (Tasks 36/38); fixtures completos service/usecase (Tasks 27/15); gate de Swagger separando baseline/feature (Tasks 30–32); nota Compose (Tasks 41/42); UA no catálogo e no chat + timeout configurável (Tasks 22/28/35/37); escolha explícita durante a carga (Tasks 23/24); preservação do modelo salvo fora do fallback (Task 23). B5-2 agora cobre também o PUT (R6-3); B5-3 integrado ao fluxo do controlador (R6-2).
 
 > **Reescrita após terceira rejeição (r5, veredito `plan-review-r5-verdict.md`): REJEITADO → plano reescrito em 20 subtasks de responsabilidade única.**
