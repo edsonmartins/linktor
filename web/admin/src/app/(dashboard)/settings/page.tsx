@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { useLocale } from 'next-intl'
 import { useRouter } from 'next/navigation'
-import { User, Bell, Shield, Palette, Key, Building, Copy, Globe } from 'lucide-react'
+import { User, Bell, Shield, Palette, Key, Building, Copy, Globe, Bot } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Header } from '@/components/layout/header'
 import { Button } from '@/components/ui/button'
@@ -31,6 +31,7 @@ import { api } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
 import { locales, type Locale } from '@/i18n/config'
 import { useTheme } from '@/components/theme-provider'
+import { AIProvidersSettings } from '@/components/ai-providers-settings'
 import { themeIcons } from '@/components/theme-switcher'
 import { themes, type Theme } from '@/lib/theme'
 
@@ -790,6 +791,7 @@ export default function SettingsPage() {
     { id: 'appearance', label: t('appearance'), icon: Palette },
     { id: 'api-keys', label: t('apiKeys'), icon: Key },
     { id: 'organization', label: t('organization'), icon: Building },
+    { id: 'ai-providers', label: t('aiProviders.title'), icon: Bot },
   ]
 
   const renderSection = () => {
@@ -806,6 +808,8 @@ export default function SettingsPage() {
         return <ApiKeysSettings t={t} />
       case 'organization':
         return <OrganizationSettings t={t} />
+      case 'ai-providers':
+        return <AIProvidersSettings />
       default:
         return <ProfileSettings t={t} />
     }
