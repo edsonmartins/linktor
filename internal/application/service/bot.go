@@ -696,12 +696,12 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 	if err != nil {
 		// Dedicated providers surface the clear GetForBot cause (spec §1);
 		// legacy providers keep the historical public message.
-		message := "failed to get AI provider"
+		errMessage := "failed to get AI provider"
 		switch bot.Provider {
 		case entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
-			message += ": " + err.Error()
+			errMessage += ": " + err.Error()
 		}
-		return nil, errors.Wrap(err, errors.ErrCodeInternal, message)
+		return nil, errors.Wrap(err, errors.ErrCodeInternal, errMessage)
 	}
 
 	// Build simple message array
