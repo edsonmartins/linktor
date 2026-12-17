@@ -124,6 +124,10 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
   },
 }
 
+// Providers whose model list is served dynamically by the backend; the static
+// list above is only their fallback.
+const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']
+
 /**
  * Status Badge
  */
@@ -267,12 +271,31 @@ function CreateBotDialog({
   const [modelsLoading, setModelsLoading] = useState(false)
   const modelsRequestRef = useRef(0)
 
+  // Models discovered by the custom endpoint or the dynamic provider catalog.
   // Any change to the inputs used by discovery invalidates the listed models
   // and any in-flight response bound to the previous destination/credential.
   const invalidateCustomModels = () => {
     modelsRequestRef.current += 1
     setCustomModels([])
     setModelsLoading(false)
+  }
+
+  // Dynamic provider catalog: on error or empty list the static fallback stays
+  // in place (customModels remains []); the selection is never changed here.
+  const fetchDynamicModels = async (provider: AIProvider) => {
+    const requestId = ++modelsRequestRef.current
+    setModelsLoading(true)
+    try {
+      const data = await api.get<{ models: string[] }>(`/ai/providers/${provider}/models`)
+      if (requestId !== modelsRequestRef.current) return
+      const models = data.models ?? []
+      if (models.length === 0) return // static fallback stays in place
+      setCustomModels(models)
+    } catch {
+      // keep the static fallback
+    } finally {
+      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+    }
   }
 
   // Only absolute http(s) endpoints with an explicit host are accepted, as the
@@ -363,8 +386,17 @@ function CreateBotDialog({
     }
   }
 
+  const isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(formData.provider)
+  const availableModels =
+    isDynamicProvider && customModels.length
+      ? customModels
+      : (providerConfigs[formData.provider]?.models ?? [])
+  const invalidDynamicModel =
+    isDynamicProvider && !modelsLoading && !availableModels.includes(formData.model)
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
+    if (isDynamicProvider && (modelsLoading || invalidDynamicModel)) return
     if (formData.provider === 'custom') {
       const model = formData.model
       // trim() only detects blank; the ID is compared and sent verbatim.
@@ -379,8 +411,6 @@ function CreateBotDialog({
     }
     createMutation.mutate(buildCreatePayload())
   }
-
-  const availableModels = providerConfigs[formData.provider]?.models || []
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -446,6 +476,9 @@ function CreateBotDialog({
                       provider: value,
                       model: newModels[0] || '',
                     })
+                    if (DYNAMIC_MODEL_PROVIDERS.includes(value)) {
+                      void fetchDynamicModels(value)
+                    }
                   }}
                 >
                   <SelectTrigger>
@@ -468,7 +501,7 @@ function CreateBotDialog({
                     value={formData.model}
                     onValueChange={(value) => setFormData({ ...formData, model: value })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-invalid={invalidDynamicModel}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -477,6 +510,11 @@ function CreateBotDialog({
                           {model}
                         </SelectItem>
                       ))}
+                      {invalidDynamicModel && formData.model && (
+                        <SelectItem key={formData.model} value={formData.model} disabled>
+                          {formData.model}
+                        </SelectItem>
+                      )}
                     </SelectContent>
                   </Select>
                 </div>
@@ -546,7 +584,14 @@ function CreateBotDialog({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {tCommon('cancel')}
             </Button>
-            <Button type="submit" disabled={createMutation.isPending || !formData.name}>
+            <Button
+              type="submit"
+              disabled={
+                createMutation.isPending ||
+                !formData.name ||
+                (isDynamicProvider && (modelsLoading || invalidDynamicModel))
+              }
+            >
               {createMutation.isPending ? t('creating') : t('createBot')}
             </Button>
           </DialogFooter>
