@@ -242,14 +242,19 @@ func IntentEchoesKey(name string, entities map[string]string, apiKey string) boo
 
 // containsKeyForms reports whether text contains any key form directly or after
 // URL percent-decoding (path and query flavors), so reversible URL encodings
-// of the key are blocked too.
+// of the key are blocked too. Text that still changes after the decode pass
+// budget is not stabilized and is treated as containing the key.
 func containsKeyForms(text string, forms []string) bool {
 	for _, form := range forms {
 		if strings.Contains(text, form) {
 			return true
 		}
 	}
-	for _, decoded := range urlDecodedVariants(text) {
+	variants, stabilized := urlDecodedVariants(text)
+	if !stabilized {
+		return true
+	}
+	for _, decoded := range variants {
 		for _, form := range forms {
 			if strings.Contains(decoded, form) {
 				return true
@@ -260,24 +265,31 @@ func containsKeyForms(text string, forms []string) bool {
 }
 
 // urlDecodedVariants returns the path- and query-decoded candidates (including
-// repeated decodes, so double-encoded forms are caught).
-func urlDecodedVariants(text string) []string {
+// repeated decodes, so double-encoded forms are caught) and whether decoding
+// stabilized within the pass budget. A field that still changes on the last
+// allowed pass is reported as not stabilized so callers fail closed.
+func urlDecodedVariants(text string) ([]string, bool) {
 	if !strings.ContainsAny(text, "%+") {
-		return nil
+		return nil, true
 	}
 	var variants []string
 	for _, query := range []bool{false, true} {
 		current := text
+		stabilized := false
 		for range 3 {
 			decoded := unescapeValidURLBytes(current, query)
 			if decoded == current {
+				stabilized = true
 				break
 			}
 			variants = append(variants, decoded)
 			current = decoded
 		}
+		if !stabilized {
+			return variants, false
+		}
 	}
-	return variants
+	return variants, true
 }
 
 // unescapeValidURLBytes keeps malformed escapes literal so they cannot mask

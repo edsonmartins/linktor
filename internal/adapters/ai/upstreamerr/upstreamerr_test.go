@@ -251,7 +251,11 @@ func TestUpstreamError_ContainsKey_URLEncodedForms(t *testing.T) {
 	assert.True(t, ContainsKey("%zz %73k+test%2B123", specialKey))
 	assert.False(t, ContainsKey("model/sk-test-999", key))
 	assert.False(t, ContainsKey("sk%zz%2Dtest%2D123", key))
-	assert.False(t, ContainsKey("%zz %25252573k-test-123", key))
+	// Decoding that still changes on the last allowed pass is not stabilized
+	// and blocks the field even when a fourth pass would only then reveal the key.
+	assert.True(t, ContainsKey("%zz %25252573k-test-123", key))
+	// Fail-closed: an unstable field is blocked even without the key in it.
+	assert.True(t, ContainsKey("model%2525252Dv2", key))
 }
 
 func TestUpstreamError_KeyForms(t *testing.T) {
