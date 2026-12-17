@@ -15,6 +15,7 @@ const (
 	KindText        Kind = "text"
 	KindTemplate    Kind = "template"
 	KindMedia       Kind = "media"
+	KindMediaGroup  Kind = "media_group"
 	KindInteractive Kind = "interactive"
 	KindReaction    Kind = "reaction"
 )
@@ -71,6 +72,15 @@ type Media struct {
 }
 
 func (Media) Kind() Kind { return KindMedia }
+
+// MediaGroup é um lote/álbum nativo: vários itens entregues numa única chamada
+// do provedor. Caption acompanha somente o primeiro item da entrega.
+type MediaGroup struct {
+	Items   []Media
+	Caption string
+}
+
+func (MediaGroup) Kind() Kind { return KindMediaGroup }
 
 // InteractiveButton is a channel-agnostic quick-reply option. Each Sender maps
 // it to its provider's native control (WhatsApp reply button / list row,
