@@ -21,6 +21,7 @@ type DirectSendInput struct {
 	ContentType string            `json:"content_type,omitempty"`
 	Text        string            `json:"text,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+	Attachments []AttachmentInput `json:"attachments,omitempty"`
 }
 
 // DirectSendResult is the canonical answer to a direct send. The message is
