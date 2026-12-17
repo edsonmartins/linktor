@@ -35,6 +35,13 @@ func TestUpstreamError_New_TruncatesBody(t *testing.T) {
 	assert.Equal(t, 512, utf8.RuneCountInString(e.Body))
 }
 
+func TestUpstreamError_New_TruncatesMultibyteByRunes(t *testing.T) {
+	e := New(402, strings.Repeat("é", 600), "")
+
+	assert.Equal(t, 512, utf8.RuneCountInString(e.Body))
+	assert.Equal(t, 1024, len(e.Body))
+}
+
 func TestUpstreamError_Error_IncludesStatus(t *testing.T) {
 	e := New(402, "credits exhausted", "")
 
