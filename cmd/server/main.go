@@ -86,6 +86,8 @@ import (
 	"github.com/msgfy/linktor/internal/adapters/ai/anthropic"
 	"github.com/msgfy/linktor/internal/adapters/ai/ollama"
 	"github.com/msgfy/linktor/internal/adapters/ai/openai"
+	"github.com/msgfy/linktor/internal/adapters/ai/opencode"
+	"github.com/msgfy/linktor/internal/adapters/ai/openrouter"
 	"github.com/msgfy/linktor/internal/adapters/direto"
 	"github.com/msgfy/linktor/internal/adapters/email"
 	"github.com/msgfy/linktor/internal/adapters/facebook"
@@ -287,6 +289,10 @@ func main() {
 	} else {
 		logger.Info("Ollama provider registered but not available")
 	}
+
+	// Register dedicated global-credential providers (openrouter, opencode-go,
+	// opencode-zen) when their API keys are configured.
+	registerDedicatedAIProviders(aiFactory)
 
 	// Initialize conversation context service
 	contextService := service.NewConversationContextService(contextRepo, nil)
@@ -2348,4 +2354,35 @@ func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AI
 		CustomEndpoint:      true,
 		AllowLocalEndpoints: allowLocalEndpoints,
 	})
+}
+
+// registerDedicatedAIProviders registers the OpenRouter and Opencode Go/Zen
+// providers from env. OPENCODE_API_KEY registers both Opencode variants (the
+// same key serves Go and Zen). Missing or effectively empty keys (trailing
+// spaces/tabs trimmed) only warn (OpenAI pattern).
+func registerDedicatedAIProviders(aiFactory *service.AIProviderFactory) {
+	if key := egress.NormalizeAPIKey(os.Getenv("OPENROUTER_API_KEY")); key != "" {
+		aiFactory.Register(openrouter.NewProvider(&openrouter.ProviderConfig{
+			APIKey:       key,
+			DefaultModel: os.Getenv("OPENROUTER_DEFAULT_MODEL"),
+			SiteURL:      os.Getenv("OPENROUTER_SITE_URL"),
+			AppTitle:     os.Getenv("OPENROUTER_APP_TITLE"),
+		}))
+		logger.Info("OpenRouter provider registered")
+	} else {
+		logger.Warn("OpenRouter API key not configured - provider unavailable")
+	}
+	if key := egress.NormalizeAPIKey(os.Getenv("OPENCODE_API_KEY")); key != "" {
+		aiFactory.Register(opencode.NewGoProvider(&opencode.ProviderConfig{
+			APIKey:       key,
+			DefaultModel: os.Getenv("OPENCODE_GO_DEFAULT_MODEL"),
+		}))
+		aiFactory.Register(opencode.NewZenProvider(&opencode.ProviderConfig{
+			APIKey:       key,
+			DefaultModel: os.Getenv("OPENCODE_ZEN_DEFAULT_MODEL"),
+		}))
+		logger.Info("Opencode Go and Zen providers registered")
+	} else {
+		logger.Warn("OpenCode API key not configured - Opencode providers unavailable")
+	}
 }

@@ -45,7 +45,7 @@ func NewBotHandlerWithEgressPolicy(botService *service.BotServiceImpl, policy eg
 type CreateBotRequest struct {
 	Name         string  `json:"name" binding:"required"`
 	Type         string  `json:"type" binding:"required"`     // customer_service, sales, faq
-	Provider     string  `json:"provider" binding:"required"` // openai, anthropic, ollama, custom
+	Provider     string  `json:"provider" binding:"required"` // openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen
 	Model        string  `json:"model" binding:"required"`
 	SystemPrompt string  `json:"system_prompt"`
 	Temperature  float64 `json:"temperature"`

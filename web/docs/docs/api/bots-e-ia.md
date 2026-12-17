@@ -95,7 +95,7 @@ Campos de `POST /bots`:
 |---|---|---|
 | `name` | sim | Nome do bot |
 | `type` | sim | `ai`, `rule_based` ou `hybrid` |
-| `provider` | sim | `openai`, `anthropic` ou `ollama` |
+| `provider` | sim | `openai`, `anthropic`, `ollama`, `openrouter`, `opencode-go` ou `opencode-zen` |
 | `model` | sim | Um modelo do provedor — consulte `GET /ai/providers` |
 | `system_prompt` | não | Instruções do bot. Há um prompt padrão em inglês se ausente |
 | `temperature` | não | Padrão `0.7` |
@@ -688,9 +688,9 @@ curl -X POST "$LINKTOR_URL/api/v1/ai/complete" \
 ```
 
 - `provider`, `model` e `messages` são obrigatórios. `role` é `system`, `user` ou `assistant`.
-- `provider` precisa ser `openai`, `anthropic` ou `ollama` e estar disponível; `model` precisa estar na
-  lista do provedor. Fora disso: `400 VALIDATION_ERROR` (`Provider not allowed`, `Provider not available`
-  ou `Model not allowed`).
+- `provider` precisa ser `openai`, `anthropic`, `ollama`, `openrouter`, `opencode-go` ou `opencode-zen`
+  e estar disponível; `model` precisa estar na lista do provedor. Fora disso: `400 VALIDATION_ERROR`
+  (`Provider not allowed`, `Provider not available` ou `Model not allowed`).
 - `max_tokens` tem padrão `1024` e teto `4096` (valores maiores são reduzidos ao teto).
   `temperature` tem padrão `0.7`.
 
