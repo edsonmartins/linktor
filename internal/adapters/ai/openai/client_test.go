@@ -329,9 +329,9 @@ func TestClient_CreateChatCompletion_ExtraHeadersLoseToFixedHeaders(t *testing.T
 	require.NoError(t, err)
 
 	h := <-captured
-	assert.Equal(t, "application/json", h.Get("Content-Type"))
-	assert.Equal(t, "Bearer sk-test", h.Get("Authorization"))
-	assert.Equal(t, "org-real", h.Get("OpenAI-Organization"))
+	assert.Equal(t, []string{"application/json"}, h.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, h.Values("Authorization"))
+	assert.Equal(t, []string{"org-real"}, h.Values("OpenAI-Organization"))
 }
 
 func TestClient_CreateChatCompletion_ExtraHeadersCannotSetReservedHeaders(t *testing.T) {
@@ -356,9 +356,9 @@ func TestClient_CreateChatCompletion_ExtraHeadersCannotSetReservedHeaders(t *tes
 	require.NoError(t, err)
 
 	h := <-captured
-	assert.NotContains(t, h, "OpenAI-Organization")
-	assert.Equal(t, "application/json", h.Get("Content-Type"))
-	assert.Equal(t, "Bearer sk-test", h.Get("Authorization"))
+	assert.Empty(t, h.Values("OpenAI-Organization"))
+	assert.Equal(t, []string{"application/json"}, h.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, h.Values("Authorization"))
 }
 
 func TestClient_CreateChatCompletion_NilExtraHeadersUnchanged(t *testing.T) {
@@ -389,7 +389,7 @@ func TestClient_CreateChatCompletion_NilExtraHeadersUnchanged(t *testing.T) {
 	nilHeaders := <-captured
 	baselineHeaders := <-captured
 	assert.Equal(t, nilHeaders, baselineHeaders)
-	assert.Equal(t, "application/json", nilHeaders.Get("Content-Type"))
-	assert.Equal(t, "Bearer sk-test", nilHeaders.Get("Authorization"))
-	assert.NotContains(t, nilHeaders, "OpenAI-Organization")
+	assert.Equal(t, []string{"application/json"}, nilHeaders.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, nilHeaders.Values("Authorization"))
+	assert.Empty(t, nilHeaders.Values("OpenAI-Organization"))
 }
