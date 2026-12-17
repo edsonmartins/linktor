@@ -1019,14 +1019,19 @@ func ValidateProviderAPIKeyInput(raw string) error {
 // requireProviderCredential enforces the provider's credential policy before
 // a write or a bot test: required providers block (400) without an effective
 // credential — the candidate override, a stored global credential or the env
-// snapshot; optional providers (ollama, custom) never block.
+// snapshot; optional providers (ollama, custom) never block. Only the
+// credential-policy sentinels map to 400; credential-store failures and
+// unknown providers propagate unwrapped (internal class).
 func (s *BotServiceImpl) requireProviderCredential(ctx context.Context, provider entity.AIProviderType, botToken string) error {
 	meta, ok := LookupProviderMeta(provider)
 	if !ok || meta.CredentialPolicy != CredentialPolicyRequired {
 		return nil
 	}
 	if _, _, err := s.aiFactory.ResolveCredential(ctx, provider, botToken); err != nil {
-		return errors.New(errors.ErrCodeBadRequest, err.Error())
+		if stderrors.Is(err, ErrProviderCredentialRequired) || stderrors.Is(err, ErrProviderCredentialUnavailable) {
+			return errors.New(errors.ErrCodeBadRequest, err.Error())
+		}
+		return err
 	}
 	return nil
 }
