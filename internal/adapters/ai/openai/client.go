@@ -29,6 +29,7 @@ type Client struct {
 	orgID          string
 	rateLimiter    *rate.Limiter
 	customEndpoint bool
+	extraHeaders   map[string]string
 	mu             sync.RWMutex
 }
 
@@ -42,6 +43,11 @@ type ClientConfig struct {
 	RateLimit           int // requests per minute
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
+	// ExtraHeaders are applied before the fixed headers in setHeaders; the
+	// fixed header names (Content-Type, Authorization, OpenAI-Organization)
+	// are reserved and win any collision even when their fixed value is
+	// omitted. nil is a no-op: requests stay byte-identical.
+	ExtraHeaders map[string]string
 }
 
 // NewClient creates a new OpenAI client
@@ -76,6 +82,7 @@ func NewClient(config *ClientConfig) *Client {
 		orgID:          config.OrgID,
 		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
 		customEndpoint: config.CustomEndpoint,
+		extraHeaders:   config.ExtraHeaders,
 	}
 }
 
@@ -386,6 +393,15 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 
 // setHeaders sets the required headers for API requests
 func (c *Client) setHeaders(req *http.Request) {
+	// Extras go first; the fixed header names stay reserved even when the
+	// fixed value itself is omitted (e.g. OpenAI-Organization without OrgID).
+	for k, v := range c.extraHeaders {
+		switch http.CanonicalHeaderKey(k) {
+		case "Content-Type", "Authorization", "Openai-Organization":
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if !c.customEndpoint || c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
