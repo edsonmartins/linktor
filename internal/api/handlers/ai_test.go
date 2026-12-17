@@ -118,3 +118,86 @@ func TestComplete_AllowsValidRequest(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 512, provider.lastReq.MaxTokens)
 }
+
+// TestAllowedProviders_IncludesDedicatedProviders pins that the three
+// dedicated providers are callable via /ai/complete (spec §6).
+func TestAllowedProviders_IncludesDedicatedProviders(t *testing.T) {
+	for _, p := range []entity.AIProviderType{
+		entity.AIProviderOpenRouter,
+		entity.AIProviderOpenCodeGo,
+		entity.AIProviderOpenCodeZen,
+	} {
+		assert.True(t, allowedProviders[string(p)], "provider %q must be allowed", p)
+	}
+}
+
+// TestComplete_DedicatedProviders_ModelMatrix covers each dedicated provider
+// against the three model-authorization scenarios: valid model, unknown model
+// and empty catalog (fail-closed for the dedicated providers).
+func TestComplete_DedicatedProviders_ModelMatrix(t *testing.T) {
+	for _, p := range []entity.AIProviderType{
+		entity.AIProviderOpenRouter,
+		entity.AIProviderOpenCodeGo,
+		entity.AIProviderOpenCodeZen,
+	} {
+		t.Run(string(p)+"/valid_model", func(t *testing.T) {
+			provider := &fakeAIProvider{name: p, models: []string{"m-1"}}
+			h := newAITestHandler(provider)
+
+			w := doComplete(h, CompletionRequest{
+				Provider: string(p),
+				Model:    "m-1",
+				Messages: []MessageRequest{{Role: "user", Content: "hi"}},
+			})
+
+			require.Equal(t, http.StatusOK, w.Code)
+			require.NotNil(t, provider.lastReq)
+			assert.Equal(t, "m-1", provider.lastReq.Model)
+		})
+
+		t.Run(string(p)+"/unknown_model", func(t *testing.T) {
+			provider := &fakeAIProvider{name: p, models: []string{"m-1"}}
+			h := newAITestHandler(provider)
+
+			w := doComplete(h, CompletionRequest{
+				Provider: string(p),
+				Model:    "m-desconhecido",
+				Messages: []MessageRequest{{Role: "user", Content: "hi"}},
+			})
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "Model not allowed")
+		})
+
+		t.Run(string(p)+"/empty_catalog", func(t *testing.T) {
+			provider := &fakeAIProvider{name: p, models: []string{}}
+			h := newAITestHandler(provider)
+
+			w := doComplete(h, CompletionRequest{
+				Provider: string(p),
+				Model:    "m-1",
+				Messages: []MessageRequest{{Role: "user", Content: "hi"}},
+			})
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "Model not allowed")
+		})
+	}
+}
+
+// TestComplete_OllamaEmptyCatalogStillAllowed pins the legacy escape hatch:
+// an empty Models() list skips the model check for Ollama (criterion 9).
+func TestComplete_OllamaEmptyCatalogStillAllowed(t *testing.T) {
+	provider := &fakeAIProvider{name: entity.AIProviderOllama, models: []string{}}
+	h := newAITestHandler(provider)
+
+	w := doComplete(h, CompletionRequest{
+		Provider: string(entity.AIProviderOllama),
+		Model:    "llama3",
+		Messages: []MessageRequest{{Role: "user", Content: "hi"}},
+	})
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, provider.lastReq)
+	assert.Equal(t, "llama3", provider.lastReq.Model)
+}
