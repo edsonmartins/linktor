@@ -110,7 +110,7 @@ type chatUsage struct {
 // chat posts to {baseURL}/chat/completions with Content-Type, Authorization:
 // Bearer <effective key>, User-Agent linktor/1.0, and x-opencode-session only
 // when sessionID is non-empty. Non-200 responses are read up to
-// upstreamerr.MaxErrorBodyBytes (best-effort) and returned as a sanitized
+// upstreamerr.MaxErrorBodyBytes and returned as a sanitized
 // *upstreamerr.UpstreamError retaining the envelope error.type when present.
 func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (*chatResponse, error) {
 	body, err := json.Marshal(req)
@@ -119,7 +119,7 @@ func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -130,45 +130,21 @@ func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		// Transport errors (including an invalid redirect Location) can embed
-		// upstream text; sanitize before it reaches logs or EscalateReason.
-		return nil, upstreamerr.Wrap(fmt.Errorf("execute request: %w", err), c.apiKey)
+		return nil, upstreamerr.Transport(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamerr.MaxErrorBodyBytes))
-		return nil, upstreamerr.New(resp.StatusCode, errorDiagnostic(raw), c.apiKey)
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, c.apiKey, true)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
 	var result chatResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("unmarshal response: %w", err)
 	}
 	return &result, nil
-}
-
-// errorDiagnostic builds the best-effort diagnostic of a non-200 body: the
-// envelope error type and message when parseable, the raw bytes otherwise
-// (including bodies interrupted or larger than the read budget).
-func errorDiagnostic(raw []byte) string {
-	var envelope struct {
-		Error struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(raw, &envelope) == nil {
-		if envelope.Error.Type != "" && envelope.Error.Message != "" {
-			return envelope.Error.Type + ": " + envelope.Error.Message
-		}
-		if envelope.Error.Message != "" {
-			return envelope.Error.Message
-		}
-	}
-	return string(raw)
 }

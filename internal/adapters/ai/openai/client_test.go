@@ -461,8 +461,8 @@ func (b *countingBody) Read(p []byte) (int, error) {
 
 // TestClient_NonOK_InterruptedBody covers a non-200 response whose declared
 // Content-Length is larger than the fragment written (interrupted body):
-// without the opt-in the legacy read error stands; with it, status and the
-// bytes already read are preserved in the API error.
+// without the opt-in the legacy read error stands; with it, status is
+// preserved without publishing any fragment.
 func TestClient_NonOK_InterruptedBody(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -495,15 +495,15 @@ func TestClient_NonOK_InterruptedBody(t *testing.T) {
 				assert.NotContains(t, err.Error(), "API error (502)")
 				assert.NotContains(t, err.Error(), interruptedBodyFragment)
 			} else {
-				assert.EqualError(t, err, "API error (502): "+interruptedBodyFragment)
+				assert.EqualError(t, err, "API error (502): body unavailable: redaction not guaranteed")
+				assert.NotContains(t, err.Error(), interruptedBodyFragment)
 			}
 		})
 	}
 }
 
 // TestClient_NonOK_OversizedBody covers a non-200 body far above the limit:
-// the client must read only the limit bytes and still report the first limit
-// bytes in the API error.
+// the client must read only the limit bytes and not publish the prefix.
 func TestClient_NonOK_OversizedBody(t *testing.T) {
 	const limit = 64
 	fullBody := strings.Repeat("A", 200) // well above the test limit
@@ -534,7 +534,7 @@ func TestClient_NonOK_OversizedBody(t *testing.T) {
 
 			err := tt.call(client)
 			require.Error(t, err)
-			assert.EqualError(t, err, "API error (429): "+strings.Repeat("A", limit))
+			assert.EqualError(t, err, "API error (429): body unavailable: redaction not guaranteed")
 			assert.Equal(t, int64(limit), readBytes, "only the limit bytes may be read from the body")
 		})
 	}
@@ -582,12 +582,26 @@ func TestClient_RestrictRedirects_CrossOrigin(t *testing.T) {
 
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "redirect outside the original origin")
+				assert.EqualError(t, err, "transport error")
 			} else {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tt.wantHits, atomic.LoadInt32(&targetHits))
 		})
+	}
+}
+
+func TestClient_NonOK_LegacyPreservesRawBody(t *testing.T) {
+	const raw = `{"detail":"body containing \u0073\u006b-test"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(raw))
+	}))
+	defer server.Close()
+
+	for _, call := range []func(*Client) error{callChatCompletion, callEmbedding} {
+		client := NewClient(&ClientConfig{APIKey: "sk-test", BaseURL: server.URL})
+		assert.EqualError(t, call(client), "API error (401): "+raw)
 	}
 }
 

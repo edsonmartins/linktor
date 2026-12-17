@@ -7,11 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"unicode/utf8"
+	"time"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
@@ -262,7 +263,7 @@ func TestOpenRouterProvider_Complete_SanitizesUpstreamError(t *testing.T) {
 	assert.NotContains(t, diag, "sk-or-secret")
 }
 
-func TestOpenRouterProvider_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
+func TestOpenRouterProvider_InterruptedBodyKeepsStatusWithoutPublishingBody(t *testing.T) {
 	const (
 		apiKey = "sk-or-secret"
 		marker = "unauthorized key"
@@ -298,8 +299,8 @@ func TestOpenRouterProvider_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			full := []byte(`{"error":{"message":"` + marker + ` ` + apiKey + ` trailing detail` + strings.Repeat("x", 32) + `"}}`)
-			partial := full[:64] // contains the key; smaller than the read limit
+			// A valid envelope is still untrustworthy if the HTTP read fails.
+			partial := []byte(`{"error":{"message":"` + marker + ` \u0073\u006b-or-secret"}}`)
 			require.Less(t, len(partial), upstreamerr.MaxErrorBodyBytes)
 
 			captured := make(chan http.Header, 1)
@@ -328,14 +329,14 @@ func TestOpenRouterProvider_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
 
 			diag := sanitizedDiagnostic(t, err)
 			assert.Contains(t, diag, "API error ("+strconv.Itoa(tt.status)+")")
-			assert.Contains(t, diag, "[redacted]")
-			assert.Contains(t, diag, marker)
+			assert.Contains(t, diag, "body unavailable")
+			assert.NotContains(t, diag, marker)
 			assert.NotContains(t, diag, apiKey)
 		})
 	}
 }
 
-func TestOpenRouterProvider_OversizedBodyKeepsStatusAndRedacts(t *testing.T) {
+func TestOpenRouterProvider_OversizedBodyKeepsStatusWithoutPublishingBody(t *testing.T) {
 	const apiKey = "sk-or-secret"
 	body := []byte(`{"error":{"code":429,"message":"rate limited for key ` + apiKey + ` ` +
 		strings.Repeat("x", upstreamerr.MaxErrorBodyBytes+1024) + `"}}`)
@@ -356,9 +357,8 @@ func TestOpenRouterProvider_OversizedBodyKeepsStatusAndRedacts(t *testing.T) {
 	var ue *upstreamerr.UpstreamError
 	require.ErrorAs(t, err, &ue)
 	assert.Equal(t, http.StatusTooManyRequests, ue.StatusCode)
-	assert.Contains(t, ue.Body, "[redacted]")
+	assert.Contains(t, ue.Body, "body unavailable")
 	assert.NotContains(t, ue.Body, apiKey)
-	assert.Equal(t, upstreamerr.MaxDiagnosticRunes, utf8.RuneCountInString(ue.Body))
 }
 
 func TestOpenRouterProvider_ModelsFromCatalog(t *testing.T) {
@@ -456,8 +456,39 @@ func TestOpenRouterProvider_BlocksCrossOriginRedirect(t *testing.T) {
 	assert.Zero(t, atomic.LoadInt32(&targetHits), "redirect target must not receive the request")
 	assert.NotContains(t, err.Error(), key)
 	diag := sanitizedDiagnostic(t, err)
-	assert.Contains(t, diag, "redirect outside the original origin")
+	assert.Contains(t, diag, "transport error")
+	assert.NotContains(t, diag, target.URL)
 	assert.NotContains(t, diag, key)
+}
+
+func TestOpenRouterProvider_TransportDiagnosticOmitsLocation(t *testing.T) {
+	const location = "http://%zz/%73%6b-or-secret?private=query#private-fragment"
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusFound)
+	})
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{})
+	require.Error(t, err)
+	var cause *url.Error
+	require.ErrorAs(t, err, &cause)
+	assert.Contains(t, cause.Error(), location)
+	assert.Equal(t, "OpenRouter completion failed: transport error", err.Error())
+	assert.Equal(t, "transport error", sanitizedDiagnostic(t, err))
+}
+
+func TestOpenRouterProvider_TransportDiagnosticPreservesTimeout(t *testing.T) {
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(75 * time.Millisecond)
+	})
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL, Timeout: 20 * time.Millisecond})
+	_, err := p.Embed(context.Background(), &service.EmbeddingRequest{})
+	require.Error(t, err)
+	var cause *url.Error
+	require.ErrorAs(t, err, &cause)
+	assert.True(t, cause.Timeout())
+	assert.Equal(t, "transport error", err.Error())
+	assert.Equal(t, "transport error", sanitizedDiagnostic(t, err))
 }
 
 func TestOpenRouterProvider_Complete_RejectsKeyEcho(t *testing.T) {
@@ -602,11 +633,11 @@ func TestOpenRouterProvider_ParsedErrorRedactsDecodedKey(t *testing.T) {
 	assert.NotContains(t, diag, key)
 }
 
-func TestOpenRouterProvider_FallbackRedactsJSONEscapedKey(t *testing.T) {
-	const key = `sk-"esc"`
+func TestOpenRouterProvider_UnrecognizedBodyDoesNotPublishUnicodeEscapes(t *testing.T) {
+	const key = "sk-or-secret"
 	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"detail":"bad key sk-\"esc\""}`))
+		_, _ = w.Write([]byte(`{"detail":"bad key \u0073\u006b-or-secret"}`))
 	})
 	defer server.Close()
 
@@ -617,14 +648,15 @@ func TestOpenRouterProvider_FallbackRedactsJSONEscapedKey(t *testing.T) {
 	require.Error(t, err)
 
 	diag := sanitizedDiagnostic(t, err)
-	assert.Contains(t, diag, "[redacted]")
-	assert.NotContains(t, diag, `sk-\"esc\"`)
+	assert.Equal(t, "API error (401): body unavailable: redaction not guaranteed", diag)
+	assert.NotContains(t, err.Error(), `\u0073\u006b-or-secret`)
 	assert.NotContains(t, diag, key)
 }
 
 func TestOpenRouterProvider_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 	const key = "sk-or-midsecret"
-	partial := []byte(`{"error":{"message":"bad key ` + key[:len(key)-3])
+	const fragment = `\u0073\u006b-or-midse\u00`
+	partial := []byte(`{"error":{"message":"bad key ` + fragment)
 
 	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -646,8 +678,28 @@ func TestOpenRouterProvider_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 
 	diag := sanitizedDiagnostic(t, err)
 	assert.Contains(t, diag, "API error (402)")
-	assert.Contains(t, diag, "bad key")
-	assert.NotContains(t, diag, key[:len(key)-3])
+	assert.NotContains(t, diag, "bad key")
+	assert.NotContains(t, diag, fragment)
+}
+
+func TestOpenRouterProvider_ClassifyIntent_RejectsDecodedKey(t *testing.T) {
+	const key = "sk-or-test"
+	for name, content := range map[string]string{
+		"intent":       `{"intent":"\u0073\u006b-or-test"}`,
+		"entity key":   `{"intent":"question","entities":{"\u0073\u006b-or-test":"value"}}`,
+		"entity value": `{"intent":"question","entities":{"field":"\u0073\u006b-or-test"}}`,
+		"partial decode": `{"intent":"question","entities":{"field":"\u0073\u006b-or-test"},` +
+			`"confidence":"invalid"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewProvider(&ProviderConfig{APIKey: key, baseURL: completionServer(t, content).URL})
+			result, err := p.ClassifyIntent(context.Background(), &service.IntentClassificationRequest{})
+			require.Error(t, err)
+			assert.Nil(t, result)
+			assert.NotContains(t, err.Error(), key)
+			assert.NotContains(t, sanitizedDiagnostic(t, err), key)
+		})
+	}
 }
 
 func TestOpenRouterProvider_ClassifyIntent_AnalyzeSentiment(t *testing.T) {

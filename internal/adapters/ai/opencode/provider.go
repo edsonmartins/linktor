@@ -275,6 +275,11 @@ Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
 		}
 	}
 
+	if upstreamerr.IntentEchoesKey(result.Intent, result.Entities, p.apiKey) {
+		return nil, fmt.Errorf("intent classification failed: %w",
+			upstreamerr.New(0, "response contains the API key", p.apiKey))
+	}
+
 	intent := entity.NewIntent(result.Intent, result.Confidence)
 	if result.Entities != nil {
 		for k, v := range result.Entities {

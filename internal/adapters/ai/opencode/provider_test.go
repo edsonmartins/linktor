@@ -348,6 +348,28 @@ func TestOpencodeProvider_Complete_RejectsKeyEcho(t *testing.T) {
 	}
 }
 
+func TestOpencodeProvider_ClassifyIntent_RejectsDecodedKey(t *testing.T) {
+	const key = "sk-oc-test"
+	for name, content := range map[string]string{
+		"intent":       `{"intent":"\u0073\u006b-oc-test"}`,
+		"entity key":   `{"intent":"question","entities":{"\u0073\u006b-oc-test":"value"}}`,
+		"entity value": `{"intent":"question","entities":{"field":"\u0073\u006b-oc-test"}}`,
+		"partial decode": `{"intent":"question","entities":{"field":"\u0073\u006b-oc-test"},` +
+			`"confidence":"invalid"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := goProvider(completionServer(t, content).URL)
+			result, err := p.ClassifyIntent(context.Background(), &service.IntentClassificationRequest{})
+			require.Error(t, err)
+			assert.Nil(t, result)
+			assert.NotContains(t, err.Error(), key)
+			var diag interface{ SanitizedUpstreamDiagnostic() string }
+			require.ErrorAs(t, err, &diag)
+			assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), key)
+		})
+	}
+}
+
 func TestOpencodeProvider_ClassifyIntent_AnalyzeSentiment(t *testing.T) {
 	t.Run("intent parsed", func(t *testing.T) {
 		srv := completionServer(t, `{"intent":"question","confidence":0.9}`)

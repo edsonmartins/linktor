@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,11 +41,40 @@ func New(statusCode int, body, apiKey string) *UpstreamError {
 	return &UpstreamError{StatusCode: statusCode, Body: sanitize(body, apiKey)}
 }
 
-// Wrap extracts the status from the "API error (<status>): " prefix produced by
-// openai.Client when present; the remaining text (or the whole err.Error()
-// when there is no prefix) becomes the sanitized Body. StatusCode is 0 when no
-// prefix is present. apiKey is normalized like New.
+// Transport retains the cause for errors.Is/As without rendering any URL or
+// redirect Location that net/http may have included.
+func Transport(cause error) *UpstreamError {
+	return &UpstreamError{Body: "transport error", cause: cause}
+}
+
+// ReadHTTPError publishes only decoded envelope fields from a complete body.
+// A body that fills the budget is discarded: EOF was not observed within it.
+func ReadHTTPError(resp *http.Response, limit int64, apiKey string, includeType bool) *UpstreamError {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err == nil && int64(len(raw)) < limit {
+		var envelope struct {
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Error.Message != "" {
+			message := envelope.Error.Message
+			if includeType && envelope.Error.Type != "" {
+				message = envelope.Error.Type + ": " + message
+			}
+			return New(resp.StatusCode, message, apiKey)
+		}
+	}
+	return &UpstreamError{StatusCode: resp.StatusCode, Body: "body unavailable: redaction not guaranteed"}
+}
+
+// Wrap passes through a sanitized error or extracts the "API error (<status>): "
+// prefix from a plain error, then sanitizes the remaining text like New.
 func Wrap(err error, apiKey string) *UpstreamError {
+	if upstream, ok := err.(*UpstreamError); ok {
+		return upstream
+	}
 	text := err.Error()
 	statusCode := 0
 	if rest, ok := strings.CutPrefix(text, "API error ("); ok {
@@ -83,6 +114,19 @@ func ContainsKey(text, apiKey string) bool {
 	}
 	for _, form := range keyForms(key) {
 		if strings.Contains(text, form) {
+			return true
+		}
+	}
+	return false
+}
+
+// IntentEchoesKey checks the caller-visible fields after intent JSON decoding.
+func IntentEchoesKey(name string, entities map[string]string, apiKey string) bool {
+	if ContainsKey(name, apiKey) {
+		return true
+	}
+	for k, v := range entities {
+		if ContainsKey(k, apiKey) || ContainsKey(v, apiKey) {
 			return true
 		}
 	}
