@@ -2,9 +2,11 @@ package modelcatalog
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -255,4 +257,74 @@ func TestCatalog_Refresh_SendsUserAgentWithoutAuth(t *testing.T) {
 	require.NoError(t, c.Refresh(context.Background()))
 	req = <-requests
 	assert.NotContains(t, req.Header, "Authorization")
+}
+
+func TestCatalog_Refresh_TransportErrorOmitsURLAndCause(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close() // connection refused: net/http's error carries the URL and cause
+
+	c := NewCatalog(srv.URL+"/private-gateway-path?token=sk-catalog-secret", "")
+	err := c.Refresh(context.Background())
+
+	require.Error(t, err)
+	assert.Equal(t, "model catalog fetch failed", err.Error())
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr, "cause must stay reachable programmatically")
+	assert.Contains(t, urlErr.Error(), "private-gateway-path")
+	for _, forbidden := range []string{srv.URL, "private-gateway-path", "sk-catalog-secret", "http://", "refused", "dial", "connect"} {
+		assert.NotContains(t, err.Error(), forbidden)
+	}
+}
+
+func TestCatalog_Refresh_RedirectErrorOmitsLocation(t *testing.T) {
+	const location = "http://%zz/private-location?token=sk-catalog-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL+"/models", "")
+	err := c.Refresh(context.Background())
+
+	require.Error(t, err)
+	assert.Equal(t, "model catalog fetch failed", err.Error())
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	for _, forbidden := range []string{srv.URL, location, "private-location", "sk-catalog-secret", "%zz", "http://"} {
+		assert.NotContains(t, err.Error(), forbidden)
+	}
+}
+
+func TestCatalog_Refresh_NonOKOmitsURLKeepsStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL+"/private-gateway-path", "")
+	err := c.Refresh(context.Background())
+
+	require.Error(t, err)
+	assert.Equal(t, "model catalog fetch failed: unexpected status 500", err.Error())
+	assert.NotContains(t, err.Error(), srv.URL)
+	assert.NotContains(t, err.Error(), "private-gateway-path")
+}
+
+func TestCatalog_Refresh_DecodeErrorOmitsBodyAndURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `not json sk-catalog-secret`)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL+"/private-gateway-path", "")
+	err := c.Refresh(context.Background())
+
+	require.Error(t, err)
+	assert.Equal(t, "model catalog fetch failed", err.Error())
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, err, &syntaxErr, "cause must stay reachable programmatically")
+	for _, forbidden := range []string{srv.URL, "private-gateway-path", "sk-catalog-secret", "not json", "invalid character"} {
+		assert.NotContains(t, err.Error(), forbidden)
+	}
 }

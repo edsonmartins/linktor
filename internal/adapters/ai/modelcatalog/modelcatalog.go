@@ -17,6 +17,26 @@ import (
 // maxCatalogBytes caps how much of a /models response is read into memory.
 const maxCatalogBytes = 1 << 20 // 1 MiB
 
+// FetchError is a fixed catalog fetch diagnostic: it never renders the URL or
+// the underlying cause, which stays reachable through Unwrap.
+type FetchError struct {
+	StatusCode int // HTTP status when the gateway answered a non-200 response
+	cause      error
+}
+
+// Error returns the fixed diagnostic, adding the status when the gateway
+// answered a non-200 response.
+func (e *FetchError) Error() string {
+	if e.StatusCode != 0 {
+		return fmt.Sprintf("model catalog fetch failed: unexpected status %d", e.StatusCode)
+	}
+	return "model catalog fetch failed"
+}
+
+// Unwrap exposes the cause for errors.Is/As checks; the rendered message stays
+// fixed.
+func (e *FetchError) Unwrap() error { return e.cause }
+
 // Catalog caches the model ids exposed by a gateway's public /models endpoint.
 type Catalog struct {
 	modelsURL  string
@@ -96,25 +116,25 @@ func (c *Catalog) Models() []string {
 func (c *Catalog) fetch(ctx context.Context) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.modelsURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, &FetchError{cause: err}
 	}
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("modelcatalog: GET %s: %w", c.modelsURL, err)
+		return nil, &FetchError{cause: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("modelcatalog: GET %s: unexpected status %d", c.modelsURL, resp.StatusCode)
+		return nil, &FetchError{StatusCode: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("modelcatalog: read GET %s: %w", c.modelsURL, err)
+		return nil, &FetchError{cause: err}
 	}
 	if len(body) > maxCatalogBytes {
-		return nil, fmt.Errorf("modelcatalog: GET %s: response exceeds %d bytes", c.modelsURL, maxCatalogBytes)
+		return nil, &FetchError{}
 	}
 	var payload struct {
 		Data []struct {
@@ -122,7 +142,7 @@ func (c *Catalog) fetch(ctx context.Context) ([]string, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("modelcatalog: decode GET %s: %w", c.modelsURL, err)
+		return nil, &FetchError{cause: err}
 	}
 	models := make([]string, 0, len(payload.Data))
 	for _, entry := range payload.Data {

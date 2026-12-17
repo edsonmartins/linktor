@@ -3,9 +3,11 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -466,6 +469,38 @@ func TestOpencodeProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	p := goProvider(srv.URL)
 	assert.Empty(t, p.Models())
 	assert.True(t, p.IsAvailable())
+}
+
+func TestNewProvider_CatalogFailureLogOmitsURLAndCause(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	baseURL := srv.URL + "/private-gateway-path"
+	srv.Close() // connection refused: net/http's error carries the URL and cause
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	oldStderr := os.Stderr
+	os.Stderr = w
+	defer func() {
+		os.Stderr = oldStderr
+		_ = logger.Init("error", "json")
+	}()
+	require.NoError(t, logger.Init("warn", "json"))
+
+	NewGoProvider(&ProviderConfig{APIKey: "sk-oc-test", baseURL: baseURL})
+
+	os.Stderr = oldStderr
+	require.NoError(t, w.Close())
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.NoError(t, logger.Init("error", "json"))
+
+	logged := string(out)
+	assert.Contains(t, logged, "model catalog refresh failed")
+	assert.Contains(t, logged, "model catalog fetch failed")
+	for _, forbidden := range []string{srv.URL, "private-gateway-path", "http://", "refused", "dial", "connect"} {
+		assert.NotContains(t, logged, forbidden)
+	}
 }
 
 func TestProvider_CatalogFetchSendsUAWithoutAuth(t *testing.T) {

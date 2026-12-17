@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -174,7 +176,7 @@ func TestOpenRouterProvider_AttributionHeadersAbsentWhenNotSet(t *testing.T) {
 	assert.Empty(t, h.Values("X-Title"))
 }
 
-func TestOpenRouterProvider_RedactsEchoedEffectiveKey(t *testing.T) {
+func TestOpenRouterProvider_WithholdsEchoedEffectiveKey(t *testing.T) {
 	captured := make(chan string, 1)
 	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -204,8 +206,9 @@ func TestOpenRouterProvider_RedactsEchoedEffectiveKey(t *testing.T) {
 	var ue *upstreamerr.UpstreamError
 	require.ErrorAs(t, err, &ue)
 	diag := ue.SanitizedUpstreamDiagnostic()
-	assert.Contains(t, diag, "API error (401)")
-	assert.Contains(t, diag, "[redacted]")
+	assert.Equal(t, "API error (401): error code 401: message withheld: free text not redactable", diag)
+	assert.NotContains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, "bad key")
 	assert.NotContains(t, diag, "sk-or-secret")
 }
 
@@ -258,8 +261,9 @@ func TestOpenRouterProvider_Complete_SanitizesUpstreamError(t *testing.T) {
 	require.Error(t, err)
 
 	diag := sanitizedDiagnostic(t, err)
-	assert.Contains(t, diag, "API error (402)")
-	assert.Contains(t, diag, "[redacted]")
+	assert.Equal(t, "API error (402): error code 402: message withheld: free text not redactable", diag)
+	assert.NotContains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, "credits exhausted")
 	assert.NotContains(t, diag, "sk-or-secret")
 }
 
@@ -423,8 +427,9 @@ func TestOpenRouterProvider_Embed_Delegates(t *testing.T) {
 		var ue *upstreamerr.UpstreamError
 		require.ErrorAs(t, err, &ue)
 		diag := ue.SanitizedUpstreamDiagnostic()
-		assert.Contains(t, diag, "API error (401)")
-		assert.Contains(t, diag, "[redacted]")
+		assert.Equal(t, "API error (401): error code 401: message withheld: free text not redactable", diag)
+		assert.NotContains(t, diag, "[redacted]")
+		assert.NotContains(t, diag, "bad key")
 		assert.NotContains(t, diag, "sk-or-secret")
 	})
 }
@@ -525,7 +530,8 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 	tests := []struct {
 		name         string
 		buildChoices func(key string) []any
-		wantRedacted bool
+		wantDiag     string
+		wantAbsent   []string
 	}{
 		{
 			name: "choice error object",
@@ -537,7 +543,8 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 					"error":         map[string]any{"code": 502, "message": "upstream failed for key " + key},
 				}}
 			},
-			wantRedacted: true,
+			wantDiag:   "error code 502: message withheld: free text not redactable",
+			wantAbsent: []string{"upstream failed"},
 		},
 		{
 			name: "choice error string",
@@ -549,7 +556,8 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 					"error":         "bad key " + key,
 				}}
 			},
-			wantRedacted: true,
+			wantDiag:   "message withheld: free text not redactable",
+			wantAbsent: []string{"bad key"},
 		},
 		{
 			name: "finish reason error with error object",
@@ -561,7 +569,8 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 					"error":         map[string]any{"code": 502, "message": "provider failed for key " + key},
 				}}
 			},
-			wantRedacted: true,
+			wantDiag:   "error code 502: message withheld: free text not redactable",
+			wantAbsent: []string{"provider failed"},
 		},
 		{
 			name: "finish reason error only",
@@ -572,6 +581,7 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 					"finish_reason": "error",
 				}}
 			},
+			wantDiag: "OpenRouter choice reported an error",
 		},
 	}
 	for _, tt := range tests {
@@ -601,15 +611,17 @@ func TestOpenRouterProvider_Complete_RejectsChoiceError(t *testing.T) {
 			assert.Nil(t, resp)
 			assert.NotContains(t, err.Error(), effectiveKey)
 			diag := sanitizedDiagnostic(t, err)
+			assert.Equal(t, tt.wantDiag, diag)
 			assert.NotContains(t, diag, effectiveKey)
-			if tt.wantRedacted {
-				assert.Contains(t, diag, "[redacted]")
+			for _, absent := range tt.wantAbsent {
+				assert.NotContains(t, diag, absent)
+				assert.NotContains(t, err.Error(), absent)
 			}
 		})
 	}
 }
 
-func TestOpenRouterProvider_ParsedErrorRedactsDecodedKey(t *testing.T) {
+func TestOpenRouterProvider_ParsedErrorWithholdsDecodedKey(t *testing.T) {
 	const key = `sk-"esc"`
 	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
 		payload, err := json.Marshal(map[string]any{
@@ -629,8 +641,208 @@ func TestOpenRouterProvider_ParsedErrorRedactsDecodedKey(t *testing.T) {
 	assert.NotContains(t, err.Error(), key)
 
 	diag := sanitizedDiagnostic(t, err)
-	assert.Contains(t, diag, "[redacted]")
+	assert.Equal(t, "API error (401): error code 401: message withheld: free text not redactable", diag)
+	assert.NotContains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, "bad key")
 	assert.NotContains(t, diag, key)
+}
+
+func TestOpenRouterProvider_EnvelopeWithholdsEncodedKeys(t *testing.T) {
+	const key = `sk-"esc"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantDiag string
+		absent   []string
+	}{
+		{
+			name:     "known numeric code with raw key",
+			status:   http.StatusPaymentRequired,
+			body:     `{"error":{"code":402,"message":"credits exhausted for key sk-or-secret"}}`,
+			wantDiag: "API error (402): error code 402: message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "credits exhausted"},
+		},
+		{
+			name:     "known string code with JSON-escaped key",
+			status:   http.StatusUnauthorized,
+			body:     `{"error":{"code":"invalid_key","message":"bad key ` + escaped + `"}}`,
+			wantDiag: "API error (401): error code invalid_key: message withheld: free text not redactable",
+			absent:   []string{key, escaped, "bad key"},
+		},
+		{
+			name:     "known numeric code with unicode-escaped key",
+			status:   http.StatusTooManyRequests,
+			body:     `{"error":{"code":429,"message":"rate limited for key \u0073\u006b-or-secret"}}`,
+			wantDiag: "API error (429): error code 429: message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", `\u0073\u006b`, "rate limited"},
+		},
+		{
+			name:     "known numeric code with percent-encoded key",
+			status:   http.StatusForbidden,
+			body:     `{"error":{"code":403,"message":"denied for key %73%6b-or-secret"}}`,
+			wantDiag: "API error (403): error code 403: message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "%73%6b", "denied"},
+		},
+		{
+			name:     "unknown code with key in code and message",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"code":"sk-or-secret","message":"leaked sk-or-secret"}}`,
+			wantDiag: "API error (400): message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "leaked"},
+		},
+		{
+			name:     "unknown numeric code and type",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"type":"sk-or-secret","code":999,"message":"internal details"}}`,
+			wantDiag: "API error (400): message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "internal details"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			})
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+			_, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages: []service.Message{{Role: "user", Content: "Hi"}},
+			})
+			require.Error(t, err)
+
+			diag := sanitizedDiagnostic(t, err)
+			assert.Equal(t, tt.wantDiag, diag)
+			for _, absent := range tt.absent {
+				assert.NotContains(t, diag, absent)
+				assert.NotContains(t, err.Error(), absent)
+			}
+		})
+	}
+}
+
+func TestOpenRouterProvider_Complete_TopLevelErrorEnvelope(t *testing.T) {
+	const key = `sk-"esc"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+
+	tests := []struct {
+		name     string
+		body     string
+		wantDiag string
+		absent   []string
+	}{
+		{
+			name:     "known code with raw key",
+			body:     `{"error":{"code":402,"message":"credits exhausted for key sk-or-secret"}}`,
+			wantDiag: "API error (200): error code 402: message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "credits exhausted"},
+		},
+		{
+			name:     "invalid_key with unicode-escaped key",
+			body:     `{"error":{"code":"invalid_key","message":"bad key \u0073\u006b-or-secret"}}`,
+			wantDiag: "API error (200): error code invalid_key: message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", `\u0073\u006b`, "bad key"},
+		},
+		{
+			name:     "known code with JSON-escaped key",
+			body:     `{"error":{"code":401,"message":"bad key ` + escaped + `"}}`,
+			wantDiag: "API error (200): error code 401: message withheld: free text not redactable",
+			absent:   []string{key, escaped, "bad key"},
+		},
+		{
+			name:     "unknown code with percent-encoded key",
+			body:     `{"error":{"code":"sk-or-secret","message":"leaked %73%6b-or-secret"}}`,
+			wantDiag: "API error (200): message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "%73%6b", "leaked"},
+		},
+		{
+			name:     "plain string error with key",
+			body:     `{"error":"bad key sk-or-secret"}`,
+			wantDiag: "API error (200): message withheld: free text not redactable",
+			absent:   []string{"sk-or-secret", "bad key"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			})
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+			resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages: []service.Message{{Role: "user", Content: "Hi"}},
+			})
+			require.Error(t, err)
+			assert.Nil(t, resp)
+
+			diag := sanitizedDiagnostic(t, err)
+			assert.Equal(t, tt.wantDiag, diag)
+			for _, absent := range tt.absent {
+				assert.NotContains(t, diag, absent)
+				assert.NotContains(t, err.Error(), absent)
+			}
+		})
+	}
+}
+
+func TestOpenRouterProvider_ClassifyIntent_TopLevelErrorEnvelope(t *testing.T) {
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"rate limited for key sk-or-secret"}}`))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-secret", baseURL: server.URL})
+	result, err := p.ClassifyIntent(context.Background(), &service.IntentClassificationRequest{Message: "Hi"})
+	require.Error(t, err)
+	assert.Nil(t, result)
+
+	diag := sanitizedDiagnostic(t, err)
+	assert.Equal(t, "API error (200): error code 429: message withheld: free text not redactable", diag)
+	assert.NotContains(t, diag, "sk-or-secret")
+	assert.NotContains(t, diag, "rate limited")
+}
+
+func TestNewProvider_CatalogFailureLogOmitsURLAndCause(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	baseURL := srv.URL + "/private-gateway-path"
+	srv.Close() // connection refused: net/http's error carries the URL and cause
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	oldStderr := os.Stderr
+	os.Stderr = w
+	defer func() {
+		os.Stderr = oldStderr
+		_ = logger.Init("error", "json")
+	}()
+	require.NoError(t, logger.Init("warn", "json"))
+
+	NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: baseURL})
+
+	os.Stderr = oldStderr
+	require.NoError(t, w.Close())
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.NoError(t, logger.Init("error", "json"))
+
+	logged := string(out)
+	assert.Contains(t, logged, "model catalog refresh failed")
+	assert.Contains(t, logged, "model catalog fetch failed")
+	for _, forbidden := range []string{srv.URL, "private-gateway-path", "http://", "refused", "dial", "connect"} {
+		assert.NotContains(t, logged, forbidden)
+	}
 }
 
 func TestOpenRouterProvider_UnrecognizedBodyDoesNotPublishUnicodeEscapes(t *testing.T) {
