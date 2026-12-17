@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -223,4 +224,49 @@ func TestUpstreamError_ContainsKey(t *testing.T) {
 	assert.True(t, ContainsKey("bad key "+escaped, key))
 	assert.False(t, ContainsKey("no credential here", key))
 	assert.False(t, ContainsKey("sk-\"<secret>", ""))
+}
+
+func TestUpstreamError_ContainsKey_URLEncodedForms(t *testing.T) {
+	const key = "sk-test-123"
+	for name, text := range map[string]string{
+		"percent dashes":        "model/sk%2Dtest%2D123",
+		"percent first letters": "%73%6B%2Dtest-123",
+		"lowercase hex":         "%73k%2dtest%2d123",
+		"double encoded":        "model/%2573k-test-123",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.True(t, ContainsKey(text, key))
+		})
+	}
+
+	const specialKey = "sk test+123"
+	assert.True(t, ContainsKey("prefix/"+url.PathEscape(specialKey), specialKey))
+	assert.True(t, ContainsKey("prefix/"+url.QueryEscape(specialKey), specialKey))
+	assert.False(t, ContainsKey("model/sk-test-999", key))
+}
+
+func TestUpstreamError_KeyForms(t *testing.T) {
+	forms := NewKeyForms("sk-test-123 \t ")
+	assert.True(t, forms.Contains("raw sk-test-123"))
+	assert.True(t, forms.Contains("sk%2Dtest%2D123"))
+	assert.False(t, forms.Contains("no credential here"))
+	assert.False(t, NewKeyForms(" \t ").Contains("anything"))
+}
+
+func TestUpstreamError_IntentEchoesKey_URLEncoded(t *testing.T) {
+	const key = "sk-test-123"
+	assert.True(t, IntentEchoesKey("%73k-test-123", nil, key))
+	assert.True(t, IntentEchoesKey("question", map[string]string{"field": "sk%2Dtest%2D123"}, key))
+	assert.True(t, IntentEchoesKey("question", map[string]string{"sk%2Dtest%2D123": "value"}, key))
+	assert.False(t, IntentEchoesKey("question", map[string]string{"field": "value"}, key))
+}
+
+func TestUpstreamError_New_RedactsURLEncodedKey(t *testing.T) {
+	const key = `sk-"esc"`
+	encoded := url.PathEscape(key)
+
+	e := New(401, "bad key "+encoded, key)
+
+	assert.NotContains(t, e.Body, encoded)
+	assert.Contains(t, e.Body, "[redacted]")
 }

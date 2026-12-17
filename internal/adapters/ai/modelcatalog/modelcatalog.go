@@ -117,8 +117,9 @@ func (c *Catalog) Models() []string {
 // ModelsWithoutKey excludes IDs containing the inference credential before
 // they are exposed to callers. Catalog requests themselves remain unauthenticated.
 func (c *Catalog) ModelsWithoutKey(apiKey string) []string {
+	keyForms := upstreamerr.NewKeyForms(apiKey)
 	return slices.DeleteFunc(c.Models(), func(id string) bool {
-		return upstreamerr.ContainsKey(id, apiKey)
+		return keyForms.Contains(id)
 	})
 }
 

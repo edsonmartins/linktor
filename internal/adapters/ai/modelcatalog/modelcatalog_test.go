@@ -360,3 +360,16 @@ func TestCatalog_Refresh_DecodeErrorOmitsBodyAndURL(t *testing.T) {
 		assert.NotContains(t, err.Error(), forbidden)
 	}
 }
+
+func TestCatalog_ModelsWithoutKey_BlocksLiteralJSONAndURLForms(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-cat/secret"},{"id":"sk-cat\\/secret"},{"id":"sk-cat%2Fsecret"},{"id":"%73k-cat/secret"},{"id":"public"}]}`)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL, "")
+	require.NoError(t, c.Refresh(context.Background()))
+
+	assert.Equal(t, []string{"public"}, c.ModelsWithoutKey("sk-cat/secret \t"))
+}

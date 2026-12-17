@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -191,37 +192,97 @@ func (e *UpstreamError) Unwrap() error { return e.cause }
 // equals Error.
 func (e *UpstreamError) SanitizedUpstreamDiagnostic() string { return e.Error() }
 
-// ContainsKey reports whether text contains the effective API key in raw or
-// JSON-escaped form.
-func ContainsKey(text, apiKey string) bool {
+// KeyForms holds the precomputed representations of the effective API key
+// that must never be published: raw, JSON-escaped and URL-encoded forms. Build
+// it once with NewKeyForms and reuse it across many checks.
+type KeyForms struct {
+	key   string
+	forms []string
+}
+
+// NewKeyForms normalizes apiKey and precomputes its forms. An empty key yields
+// a KeyForms that matches nothing.
+func NewKeyForms(apiKey string) KeyForms {
 	key := egress.NormalizeAPIKey(apiKey)
 	if key == "" {
+		return KeyForms{}
+	}
+	return KeyForms{key: key, forms: keyForms(key)}
+}
+
+// Contains reports whether text contains the key in any precomputed form,
+// directly or after URL percent-decoding.
+func (k KeyForms) Contains(text string) bool {
+	if k.key == "" {
 		return false
 	}
-	for _, form := range keyForms(key) {
-		if strings.Contains(text, form) {
-			return true
-		}
-	}
-	return false
+	return containsKeyForms(text, k.forms)
+}
+
+// ContainsKey reports whether text contains the effective API key in raw,
+// JSON-escaped or URL-encoded form, or URL-decodes to a text containing it.
+func ContainsKey(text, apiKey string) bool {
+	return NewKeyForms(apiKey).Contains(text)
 }
 
 // IntentEchoesKey checks the caller-visible fields after intent JSON decoding.
 func IntentEchoesKey(name string, entities map[string]string, apiKey string) bool {
-	if ContainsKey(name, apiKey) {
+	forms := NewKeyForms(apiKey)
+	if forms.Contains(name) {
 		return true
 	}
 	for k, v := range entities {
-		if ContainsKey(k, apiKey) || ContainsKey(v, apiKey) {
+		if forms.Contains(k) || forms.Contains(v) {
 			return true
 		}
 	}
 	return false
 }
 
-// sanitize redacts the effective API key from text (raw and JSON-escaped
-// forms), drops a key fragment cut at the end of a truncated body, and
-// truncates the result to MaxDiagnosticRunes runes.
+// containsKeyForms reports whether text contains any key form directly or after
+// URL percent-decoding (path and query flavors), so reversible URL encodings
+// of the key are blocked too.
+func containsKeyForms(text string, forms []string) bool {
+	for _, form := range forms {
+		if strings.Contains(text, form) {
+			return true
+		}
+	}
+	for _, decoded := range urlDecodedVariants(text) {
+		for _, form := range forms {
+			if strings.Contains(decoded, form) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// urlDecodedVariants returns the path- and query-decoded candidates (including
+// repeated decodes, so double-encoded forms are caught). Invalid escapes yield
+// no variant for that flavor.
+func urlDecodedVariants(text string) []string {
+	if !strings.ContainsAny(text, "%+") {
+		return nil
+	}
+	var variants []string
+	for _, unescape := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
+		current := text
+		for range 3 {
+			decoded, err := unescape(current)
+			if err != nil || decoded == current {
+				break
+			}
+			variants = append(variants, decoded)
+			current = decoded
+		}
+	}
+	return variants
+}
+
+// sanitize redacts the effective API key from text (raw, JSON-escaped and
+// URL-encoded forms), drops a key fragment cut at the end of a truncated body,
+// and truncates the result to MaxDiagnosticRunes runes.
 func sanitize(text, apiKey string) string {
 	if key := egress.NormalizeAPIKey(apiKey); key != "" {
 		forms := keyForms(key)
@@ -238,7 +299,8 @@ func sanitize(text, apiKey string) string {
 
 // keyForms returns the representations of key that must be redacted: the raw
 // key plus its JSON-escaped forms (HTML-escaped, non-HTML-escaped and with
-// escaped slashes), longest first so escaped forms win over raw substrings.
+// escaped slashes) and their URL path/query percent-encoded forms, longest
+// first so escaped forms win over raw substrings.
 func keyForms(key string) []string {
 	seen := map[string]bool{}
 	var forms []string
@@ -260,6 +322,10 @@ func keyForms(key string) []string {
 		if strings.Contains(form, "/") {
 			add(strings.ReplaceAll(form, "/", `\/`))
 		}
+	}
+	for _, form := range append([]string{}, forms...) {
+		add(url.PathEscape(form))
+		add(url.QueryEscape(form))
 	}
 	sort.Slice(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
 	return forms
