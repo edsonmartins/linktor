@@ -912,7 +912,7 @@ chega na sua aplicação assim (assinatura e headers em [Receber eventos](../api
 
 `senderId` é o id da sessão; `metadata.externalId` é o id que o widget deu à mensagem. A forma exata
 da URL de mídia depende do armazenamento configurado no servidor. Em mensagens de texto, o conteúdo
-vem em `content.text` e não há `media`.
+vem em `content.text` e não há `attachments`.
 
 ## Limites e particularidades
 
