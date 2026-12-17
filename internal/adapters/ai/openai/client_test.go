@@ -3,8 +3,10 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -392,4 +394,178 @@ func TestClient_CreateChatCompletion_NilExtraHeadersUnchanged(t *testing.T) {
 	assert.Equal(t, []string{"application/json"}, nilHeaders.Values("Content-Type"))
 	assert.Equal(t, []string{"Bearer sk-test"}, nilHeaders.Values("Authorization"))
 	assert.Empty(t, nilHeaders.Values("OpenAI-Organization"))
+}
+
+// interruptedBodyFragment is the body fragment written by the truncated-body
+// servers below: it stays below the 64-byte test limit and is not valid JSON,
+// so non-200 handling reports the raw bytes.
+const interruptedBodyFragment = "upstream-error-body"
+
+// newTruncatedBodyServer answers with status while declaring a Content-Length
+// larger than the fragment it writes, so the client sees an interrupted body:
+// the read fails with io.ErrUnexpectedEOF after the fragment.
+func newTruncatedBodyServer(status int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(status)
+		w.Write([]byte(interruptedBodyFragment))
+	}))
+}
+
+// callChatCompletion and callEmbedding invoke the two endpoints that share
+// the response-reading path, so the tests below vary only client config.
+func callChatCompletion(client *Client) error {
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	return err
+}
+
+func callEmbedding(client *Client) error {
+	_, err := client.CreateEmbedding(context.Background(), &EmbeddingRequest{
+		Model: "text-embedding-ada-002",
+		Input: "Hi",
+	})
+	return err
+}
+
+// countingRoundTripper delegates to base and wraps the response body so every
+// byte the client reads is accounted for. Reads happen in the caller's
+// goroutine, so the counter needs no synchronization.
+type countingRoundTripper struct {
+	base      http.RoundTripper
+	readBytes *int64
+}
+
+func (t *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &countingBody{ReadCloser: resp.Body, readBytes: t.readBytes}
+	return resp, nil
+}
+
+type countingBody struct {
+	io.ReadCloser
+	readBytes *int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	*b.readBytes += int64(n)
+	return n, err
+}
+
+// TestClient_NonOK_InterruptedBody covers a non-200 response whose declared
+// Content-Length is larger than the fragment written (interrupted body):
+// without the opt-in the legacy read error stands; with it, status and the
+// bytes already read are preserved in the API error.
+func TestClient_NonOK_InterruptedBody(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int64
+		call  func(*Client) error
+	}{
+		{"chat legacy", 0, callChatCompletion},
+		{"chat limited", 64, callChatCompletion},
+		{"embedding legacy", 0, callEmbedding},
+		{"embedding limited", 64, callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTruncatedBodyServer(http.StatusBadGateway)
+			defer server.Close()
+
+			// ExtraHeaders stays nil: the read limit is independent of it.
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: tt.limit,
+			})
+
+			err := tt.call(client)
+			require.Error(t, err)
+			if tt.limit == 0 {
+				assert.True(t, strings.HasPrefix(err.Error(), "read response: "), "got %q", err.Error())
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.NotContains(t, err.Error(), "API error (502)")
+				assert.NotContains(t, err.Error(), interruptedBodyFragment)
+			} else {
+				assert.EqualError(t, err, "API error (502): "+interruptedBodyFragment)
+			}
+		})
+	}
+}
+
+// TestClient_NonOK_OversizedBody covers a non-200 body far above the limit:
+// the client must read only the limit bytes and still report the first limit
+// bytes in the API error.
+func TestClient_NonOK_OversizedBody(t *testing.T) {
+	const limit = 64
+	fullBody := strings.Repeat("A", 200) // well above the test limit
+
+	tests := []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(fullBody))
+			}))
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: limit,
+			})
+			var readBytes int64
+			client.httpClient.Transport = &countingRoundTripper{base: http.DefaultTransport, readBytes: &readBytes}
+
+			err := tt.call(client)
+			require.Error(t, err)
+			assert.EqualError(t, err, "API error (429): "+strings.Repeat("A", limit))
+			assert.Equal(t, int64(limit), readBytes, "only the limit bytes may be read from the body")
+		})
+	}
+}
+
+// TestClient_OK_InterruptedBodyStillReturnsReadError pins that the opt-in
+// does not change the success path: a truncated 200 body still fails with
+// the legacy read error even with a positive limit.
+func TestClient_OK_InterruptedBodyStillReturnsReadError(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTruncatedBodyServer(http.StatusOK)
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: 64,
+			})
+
+			err := tt.call(client)
+			require.Error(t, err)
+			assert.True(t, strings.HasPrefix(err.Error(), "read response: "), "got %q", err.Error())
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		})
+	}
 }
