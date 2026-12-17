@@ -780,8 +780,7 @@ Com `webhook_url` e `credentials.webhook_secret` definidos no canal, cada mensag
 - `senderName` é buscado no perfil na primeira mensagem do contato: o nome de exibição ou, na falta
   dele, `@usuario`. Em modo de desenvolvimento a Meta só expõe o perfil de quem tem papel no app; nesse
   caso o contato nasce sem nome.
-- Mídia chega em `content.media.url`, apontando para o endereço da Meta. Só o **primeiro** anexo de
-  cada mensagem é considerado.
+- Mídia chega em `content.attachments[]`, com a URL de cada anexo apontando para o endereço da Meta; todos os anexos são entregues na ordem recebida.
 - Resposta a story chega com o texto digitado (ou `[story reply]` se vier vazia); menção em story chega
   como `[mentioned you in a story]`, com o story como anexo.
 - Uma reação chega como uma mensagem de texto cujo conteúdo é o emoji.
