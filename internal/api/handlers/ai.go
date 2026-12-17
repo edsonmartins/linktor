@@ -1,11 +1,15 @@
 package handlers
 
 import (
+	stderrors "errors"
+
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/pkg/errors"
 )
 
 // maxCompletionTokens caps how many tokens a single /ai/complete call may
@@ -32,6 +36,8 @@ type AIHandler struct {
 	generateResponseUC *usecase.GenerateAIResponseUseCase
 	analyzeMessageUC   *usecase.AnalyzeMessageUseCase
 	escalateUC         *usecase.EscalateConversationUseCase
+	botService         *service.BotServiceImpl
+	egressPolicy       egress.Policy
 }
 
 // NewAIHandler creates a new AI handler
@@ -41,6 +47,8 @@ func NewAIHandler(
 	generateResponseUC *usecase.GenerateAIResponseUseCase,
 	analyzeMessageUC *usecase.AnalyzeMessageUseCase,
 	escalateUC *usecase.EscalateConversationUseCase,
+	botService *service.BotServiceImpl,
+	egressPolicy egress.Policy,
 ) *AIHandler {
 	return &AIHandler{
 		aiFactory:          aiFactory,
@@ -48,6 +56,8 @@ func NewAIHandler(
 		generateResponseUC: generateResponseUC,
 		analyzeMessageUC:   analyzeMessageUC,
 		escalateUC:         escalateUC,
+		botService:         botService,
+		egressPolicy:       egressPolicy,
 	}
 }
 
@@ -386,4 +396,138 @@ func (h *AIHandler) GetModels(c *gin.Context) {
 		"provider": providerName,
 		"models":   models,
 	})
+}
+
+// ValidateProviderModelsRequest is the body of POST /ai/providers/:provider/validate.
+// Same JSON fields as CustomModelsRequest (decision 9) but base_url is NOT
+// required: only custom uses it, and only when there is no stored destination.
+type ValidateProviderModelsRequest struct {
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	BotID     string `json:"bot_id"`
+	Tokenless bool   `json:"tokenless"`
+}
+
+// ValidateProviderModels lists the models a provider exposes with the
+// effective credential: typed api_key > the bot's stored override (same
+// provider only) > global UI credential > env. The typed key is validated
+// like a save but never persisted by this endpoint. Custom discovery keeps
+// the /ai/custom-models rules (same-destination token, tokenless, and the
+// bots:read gate for API-key callers inside the shared helper).
+func (h *AIHandler) ValidateProviderModels(c *gin.Context) {
+	tenantID := middleware.MustGetTenantID(c)
+	if tenantID == "" {
+		return
+	}
+
+	var req ValidateProviderModelsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondValidationError(c, "Invalid request body", nil)
+		return
+	}
+
+	provider := entity.AIProviderType(c.Param("provider"))
+	if _, ok := service.LookupProviderMeta(provider); !ok {
+		RespondValidationError(c, "unknown provider: "+string(provider), nil)
+		return
+	}
+
+	isCustom := provider == entity.AIProviderCustom
+
+	// Decision 9: api_key and tokenless are mutually exclusive; tokenless and
+	// base_url only make sense for the custom provider.
+	if req.APIKey != "" && req.Tokenless {
+		RespondValidationError(c, "api_key and tokenless are mutually exclusive", nil)
+		return
+	}
+	if req.Tokenless && !isCustom {
+		RespondValidationError(c, "tokenless is only supported by the custom provider", nil)
+		return
+	}
+	if req.BaseURL != "" && !isCustom {
+		RespondValidationError(c, "base_url is only supported by the custom provider", nil)
+		return
+	}
+
+	ctx := c.Request.Context()
+
+	if isCustom {
+		// The bots:read gate for API-key callers lives inside the shared
+		// helper, single source for both custom endpoints.
+		normalizedURL, apiKey, err := resolveCustomDiscoveryToken(c, h.botService, tenantID, req.BaseURL, req.APIKey, req.BotID, req.Tokenless)
+		if err != nil {
+			RespondError(c, err)
+			return
+		}
+		customModels, err := fetchCustomModels(ctx, h.egressPolicy, normalizedURL, apiKey)
+		if err != nil {
+			RespondError(c, err)
+			return
+		}
+		models := make([]string, 0, len(customModels))
+		for _, m := range customModels {
+			models = append(models, m.ID)
+		}
+		RespondSuccess(c, gin.H{"provider": string(provider), "models": models})
+		return
+	}
+
+	// An explicitly supplied key must satisfy the same contract as save.
+	if req.APIKey != "" {
+		if err := service.ValidateProviderAPIKeyInput(req.APIKey); err != nil {
+			RespondError(c, err)
+			return
+		}
+	}
+
+	// Using a bot's stored credential requires bot authorization, not only the
+	// /ai group's ai:use scope; the same gate applies whenever bot_id is
+	// referenced, as in POST /ai/custom-models. Human/JWT callers are not
+	// gated by scopes.
+	if req.BotID != "" {
+		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
+			RespondError(c, errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead))
+			return
+		}
+	}
+
+	// Precedence: typed api_key > the bot's stored override (same provider
+	// only) > global UI credential > env.
+	botToken := req.APIKey
+	if botToken == "" && req.BotID != "" {
+		bot, err := h.botService.GetByTenantAndID(ctx, tenantID, req.BotID)
+		if err != nil {
+			RespondError(c, err)
+			return
+		}
+		if bot.Provider == provider {
+			if bot.Config.ProviderAPIKeyUnavailable {
+				RespondValidationError(c, "stored provider_api_key is unavailable; provide a new api_key", nil)
+				return
+			}
+			botToken = bot.Config.ProviderAPIKey
+		}
+	}
+
+	// ResolveCredential enforces the credential policy: a required provider
+	// without a credential is a 400 before any upstream call. Only the
+	// credential-policy sentinels map to 400; store failures and unknown
+	// providers propagate unwrapped (sanitized 500).
+	credential, _, err := h.aiFactory.ResolveCredential(ctx, provider, botToken)
+	if err != nil {
+		if stderrors.Is(err, service.ErrProviderCredentialRequired) || stderrors.Is(err, service.ErrProviderCredentialUnavailable) {
+			RespondError(c, errors.New(errors.ErrCodeBadRequest, err.Error()))
+			return
+		}
+		RespondError(c, err)
+		return
+	}
+
+	models, err := h.aiFactory.ListModelsForValidation(ctx, provider, credential)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+
+	RespondSuccess(c, gin.H{"provider": string(provider), "models": models})
 }

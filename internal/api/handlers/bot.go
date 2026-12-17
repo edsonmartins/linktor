@@ -762,65 +762,72 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 		return
 	}
 
-	baseURL, err := egress.NormalizeBaseURL(req.BaseURL)
+	normalizedURL, apiKey, err := resolveCustomDiscoveryToken(c, h.botService, tenantID, req.BaseURL, req.APIKey, req.BotID, req.Tokenless)
 	if err != nil {
-		RespondError(c, errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error()))
+		RespondError(c, err)
 		return
 	}
 
-	// Using a bot's stored credential requires bot authorization, not only the
-	// /ai group's ai:use scope. Human/JWT callers are not gated by scopes.
-	if req.BotID != "" {
-		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
-			RespondError(c, errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead))
-			return
-		}
-	}
-
-	// An explicitly supplied key must satisfy the same contract as save.
-	// Stored legacy tokens resolved via bot_id are intentionally not revalidated.
-	if req.APIKey != "" {
-		if err := service.ValidateCustomAPIKeyInput(req.APIKey); err != nil {
-			RespondError(c, err)
-			return
-		}
-	}
-
-	apiKey := ""
-	switch {
-	case req.APIKey != "" && req.Tokenless:
-		RespondValidationError(c, "api_key and tokenless are mutually exclusive", nil)
-		return
-	case req.APIKey != "":
-		apiKey = req.APIKey
-	case req.BotID != "":
-		bot, err := h.botService.GetByTenantAndID(c.Request.Context(), tenantID, req.BotID)
-		if err != nil {
-			RespondError(c, err)
-			return
-		}
-		storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
-		sameDestination := normalizeErr == nil && storedURL == baseURL
-		if !sameDestination && !req.Tokenless {
-			RespondValidationError(c, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless", nil)
-			return
-		}
-		if sameDestination && !req.Tokenless {
-			if bot.Config.CustomAPIKeyUnavailable {
-				RespondValidationError(c, "stored custom_api_key is unavailable; provide a new api_key or set tokenless", nil)
-				return
-			}
-			apiKey = bot.Config.CustomAPIKey
-		}
-	}
-
-	models, err := fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey)
+	models, err := fetchCustomModels(c.Request.Context(), h.egressPolicy, normalizedURL, apiKey)
 	if err != nil {
 		RespondError(c, err)
 		return
 	}
 
 	RespondSuccess(c, gin.H{"models": models})
+}
+
+// resolveCustomDiscoveryToken resolves the effective credential for custom
+// model discovery, shared by POST /ai/custom-models and the custom branch of
+// POST /ai/providers/:provider/validate: it normalizes baseURL, gates
+// API-key callers on bots:read when bot_id is used, validates an explicitly
+// supplied api_key with the same contract as save, and applies the
+// same-destination/tokenless rule for a bot's stored custom token. Stored
+// legacy tokens resolved via bot_id are intentionally not revalidated.
+func resolveCustomDiscoveryToken(c *gin.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, err error) {
+	normalizedURL, err = egress.NormalizeBaseURL(baseURL)
+	if err != nil {
+		return "", "", errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error())
+	}
+
+	// Using a bot's stored credential requires bot authorization, not only the
+	// /ai group's ai:use scope. Human/JWT callers are not gated by scopes.
+	if botID != "" {
+		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
+			return "", "", errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead)
+		}
+	}
+
+	// An explicitly supplied key must satisfy the same contract as save.
+	if apiKey != "" {
+		if err := service.ValidateCustomAPIKeyInput(apiKey); err != nil {
+			return "", "", err
+		}
+	}
+
+	switch {
+	case apiKey != "" && tokenless:
+		return "", "", errors.New(errors.ErrCodeValidation, "api_key and tokenless are mutually exclusive")
+	case apiKey != "":
+		return normalizedURL, apiKey, nil
+	case botID != "":
+		bot, err := botService.GetByTenantAndID(c.Request.Context(), tenantID, botID)
+		if err != nil {
+			return "", "", err
+		}
+		storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
+		sameDestination := normalizeErr == nil && storedURL == normalizedURL
+		if !sameDestination && !tokenless {
+			return "", "", errors.New(errors.ErrCodeValidation, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless")
+		}
+		if sameDestination && !tokenless {
+			if bot.Config.CustomAPIKeyUnavailable {
+				return "", "", errors.New(errors.ErrCodeValidation, "stored custom_api_key is unavailable; provide a new api_key or set tokenless")
+			}
+			return normalizedURL, bot.Config.CustomAPIKey, nil
+		}
+	}
+	return normalizedURL, "", nil
 }
 
 // fetchCustomModels calls GET {baseURL}/models on an OpenAI-compatible
