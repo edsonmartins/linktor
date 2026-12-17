@@ -1,9 +1,11 @@
 package sms
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/twilio/twilio-go"
+	twilioclient "github.com/twilio/twilio-go/client"
 	twilioApi "github.com/twilio/twilio-go/rest/api/v2010"
 )
 
@@ -91,10 +93,7 @@ func (c *Client) SendMessage(to, body string, mediaURLs []string) (*SendResult, 
 	// Send message
 	resp, err := c.api.Api.CreateMessage(params)
 	if err != nil {
-		return &SendResult{
-			Success: false,
-			Error:   err.Error(),
-		}, nil
+		return nil, err
 	}
 
 	result := &SendResult{
@@ -116,6 +115,16 @@ func (c *Client) SendMessage(to, body string, mediaURLs []string) (*SendResult, 
 	}
 
 	return result, nil
+}
+
+// isPermanentTwilioError classifies provider rejections (4xx except 429) as
+// permanent so the sender stops retrying and continues the remaining units.
+func isPermanentTwilioError(err error) bool {
+	var restErr *twilioclient.TwilioRestError
+	if errors.As(err, &restErr) {
+		return restErr.Status >= 400 && restErr.Status < 500 && restErr.Status != 429
+	}
+	return false
 }
 
 // GetMessage retrieves information about a sent message
