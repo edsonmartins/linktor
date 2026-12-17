@@ -409,6 +409,109 @@ func TestOpenRouterProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	assert.True(t, p.IsAvailable())
 }
 
+func TestOpenRouterProvider_ListModels_ValidatesKeyFirst(t *testing.T) {
+	type recordedRequest struct {
+		path    string
+		headers http.Header
+	}
+	requests := make(chan recordedRequest, 4)
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests <- recordedRequest{r.URL.Path, r.Header.Clone()}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-4o-mini"}]}`))
+	}, func(w http.ResponseWriter, r *http.Request) {
+		requests <- recordedRequest{r.URL.Path, r.Header.Clone()}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	p := NewProvider(&ProviderConfig{
+		APIKey:   "sk-or-test",
+		SiteURL:  "https://linktor.example",
+		AppTitle: "Linktor",
+		baseURL:  server.URL,
+	})
+
+	// Drain the construction-time catalog fetch; ListModels must validate the
+	// key (GET /key) before the public /models step.
+	construction := <-requests
+	require.Equal(t, "/models", construction.path)
+
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"openai/gpt-4o-mini"}, models)
+
+	keyReq := <-requests
+	assert.Equal(t, "/key", keyReq.path)
+	assert.Equal(t, "Bearer sk-or-test", keyReq.headers.Get("Authorization"))
+	assert.Equal(t, "https://linktor.example", keyReq.headers.Get("HTTP-Referer"))
+	assert.Equal(t, "Linktor", keyReq.headers.Get("X-Title"))
+
+	modelsReq := <-requests
+	assert.Equal(t, "/models", modelsReq.path)
+	assert.Empty(t, modelsReq.headers.Values("Authorization"), "the /models step is public")
+}
+
+func TestOpenRouterProvider_ListModels_KeyRejected(t *testing.T) {
+	const apiKey = "sk-or-secret"
+	var modelsHits int32
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&modelsHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-4o-mini"}]}`))
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":401,"message":"bad key sk-or-secret leaked gtw-secret-detail"}}`))
+	})
+
+	p := NewProvider(&ProviderConfig{APIKey: apiKey, baseURL: server.URL})
+	atomic.StoreInt32(&modelsHits, 0) // the construction-time catalog fetch already happened
+
+	models, err := p.ListModels(context.Background())
+	require.Error(t, err)
+	assert.Nil(t, models)
+	assert.Zero(t, atomic.LoadInt32(&modelsHits), "the public /models step must not run when the key is rejected")
+
+	assert.NotContains(t, err.Error(), apiKey)
+	assert.NotContains(t, err.Error(), "gtw-secret-detail")
+	var ue *upstreamerr.UpstreamError
+	require.ErrorAs(t, err, &ue)
+	assert.Equal(t, http.StatusUnauthorized, ue.StatusCode)
+	assert.NotContains(t, ue.SanitizedUpstreamDiagnostic(), "gtw-secret-detail")
+}
+
+func TestOpenRouterProvider_ListModels_ParsesModels(t *testing.T) {
+	const key = "sk-or/fixture"
+	type modelEntry struct {
+		ID string `json:"id"`
+	}
+	body, err := json.Marshal(struct {
+		Data []modelEntry `json:"data"`
+	}{Data: []modelEntry{
+		{ID: "a"},
+		{ID: ""},
+		{ID: key},
+		{ID: "prefix/" + key + "/suffix"},
+		{ID: url.PathEscape(key)},
+		{ID: strings.ReplaceAll(key, "/", `\/`)},
+		{ID: strings.Repeat("x", entity.MaxBotModelLength+1)},
+		{ID: strings.Repeat("y", entity.MaxBotModelLength)},
+	}})
+	require.NoError(t, err)
+
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Trailing spaces/tabs normalize away: the effective key is filtered too.
+	p := NewProvider(&ProviderConfig{APIKey: key + " \t", baseURL: server.URL})
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", strings.Repeat("y", entity.MaxBotModelLength)}, models)
+}
+
 func TestOpenRouterProvider_Embed_Delegates(t *testing.T) {
 	t.Run("success maps the response", func(t *testing.T) {
 		server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
