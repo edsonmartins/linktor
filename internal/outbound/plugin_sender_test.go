@@ -301,3 +301,26 @@ func TestPluginSenderInteractiveFallsBackToBodyWhenUnsupported(t *testing.T) {
 		t.Fatalf("fallback wrong: %+v", adapter.lastMsg)
 	}
 }
+
+func TestToPluginMessageMediaGroupKeepsAllAttachmentsInOrder(t *testing.T) {
+	out := toPluginMessage(&Message{
+		To: "s",
+		Content: MediaGroup{Caption: "álbum", Items: []Media{
+			{Type: MediaImage, URL: "https://x/1.png", MimeType: "image/png"},
+			{Type: MediaImage, URL: "https://x/2.png", MimeType: "image/png"},
+			{Type: MediaDocument, URL: "https://x/3.pdf", Filename: "3.pdf"},
+		}},
+	})
+	if out.ContentType != plugin.ContentTypeImage || out.Content != "álbum" {
+		t.Fatalf("header mapping wrong: %+v", out)
+	}
+	if len(out.Attachments) != 3 {
+		t.Fatalf("expected 3 attachments, got %+v", out.Attachments)
+	}
+	wantURLs := []string{"https://x/1.png", "https://x/2.png", "https://x/3.pdf"}
+	for i, a := range out.Attachments {
+		if a.URL != wantURLs[i] {
+			t.Fatalf("attachment %d = %q, want %q", i, a.URL, wantURLs[i])
+		}
+	}
+}
