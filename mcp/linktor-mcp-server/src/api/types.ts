@@ -195,11 +195,19 @@ export type MessageStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'failed'
 
 export interface MessageAttachment {
   id: string;
+  message_id: string;
   type: string;
   url: string;
   filename?: string;
   mime_type?: string;
-  size?: number;
+  size_bytes?: number;
+  thumbnail_url?: string;
+  metadata?: Record<string, string>;
+  position: number;
+  delivery_status?: 'pending' | 'sent' | 'failed';
+  delivery_external_id?: string;
+  delivery_error?: string;
+  created_at: string;
 }
 
 export interface Message {
