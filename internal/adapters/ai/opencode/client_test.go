@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/stretchr/testify/assert"
@@ -149,7 +148,7 @@ func TestClient_Chat_RedactsKeyInErrorBody(t *testing.T) {
 	assert.NotContains(t, err.Error(), key)
 }
 
-func TestClient_Chat_FallsBackToRawBody(t *testing.T) {
+func TestClient_Chat_DoesNotPublishRawBody(t *testing.T) {
 	const rawBody = "upstream exploded: <html>internal error</html>"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -165,12 +164,13 @@ func TestClient_Chat_FallsBackToRawBody(t *testing.T) {
 	require.ErrorAs(t, err, &diag)
 	got := diag.SanitizedUpstreamDiagnostic()
 	assert.Contains(t, got, "API error (500)")
-	assert.Contains(t, got, rawBody)
+	assert.Contains(t, got, "body unavailable")
+	assert.NotContains(t, got, rawBody)
 }
 
-func TestClient_Chat_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
+func TestClient_Chat_InterruptedBodyKeepsStatusWithoutPublishingBody(t *testing.T) {
 	const key = "sk-oc-secret"
-	partial := "quota exceeded for key " + key
+	const partial = `{"error":{"message":"quota exceeded for key \u0073\u006b-oc-secret"}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body) // drain so the abort closes cleanly
 		w.Header().Set("Content-Length", "256")
@@ -201,17 +201,19 @@ func TestClient_Chat_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
 	require.ErrorAs(t, err, &diag)
 	got := diag.SanitizedUpstreamDiagnostic()
 	assert.Contains(t, got, "API error (403)")
-	assert.Contains(t, got, "[redacted]")
-	assert.Contains(t, got, "quota exceeded for key")
+	assert.Contains(t, got, "body unavailable")
+	assert.NotContains(t, got, "quota exceeded for key")
 	assert.NotContains(t, got, key)
 }
 
-func TestClient_Chat_OversizedBodyLimitsReadAndRedacts(t *testing.T) {
+func TestClient_Chat_OversizedBodyLimitsReadAndDoesNotPublishBody(t *testing.T) {
 	const key = "sk-oc-secret"
 	var readBytes int64
+	const envelope = `{"error":{"message":"don't publish this"}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = fmt.Fprintf(w, "%s%s", key, strings.Repeat("x", upstreamerr.MaxErrorBodyBytes*2))
+		// The prefix fills the budget and parses; the extra byte makes it invalid.
+		_, _ = fmt.Fprintf(w, "%s%sx", envelope, strings.Repeat(" ", upstreamerr.MaxErrorBodyBytes-len(envelope)))
 	}))
 	defer srv.Close()
 
@@ -226,9 +228,8 @@ func TestClient_Chat_OversizedBodyLimitsReadAndRedacts(t *testing.T) {
 	var ue *upstreamerr.UpstreamError
 	require.ErrorAs(t, err, &ue)
 	assert.Equal(t, http.StatusTooManyRequests, ue.StatusCode)
-	assert.Contains(t, ue.Body, "[redacted]")
-	assert.NotContains(t, ue.Body, key)
-	assert.Equal(t, upstreamerr.MaxDiagnosticRunes, utf8.RuneCountInString(ue.Body))
+	assert.Contains(t, ue.Body, "body unavailable")
+	assert.NotContains(t, ue.Body, "don't publish this")
 }
 
 func TestClient_Chat_BlocksCrossOriginRedirect(t *testing.T) {
@@ -253,7 +254,8 @@ func TestClient_Chat_BlocksCrossOriginRedirect(t *testing.T) {
 	assert.NotContains(t, err.Error(), key)
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
-	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "redirect outside the original origin")
+	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "transport error")
+	assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), target.URL)
 	assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), key)
 }
 
@@ -275,10 +277,11 @@ func TestClient_Chat_AllowsSameOriginRedirect(t *testing.T) {
 	assert.Equal(t, "pong", resp.Choices[0].Message.Content)
 }
 
-func TestClient_Chat_InvalidLocationRedactsKey(t *testing.T) {
+func TestClient_Chat_TransportDiagnosticOmitsLocation(t *testing.T) {
 	const key = "sk-oc-secret"
+	const location = "http://%zz/%73%6b-oc-secret?private=query#private-fragment"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Location", "http://%zz/"+key)
+		w.Header().Set("Location", location)
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer srv.Close()
@@ -287,16 +290,19 @@ func TestClient_Chat_InvalidLocationRedactsKey(t *testing.T) {
 	_, err := c.chat(context.Background(), newChatRequest(), "")
 
 	require.Error(t, err)
-	assert.NotContains(t, err.Error(), key)
+	var cause *url.Error
+	require.ErrorAs(t, err, &cause)
+	assert.Contains(t, cause.Error(), location)
+	assert.Equal(t, "transport error", err.Error())
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
-	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "[redacted]")
-	assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), key)
+	assert.Equal(t, "transport error", diag.SanitizedUpstreamDiagnostic())
 }
 
 func TestClient_Chat_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 	const key = "sk-oc-midsecret"
-	partial := "quota exceeded for key " + key[:len(key)-3]
+	const fragment = `\u0073\u006b-oc-midse\u00`
+	partial := `{"error":{"message":"quota exceeded for key ` + fragment
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Length", "256")
@@ -322,8 +328,8 @@ func TestClient_Chat_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
 	got := diag.SanitizedUpstreamDiagnostic()
-	assert.Contains(t, got, "quota exceeded for key")
-	assert.NotContains(t, got, key[:len(key)-3])
+	assert.NotContains(t, got, "quota exceeded for key")
+	assert.NotContains(t, got, fragment)
 }
 
 func TestClient_Chat_ParsedEnvelopeRedactsDecodedKey(t *testing.T) {
@@ -351,11 +357,11 @@ func TestClient_Chat_ParsedEnvelopeRedactsDecodedKey(t *testing.T) {
 	assert.NotContains(t, got, key)
 }
 
-func TestClient_Chat_FallbackRedactsJSONEscapedKey(t *testing.T) {
-	const key = `sk-"esc"`
+func TestClient_Chat_UnrecognizedBodyDoesNotPublishUnicodeEscapes(t *testing.T) {
+	const key = "sk-oc-secret"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"detail":"bad key sk-\"esc\""}`))
+		_, _ = w.Write([]byte(`{"detail":"bad key \u0073\u006b-oc-secret"}`))
 	}))
 	defer srv.Close()
 
@@ -366,8 +372,8 @@ func TestClient_Chat_FallbackRedactsJSONEscapedKey(t *testing.T) {
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
 	got := diag.SanitizedUpstreamDiagnostic()
-	assert.Contains(t, got, "[redacted]")
-	assert.NotContains(t, got, `sk-\"esc\"`)
+	assert.Equal(t, "API error (401): body unavailable: redaction not guaranteed", got)
+	assert.NotContains(t, err.Error(), `\u0073\u006b-oc-secret`)
 	assert.NotContains(t, got, key)
 }
 
@@ -388,6 +394,7 @@ func TestClient_TimeoutDefaultAndConfigurable(t *testing.T) {
 	var urlErr *url.Error
 	require.ErrorAs(t, err, &urlErr)
 	assert.True(t, urlErr.Timeout(), "expected a timeout error, got %v", err)
+	assert.Equal(t, "transport error", err.Error())
 }
 
 // countingTransport wraps resp.Body so the test can count the bytes the client

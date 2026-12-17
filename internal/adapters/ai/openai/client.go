@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
 )
@@ -31,6 +32,8 @@ type Client struct {
 	customEndpoint     bool
 	extraHeaders       map[string]string
 	errorBodyReadLimit int64
+	restrictRedirects  bool
+	decodeChoiceErrors bool
 	mu                 sync.RWMutex
 }
 
@@ -50,13 +53,15 @@ type ClientConfig struct {
 	// omitted. nil is a no-op: requests stay byte-identical.
 	ExtraHeaders map[string]string
 	// ErrorBodyReadLimit, when positive, caps non-200 response body reads
-	// and keeps partial bytes on read errors. A non-positive value preserves
-	// legacy reads. It does not affect successful or custom responses.
+	// and exposes only sanitized messages from complete error envelopes.
+	// A non-positive value preserves legacy reads and diagnostics.
 	ErrorBodyReadLimit int64
 	// RestrictRedirects, when true, refuses redirects that leave the original
 	// origin (same scheme and host) instead of the legacy default policy. A
 	// false value preserves the legacy redirect behavior.
 	RestrictRedirects bool
+	// DecodeChoiceErrors opts into OpenRouter's in-band choice errors.
+	DecodeChoiceErrors bool
 }
 
 // NewClient creates a new OpenAI client
@@ -96,6 +101,8 @@ func NewClient(config *ClientConfig) *Client {
 		customEndpoint:     config.CustomEndpoint,
 		extraHeaders:       config.ExtraHeaders,
 		errorBodyReadLimit: config.ErrorBodyReadLimit,
+		restrictRedirects:  config.RestrictRedirects,
+		decodeChoiceErrors: config.DecodeChoiceErrors,
 	}
 }
 
@@ -145,7 +152,7 @@ type Choice struct {
 	FinishReason string      `json:"finish_reason"`
 	// Error carries an in-band error some gateways (OpenRouter) report inside
 	// a choice of an HTTP 200 response.
-	Error *ChoiceError `json:"error,omitempty"`
+	Error *ChoiceError `json:"-"`
 }
 
 // ChoiceError is an in-band error object inside a chat choice.
@@ -252,14 +259,14 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, c.transportError("create request", err)
 	}
 
 	c.setHeaders(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, c.transportError("execute request", err)
 	}
 	defer resp.Body.Close()
 
@@ -277,11 +284,35 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	}
 
 	var result ChatCompletionResponse
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := c.decodeCompletion(respBody, &result); err != nil {
 		return nil, fmt.Errorf("unmarshal response: %w", err)
 	}
 
 	return &result, nil
+}
+
+func (c *Client) decodeCompletion(body []byte, result *ChatCompletionResponse) error {
+	if !c.decodeChoiceErrors {
+		return json.Unmarshal(body, result)
+	}
+	wire := struct {
+		*ChatCompletionResponse
+		Choices []struct {
+			Choice
+			Error *ChoiceError `json:"error"`
+		} `json:"choices"`
+	}{ChatCompletionResponse: result}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return err
+	}
+	if wire.Choices != nil {
+		result.Choices = make([]Choice, len(wire.Choices))
+		for i, choice := range wire.Choices {
+			result.Choices[i] = choice.Choice
+			result.Choices[i].Error = choice.Error
+		}
+	}
+	return nil
 }
 
 // CreateEmbedding creates an embedding
@@ -306,14 +337,14 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, c.transportError("create request", err)
 	}
 
 	c.setHeaders(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, c.transportError("execute request", err)
 	}
 	defer resp.Body.Close()
 
@@ -340,15 +371,20 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK && c.errorBodyReadLimit > 0 {
-		// Preserve the status and available body even if the read fails.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, c.errorBodyReadLimit))
-		return body, nil
+		return nil, upstreamerr.ReadHTTPError(resp, c.errorBodyReadLimit, c.apiKey, false)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, c.transportError("read response", err)
 	}
 	return body, nil
+}
+
+func (c *Client) transportError(action string, cause error) error {
+	if c.restrictRedirects {
+		return upstreamerr.Transport(cause)
+	}
+	return fmt.Errorf("%s: %w", action, cause)
 }
 
 func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {

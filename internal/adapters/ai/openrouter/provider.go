@@ -75,6 +75,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		ExtraHeaders:       extraHeaders,
 		ErrorBodyReadLimit: upstreamerr.MaxErrorBodyBytes,
 		RestrictRedirects:  true,
+		DecodeChoiceErrors: true,
 	})
 
 	defaultModel := config.DefaultModel
@@ -308,6 +309,10 @@ Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
 			result.Intent = "unknown"
 			result.Confidence = 0.3
 		}
+	}
+
+	if upstreamerr.IntentEchoesKey(result.Intent, result.Entities, p.apiKey) {
+		return nil, upstreamerr.New(0, "response contains the API key", p.apiKey)
 	}
 
 	intent := entity.NewIntent(result.Intent, result.Confidence)
