@@ -51,7 +51,7 @@ Decisões que a spec delegou ao plano (YAGNI — nada além do pedido):
 2. **Localização do erro sanitizado**: package folha novo `internal/adapters/ai/upstreamerr` com `New(statusCode, body, apiKey)` (para o client dedicado do Opencode, que tem status+corpo) e `Wrap(err, apiKey)` (para o OpenRouter, cujo `openai.Client` já embute status+corpo na mensagem). Justificativa: DRY (E1) entre os dois adapters; folha — não cria ciclo (`service` não importa); não polui o `modelcatalog` (responsabilidade única, E5); não altera o tipo de erro do `openai.Client` (critério 9 — providers atuais inchangados). A spec abriu "autocontido por adapter ou helper pequeno compartilhado" (§5).
 3. **Default models internos do Opencode**: Go `deepseek-v4.1-flash`, Zen `deepseek-v4.1-flash-free` — modelos verificados no catálogo na pesquisa da spec; as envs `OPENCODE_GO_DEFAULT_MODEL`/`OPENCODE_ZEN_DEFAULT_MODEL` sobrepõem. A spec fixou o default interno só do OpenRouter (`openai/gpt-4o-mini`); este é o único ponto não fixado pela spec → **sinalizado ao revisor**.
 4. **Override de base URL para testes**: campo **não exportado** `baseURL` no `ProviderConfig` dos dois adapters (preenchido só por testes in-package). A spec autorizou "override interno apenas para testes" para o Opencode (§4); o OpenRouter precisa do mesmo mecanismo para capturar headers via httptest (critério 5).
-5. **GET do catálogo sem autenticação** (`/models` é público nos três gateways, pesquisa da spec). Efeito colateral aceito: o teste de registro em `cmd/server` executa um GET real contra endpoint público (nenhuma credencial é enviada; as asserções não dependem do resultado). Alternativa rejeitada: env de override de URL (YAGNI).
+5. **GET do catálogo sem autenticação** (`/models` é público nos três gateways, pesquisa da spec). Efeito colateral aceito: o teste de registro em `cmd/server` executa um GET real contra endpoint público (nenhuma credencial é enviada; asserções não dependem do resultado; latência pior-caso ~15s se o endpoint black-holar). Alternativa rejeitada: env de override de URL (YAGNI). **Aceito pelo revisor.**
 6. **O client Opencode não implementa `GET /models`**: a spec §4 cita o endpoint na descrição da superfície do gateway, mas também manda `Models()` via helper de catálogo; o `modelcatalog` compartilhado já faz o GET — implementar no client seria código morto (YAGNI).
 7. **Teste do call site do usecase**: `GenerateAIResponseUseCase.Execute` exige mocks de 4 interfaces + fake provider para chegar ao `Complete`; custo aceito para pinar o caminho `/ai/generate-response` (critério 2) — sem ele, só o `processAIMessage` estaria coberto.
 8. **Paridade MCP sem `custom`**: a union `AIProviderType` do SDK MCP hoje não inclui `custom` (gap pré-existente); a spec pede só os três novos → não adiciona `custom` (S3: reportar, não consertar). **Sinalizado ao revisor.**
@@ -442,7 +442,7 @@ export type AIProviderType = 'openai' | 'anthropic' | 'ollama' | 'openrouter' | 
 
 - Const de módulo: `const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']`.
 - Reusar o estado e a mecânica do fluxo custom existente (`customModels`, `modelsRequestRef`, `invalidateCustomModels`) para os providers dinâmicos (atualizar o comentário do estado: "modelos descobertos: endpoint custom ou catálogo do provider dinâmico").
-- Fetch (guard de request id existente; erro ou lista vazia → manter fallback estático, ou seja, `customModels` continua `null`):
+- Fetch (guard de request id existente; erro ou lista vazia → manter o fallback estático: `customModels` permanece vazio — `[]` em `bots/page.tsx`, `null` em `bots/[id]/page.tsx`; a lógica `customModels?.length ? ... : ...` cobre os dois):
 
 ```ts
 const fetchDynamicModels = async (provider: AIProvider) => {
@@ -671,32 +671,47 @@ git commit -m "Task 7: Service - TestBot propaga diagnóstico upstream sanitizad
 
 ### Task 8: Handlers — allowlist `POST /ai/complete`
 
-**Goal:** `allowedProviders` += os três novos; `/ai/complete` mantém os guardas (modelo ∈ `Models()`, teto 4096) e fica fail-closed com catálogo vazio (spec §6; critério 8).
+**Goal:** `allowedProviders` += os três novos; fail-closed de catálogo vazio **escopado aos três dedicados** em `modelAllowed` (Ollama mantém o escape hatch de lista vazia — critério 9); guardas existentes (modelo ∈ `Models()`, teto 4096) mantidos (spec §6; critério 8).
 
 **Depends on:** [1]
 
 **Files:**
-- Modify: `internal/api/handlers/ai.go` (`allowedProviders` ~linhas 19–23; godoc do campo `Provider` em `CompletionRequest` ~linha 53)
+- Modify: `internal/api/handlers/ai.go` (`allowedProviders` ~linhas 19–23; godoc do campo `Provider` em `CompletionRequest` ~linha 53; `modelAllowed` ~linhas 98–113)
 - Test: `internal/api/handlers/ai_test.go`
 
 **Interfaces:**
 - Consumes: `entity.AIProviderOpenRouter/OpenCodeGo/OpenCodeZen` (Task 1); `modelAllowed`/`fakeAIProvider`/`doComplete` existentes no `ai_test.go`.
-- Produces: allowlist ampliada (consumida apenas pelo handler).
+- Produces: allowlist ampliada + fail-closed de `modelAllowed` para os três dedicados com catálogo vazio (comportamento novo; Ollama/legado inalterados).
 
 - [ ] **Step 1: Testes que falham** (em `ai_test.go`, padrão `fakeAIProvider`/`doComplete` existente)
 
 - `TestAllowedProviders_IncludesDedicatedProviders`: `allowedProviders["openrouter"]`, `["opencode-go"]`, `["opencode-zen"]` todos verdadeiros.
 - `TestComplete_AllowsDedicatedProviderWithCatalogModel`: `fakeAIProvider{name: entity.AIProviderOpenCodeGo, models: []string{"deepseek-v4.1-flash"}}` registrado; `doComplete` com `{Provider: "opencode-go", Model: "deepseek-v4.1-flash", Messages: [...]}` → 200.
-- `TestComplete_FailClosedWithEmptyCatalog`: `fakeAIProvider{name: entity.AIProviderOpenRouter, models: []string{}}`; `doComplete` com `{Provider: "openrouter", Model: "openai/gpt-4o-mini", ...}` → 400 (`Model not allowed`).
+- `TestComplete_FailClosedWithEmptyCatalog`: `fakeAIProvider{name: entity.AIProviderOpenRouter, models: []string{}}`; `doComplete` com `{Provider: "openrouter", Model: "openai/gpt-4o-mini", ...}` → 400 (`Model not allowed`). Este teste é a especificação do comportamento novo de `modelAllowed` (hoje ele retorna `true` com lista vazia — escape hatch legado).
+- `TestGetModels_RespondsForDedicatedProvider` (pin da seção Testes da spec — `GetModels` **não** muda de código): registra `fakeAIProvider{name: entity.AIProviderOpenRouter, models: []string{"openai/gpt-4o-mini"}}`; contexto gin com a param `provider` = `"openrouter"` (`gin.CreateTestContext` + `c.Params = gin.Params{{Key: "provider", Value: "openrouter"}}`); `h.GetModels(c)` → 200 e o corpo traz os `models` do fake.
 
 - [ ] **Step 2: Rodar e verificar falha**
 
-Run: `go test ./internal/api/handlers/ -run "AllowedProviders|Complete_" -v`
-Expected: FAIL — `Provider not allowed: openrouter` (e demais).
+Run: `go test ./internal/api/handlers/ -run "AllowedProviders|Complete_|GetModels" -v`
+Expected: FAIL nos três testes de allowlist/complete — `Provider not allowed: openrouter` (e `TestComplete_FailClosedWithEmptyCatalog` falha pois `modelAllowed` ainda devolve `true` com lista vazia). `TestGetModels_RespondsForDedicatedProvider` já passa — é pin de comportamento existente (regressão), entra junto com os demais.
 
 - [ ] **Step 3: Implementar**
 
-`allowedProviders` += `string(entity.AIProviderOpenRouter): true,` `string(entity.AIProviderOpenCodeGo): true,` `string(entity.AIProviderOpenCodeZen): true,` (gofmt alinha). Godoc do campo `Provider` em `CompletionRequest`: `// openai, anthropic, ollama, openrouter, opencode-go, opencode-zen`. Nada mais muda (guardas `modelAllowed`/`maxCompletionTokens` existentes cobrem fail-closed e teto).
+`allowedProviders` += `string(entity.AIProviderOpenRouter): true,` `string(entity.AIProviderOpenCodeGo): true,` `string(entity.AIProviderOpenCodeZen): true,` (gofmt alinha). Godoc do campo `Provider` em `CompletionRequest`: `// openai, anthropic, ollama, openrouter, opencode-go, opencode-zen`.
+
+`modelAllowed` (~linhas 102–113): quando `len(models) == 0`, devolver `false` **apenas para os três dedicados** — ramo novo antes do `return true` atual:
+
+```go
+	// Dedicated providers with a dedicated gateway catalog fail closed: an
+	// empty catalog means the fetch failed, and every model must be rejected
+	// rather than forwarded unvalidated.
+	switch provider.Name() {
+	case entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
+		return false
+	}
+```
+
+Manter `return true` para os demais providers: o escape hatch de lista vazia é deliberado para Ollama com modelos dinâmicos (`internal/adapters/ai/ollama/provider.go:61-77`) — **não inverter a semântica globalmente**, pois mudaria comportamento de provider existente e violaria o critério 9 da spec. Atualizar o godoc de `modelAllowed` para documentar o recorte (dedicados: catálogo vazio = fail-closed; legado: skip do check). `maxCompletionTokens` inalterado.
 
 - [ ] **Step 4: Rodar e verificar**
 
@@ -710,7 +725,7 @@ git add internal/api/handlers/ai.go internal/api/handlers/ai_test.go
 git commit -m "Task 8: Handlers - allowlist /ai/complete com os três provedores dedicados"
 ```
 
-**Critério de pronto:** spec critério 8 — `/ai/complete` aceita os três com modelo válido, rejeita fora do catálogo; `GetModels` já responde para qualquer provider registrado (sem mudança de código).
+**Critério de pronto:** spec critério 8 — `/ai/complete` aceita os três com modelo válido, rejeita fora do catálogo **e com catálogo vazio (fail-closed escopado aos três dedicados)**; `GetModels` responde para os novos (teste de pin, sem mudança de código); Ollama/legado com lista vazia seguem aceitando modelos (regressão inalterada, critério 9).
 
 ---
 
@@ -898,7 +913,7 @@ git commit -m "Task 10: Adapters - provedores Opencode Go/Zen com sessão, UA pr
 **Files:**
 - Modify: `cmd/server/main.go` (nova função `registerDedicatedAIProviders` ao lado de `buildCustomAIProvider` ~linha 2336; chamada no `main()` após o registro do Ollama ~linha 289; imports dos adapters)
 - Create: `cmd/server/dedicated_providers_test.go`
-- Modify: `.env.example` (bloco "Provedores de IA", após `#OLLAMA_DEFAULT_MODEL=` linha 157)
+- Modify: `.env.example` (fim do bloco "Provedores de IA", após `#LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=false` linha 161 — não dividir o bloco: as linhas 158–161 ainda pertencem a ele)
 
 **Interfaces:**
 - Consumes: `openrouter.NewProvider`, `opencode.NewGoProvider`, `opencode.NewZenProvider` (Tasks 9, 10); `service.AIProviderFactory`.
@@ -909,7 +924,7 @@ git commit -m "Task 10: Adapters - provedores Opencode Go/Zen com sessão, UA pr
 - `TestRegisterDedicatedAIProviders_RegistersWhenKeysSet`: `t.Setenv` de `OPENROUTER_API_KEY=sk-or-test`, `OPENROUTER_DEFAULT_MODEL=or-model`, `OPENROUTER_SITE_URL`, `OPENROUTER_APP_TITLE`, `OPENCODE_API_KEY=sk-oc-test`, `OPENCODE_GO_DEFAULT_MODEL=go-model`, `OPENCODE_ZEN_DEFAULT_MODEL=zen-model` → `registerDedicatedAIProviders(factory)` → `factory.Get` resolve os três tipos; `DefaultModel()` casa com as envs.
 - `TestRegisterDedicatedAIProviders_SkipsWithoutKeys`: todas as envs `t.Setenv(name, "")` → `factory.Get` retorna erro `AI provider not found` para os três.
 
-Nota aceita (decisão 5): a construção dos providers executa um GET real do catálogo contra endpoint público (sem credencial); as asserções não dependem do resultado.
+Nota aceita (decisão 5): a construção dos providers executa um GET real do catálogo contra endpoint público (sem credencial); as asserções não dependem do resultado. Latência pior-caso do teste ~15s (3 providers × timeout de 5s) se o endpoint black-holar.
 
 - [ ] **Step 2: Rodar e verificar falha**
 
@@ -1037,10 +1052,15 @@ git commit -m "Task 12: Docs - lista de providers em bots-e-ia.md"
 
 **Files:** nenhum (somente verificação; correções voltam ao arquivo da task dona com commit `Task N: ...`).
 
-- [ ] **Step 1: Build e testes Go**
+- [ ] **Step 1: Build e testes Go (pacotes afetados)**
 
-Run: `go build ./...; go test ./...`
-Expected: PASS — incluindo `internal/domain/entity`, `internal/application/service`, `internal/application/usecase`, `internal/adapters/ai/...`, `internal/api/handlers`, `cmd/server`. Testes de regressão do `openai` passam **sem alteração de asserção** (critério 9).
+Run: `go build ./...`
+Expected: PASS.
+
+Run: `go test ./internal/domain/entity/ ./internal/application/service/ ./internal/application/usecase/ ./internal/adapters/ai/... ./internal/api/handlers/ ./cmd/server/`
+Expected: PASS — os pacotes tocados pela branch (a própria spec "Verificação" lista só estes). Testes de regressão do `openai` passam **sem alteração de asserção** (critério 9).
+
+**Baseline conhecida fora de escopo:** a base limpa já tem 4 falhas pré-existentes em `webchat`, `whatsapp`, `whatsapp_official` e `storage` (confirmadas pelo revisor). O executor **não** conserta pacote alheio; `go test ./...` completo não é critério de pronto.
 
 - [ ] **Step 2: Lint**
 
@@ -1077,7 +1097,9 @@ Expected: apenas `internal/adapters/ai/openai/client.go` (+`client_test.go`) mod
 
 ## Observações para o revisor
 
-1. **Defaults internos do Opencode** (decisão 3): `deepseek-v4.1-flash` (Go) e `deepseek-v4.1-flash-free` (Zen) não vêm da spec — escolhidos da pesquisa de catálogo dela; envs sobrepõem. Confirmar ou trocar.
-2. **Teste de registro em `cmd/server`** executa GET real contra endpoint público de catálogo (decisão 5; nenhuma credencial enviada, asserções independentes do resultado). Alternativa sem rede: extrair só o mapeamento env→config como função pura.
-3. **Gaps pré-existentes não corrigidos** (fora do escopo da spec, S3): `custom` ausente da union MCP e das listas de docs; `custom` também não está em `allowedProviders` hoje (só openai/anthropic/ollama + os três novos desta branch).
-4. **Spec §4 cita `GET {base}/models` na descrição do client Opencode**, mas também manda `Models()` via helper de catálogo — o plano implementa o fetch só no `modelcatalog` compartilhado (decisão 6; evita código morto).
+> **Revisão de 2026-12-17 (revisor-senior): REJEITADO → corrigido.** B1 resolvido: fail-closed de catálogo vazio agora é implementado em `modelAllowed`, **escopado aos três providers dedicados** (Ollama/legado mantêm o escape hatch de lista vazia — critério 9); a premissa "guardas existentes cobrem fail-closed" era falsa (`ai.go:104-106` devolve `true` com lista vazia). M1: teste de pin `GetModels` adicionado à Task 8. M2: `go test` da Task 13 escopado aos pacotes afetados + baseline das 4 falhas pré-existentes registrada. M3: inserção no `.env.example` após a linha 161 (fim do bloco). M4: redação do estado `customModels` corrigida na Task 5.
+
+1. **Defaults internos do Opencode** (decisão 3): `deepseek-v4.1-flash` (Go) e `deepseek-v4.1-flash-free` (Zen) não vêm da spec — escolhidos da pesquisa de catálogo dela; envs sobrepõem. → **Validados pelo revisor; manter.**
+2. **Teste de registro em `cmd/server`** executa GET real contra endpoint público de catálogo (decisão 5; nenhuma credencial enviada, asserções independentes do resultado; latência pior-caso ~15s documentada). → **Aceito pelo revisor**; a alternativa sem rede (extrair só o mapeamento env→config como função pura) fica documentada como opção.
+3. **Gaps pré-existentes não corrigidos** (fora do escopo da spec, S3): `custom` ausente da union MCP e das listas de docs; `custom` também não está em `allowedProviders` hoje. → **Confirmado: ficam de fora.**
+4. **Spec §4 cita `GET {base}/models` na descrição do client Opencode**, mas também manda `Models()` via helper de catálogo — o plano implementa o fetch só no `modelcatalog` compartilhado (decisão 6; evita código morto). → **Confirmado pelo revisor.**
