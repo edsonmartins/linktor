@@ -251,7 +251,7 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, false)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, egress.MaxResponseBytes))
 	if err != nil {
 		return nil, upstreamerr.Transport(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
@@ -92,10 +93,10 @@ func (p *Provider) IsAvailable() bool {
 }
 
 // ListModels lists the model names the configured credential can access via
-// the Ollama /tags endpoint (service.ModelLister). Empty names and names
-// echoing the credential in raw, JSON-escaped or URL-encoded form are
-// dropped; client failures arrive as sanitized diagnostics without the
-// credential in their text.
+// the Ollama /tags endpoint (service.ModelLister). Empty names, names longer
+// than entity.MaxBotModelLength and names echoing the credential in raw,
+// JSON-escaped or URL-encoded form are dropped; client failures arrive as
+// sanitized diagnostics without the credential in their text.
 func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 	models, err := p.client.ListModels(ctx)
 	if err != nil {
@@ -105,7 +106,7 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 	keyForms := upstreamerr.NewKeyForms(p.client.apiKey)
 	names := make([]string, 0, len(models))
 	for _, m := range models {
-		if m.Name == "" || keyForms.Contains(m.Name) {
+		if m.Name == "" || utf8.RuneCountInString(m.Name) > entity.MaxBotModelLength || keyForms.Contains(m.Name) {
 			continue
 		}
 		names = append(names, m.Name)
