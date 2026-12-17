@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/msgfy/linktor/internal/infrastructure/metrics"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
 	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/msgfy/linktor/pkg/plugin"
+	"go.uber.org/zap"
 )
 
 // Subscriber is the subset of the NATS consumer the worker needs.
@@ -34,6 +37,15 @@ type ChannelLogger interface {
 	Error(ctx context.Context, tenantID, channelID, message string, metadata map[string]string)
 }
 
+// DeliveryTracker persists per-attachment delivery progress and returns the
+// full ordered progress so a redelivery can skip resolved items while keeping
+// the original caption owner and accumulated message outcome.
+type DeliveryTracker interface {
+	MarkAttachmentsDelivered(ctx context.Context, messageID string, attachmentIDs []string, externalID string) error
+	MarkAttachmentsFailed(ctx context.Context, messageID string, attachmentIDs []string, errMsg string) error
+	AttachmentDeliveryProgress(ctx context.Context, messageID string) ([]entity.AttachmentDeliveryProgress, error)
+}
+
 // Worker consumes outbound messages from NATS and delivers them via the Sender
 // resolved for each message's channel. It is channel-agnostic: every supported
 // channel type flows through the same delivery, retry, and status path.
@@ -49,6 +61,7 @@ type Worker struct {
 	limiter      *channelLimiter
 	logs         ChannelLogger       // optional; nil disables channel activity logging
 	signMediaURL func(string) string // optional; nil sends media URLs as stored
+	tracker      DeliveryTracker     // optional; nil disables durable per-unit progress
 }
 
 // SetChannelLogger attaches a ChannelLogger that records delivery activity to
@@ -59,6 +72,10 @@ func (w *Worker) SetChannelLogger(l ChannelLogger) { w.logs = l }
 // provider, which fetches them without any session. Optional; the stored
 // message keeps the unsigned reference either way.
 func (w *Worker) SetMediaURLSigner(sign func(string) string) { w.signMediaURL = sign }
+
+// SetDeliveryTracker attaches the durable per-attachment progress tracker.
+// Optional; nil keeps legacy behavior (campaigns/tests).
+func (w *Worker) SetDeliveryTracker(t DeliveryTracker) { w.tracker = t }
 
 // logActivity forwards a channel log entry when a logger is configured. Nil-safe
 // so callers need no guard.
@@ -125,9 +142,19 @@ func (w *Worker) Start(ctx context.Context) error {
 	return nil
 }
 
+type unitFailure struct {
+	index int
+	unit  DeliveryUnit
+	err   error
+}
+
 // handle delivers one outbound message. Its return value drives NATS ack/nak:
 //   - nil            -> ack (delivered, or permanently failed and recorded)
-//   - non-nil error  -> nak  -> redelivered (transient failure)
+//   - non-nil error  -> nak  -> redelivered (transient failure or progress/status not persisted)
+//
+// Residual window: the provider may have accepted a unit before its receipt is
+// persisted; a retry after that failure can resend that unit. Delivery is
+// at-least-once, never exactly-once.
 func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 	start := time.Now()
 
@@ -139,89 +166,401 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 	}
 
 	msg := translate(raw)
-	if media, ok := msg.Content.(Media); ok && w.signMediaURL != nil && media.URL != "" {
-		media.URL = w.signMediaURL(media.URL)
-		msg.Content = media
+	caps := plugin.DeliveryCapabilitiesFor(raw.ChannelType)
+	if len(raw.Attachments) > 0 && caps == nil {
+		omitted := len(raw.Attachments) - 1
+		if omitted < 0 {
+			omitted = 0
+		}
+		logger.Warn("outbound: capability desconhecida; fallback legado envia somente o primeiro anexo",
+			zap.String("channel_type", raw.ChannelType),
+			zap.String("message_id", msg.ID),
+			zap.Int("attachments", len(raw.Attachments)),
+			zap.Int("omitted_attachments", omitted))
+		w.logActivity(ctx, entity.LogLevelWarn, raw, msg,
+			fmt.Sprintf("Capability desconhecida para %s: fallback legado envia somente o primeiro anexo (%d omitido(s))", raw.ChannelType, omitted))
+	}
+
+	trackable := w.tracker != nil && msg.CampaignRecipientID == "" &&
+		len(raw.Attachments) > 0 && caps != nil && allAttachmentIDsPresent(raw.Attachments)
+	if len(raw.Attachments) > 0 && w.tracker != nil && msg.CampaignRecipientID == "" && !trackable && caps != nil {
+		logger.Warn("outbound: payload sem id de anexo; progresso por unidade desabilitado")
+	}
+	var progress []entity.AttachmentDeliveryProgress
+	if trackable {
+		loaded, err := w.tracker.AttachmentDeliveryProgress(ctx, raw.ID)
+		if err != nil {
+			logger.Warn("outbound: falha ao ler progresso dos anexos de " + raw.ID + ": " + err.Error())
+			return err
+		}
+		progress = orderedProgress(raw, caps, loaded)
+	}
+
+	units, err := planDelivery(raw, caps, progress)
+	if err != nil {
+		return err
+	}
+
+	if len(units) == 0 {
+		if trackable {
+			// Nothing pending: close the message from the accumulated persisted
+			// progress (e.g. previous attempt persisted units but failed to publish).
+			return w.finalizeFromProgress(ctx, raw, msg, progress, "", start)
+		}
+		return nil
+	}
+
+	if len(raw.Attachments) > 0 && caps != nil {
+		mode := deliveryMode(units, caps)
+		metrics.RecordAdaptiveDelivery(raw.ChannelType, mode)
+		logger.Info("outbound: plano adaptativo",
+			zap.String("channel_type", raw.ChannelType),
+			zap.String("message_id", msg.ID),
+			zap.String("mode", mode),
+			zap.Int("units", len(units)),
+			zap.Int("attachments", len(raw.Attachments)))
+		if mode != metrics.AdaptiveModeSingle {
+			w.logActivity(ctx, entity.LogLevelInfo, raw, msg,
+				fmt.Sprintf("Envio adaptativo: mode=%s units=%d attachments=%d", mode, len(units), len(raw.Attachments)))
+		}
 	}
 
 	sender, err := w.resolver.For(ctx, msg.ChannelID)
 	if err != nil {
-		// No sender / bad credentials is not retryable.
-		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
-		w.recordFailure(ctx, raw, msg, err.Error(), "")
 		w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou: canal sem remetente configurado — "+err.Error())
 		logger.Error("outbound: cannot resolve sender for channel " + msg.ChannelID + ": " + err.Error())
+		if trackable {
+			for _, u := range units {
+				ids := u.progressIDs()
+				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error()); merr != nil {
+					return merr
+				}
+				progress = markProgress(progress, ids, "failed", "", err.Error())
+			}
+			return w.finalizeFromProgress(ctx, raw, msg, progress, "", start)
+		}
+		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
+		return w.recordFailure(ctx, raw, msg, err.Error(), "", "")
+	}
+
+	var failures []unitFailure
+	var firstExternalID string
+	blockedReason := ""
+
+	for i, unit := range units {
+		ids := unit.progressIDs()
+		if unit.Err != nil {
+			if trackable {
+				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, unit.Err.Error()); merr != nil {
+					logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + merr.Error())
+					return merr
+				}
+				progress = markProgress(progress, ids, "failed", "", unit.Err.Error())
+			}
+			failures = append(failures, unitFailure{index: i, unit: unit, err: unit.Err})
+			w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou (permanente): "+unit.Err.Error())
+			logger.Error("outbound: permanent validation failure for " + msg.ID + ": " + unit.Err.Error())
+			continue
+		}
+
+		unitMsg := *msg
+		unitMsg.Content = w.signContent(unit.Content)
+		unitMsg.Metadata = unitMetadata(msg.Metadata, unit.First)
+
+		if err := w.limiter.wait(ctx, msg.ChannelID); err != nil {
+			return err
+		}
+
+		receipt, err := sender.Send(ctx, &unitMsg)
+		if err != nil {
+			if IsPermanent(err) {
+				if trackable {
+					if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error()); merr != nil {
+						logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + merr.Error())
+						return merr
+					}
+					progress = markProgress(progress, ids, "failed", "", err.Error())
+				}
+				failures = append(failures, unitFailure{index: i, unit: unit, err: err})
+				if reason, blocked := BlockedReason(err); blocked {
+					if blockedReason == "" {
+						blockedReason = reason
+					}
+					w.logBlocked(ctx, raw, msg, reason, err.Error())
+				} else {
+					w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou (permanente): "+err.Error())
+				}
+				logger.Error("outbound: permanent send failure for " + msg.ID + ": " + err.Error())
+				continue
+			}
+			w.logActivity(ctx, entity.LogLevelWarn, raw, msg, "Envio falhou (temporário, será reenviado): "+err.Error())
+			logger.Warn("outbound: transient send failure for " + msg.ID + ", will retry: " + err.Error())
+			return err
+		}
+
+		if unit.First {
+			firstExternalID = receipt.ProviderMessageID
+		}
+		if trackable {
+			if merr := w.tracker.MarkAttachmentsDelivered(ctx, raw.ID, ids, receipt.ProviderMessageID); merr != nil {
+				logger.Warn("outbound: falha ao marcar anexos entregues de " + msg.ID + ": " + merr.Error())
+				return merr
+			}
+			progress = markProgress(progress, ids, "sent", receipt.ProviderMessageID, "")
+		}
+	}
+
+	if trackable {
+		return w.finalizeFromProgress(ctx, raw, msg, progress, blockedReason, start)
+	}
+
+	if len(failures) > 0 {
+		reason := aggregateFailures(failures, len(units))
+		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
+		if rerr := w.recordFailure(ctx, raw, msg, reason, firstExternalID, blockedReason); rerr != nil {
+			return rerr
+		}
+		logger.Error("outbound: message " + msg.ID + " failed: " + reason)
 		return nil
 	}
 
-	if err := w.limiter.wait(ctx, msg.ChannelID); err != nil {
-		// Context cancelled/expired while throttled: do not send, let NATS
-		// redeliver rather than blocking past AckWait (which would double-send).
-		return err
-	}
-
-	receipt, err := sender.Send(ctx, msg)
-	if err != nil {
-		if IsPermanent(err) {
-			metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
-			// Guard blocks get a distinct log message + blocked_by metadata so
-			// an operator can tell a policy/sandbox block from a provider
-			// failure straight from the log viewer AND on the message timeline.
-			reason, blocked := BlockedReason(err)
-			w.recordFailure(ctx, raw, msg, err.Error(), reason)
-			if blocked {
-				w.logBlocked(ctx, raw, msg, reason, err.Error())
-			} else {
-				w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou (permanente): "+err.Error())
-			}
-			logger.Error("outbound: permanent send failure for " + msg.ID + ": " + err.Error())
-			return nil // ack: do not retry a permanent failure
-		}
-		// Transient failures are retried by NATS; they are not counted as a
-		// terminal outcome to avoid inflating the failure counter on each retry.
-		w.logActivity(ctx, entity.LogLevelWarn, raw, msg, "Envio falhou (temporário, será reenviado): "+err.Error())
-		logger.Warn("outbound: transient send failure for " + msg.ID + ", will retry: " + err.Error())
-		return err // nak -> retry
-	}
-
 	metrics.RecordOutbound(raw.ChannelType, metrics.ResultSent, start)
-	w.recordSuccess(ctx, raw, msg, receipt)
-	// Log deliveries for conversation messages only; campaign bulk sends would
-	// otherwise flood the channel log.
+	if rerr := w.recordSuccess(ctx, raw, msg, &Receipt{ProviderMessageID: firstExternalID}); rerr != nil {
+		return rerr
+	}
 	if msg.CampaignRecipientID == "" {
 		w.logActivity(ctx, entity.LogLevelInfo, raw, msg, "Mensagem entregue ao canal")
 	}
 	return nil
 }
 
-func (w *Worker) recordSuccess(ctx context.Context, raw *nats.OutboundMessage, msg *Message, receipt *Receipt) {
+func (w *Worker) finalizeFromProgress(ctx context.Context, raw *nats.OutboundMessage, msg *Message, progress []entity.AttachmentDeliveryProgress, blockedReason string, start time.Time) error {
+	if reason, failed := progressFailures(raw, progress); failed {
+		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
+		if rerr := w.recordFailure(ctx, raw, msg, reason, firstUnitExternalID(progress), blockedReason); rerr != nil {
+			return rerr
+		}
+		logger.Error("outbound: message " + msg.ID + " failed: " + reason)
+		return nil
+	}
+	metrics.RecordOutbound(raw.ChannelType, metrics.ResultSent, start)
+	if rerr := w.recordSuccess(ctx, raw, msg, &Receipt{ProviderMessageID: firstUnitExternalID(progress)}); rerr != nil {
+		return rerr
+	}
+	if msg.CampaignRecipientID == "" {
+		w.logActivity(ctx, entity.LogLevelInfo, raw, msg, "Mensagem entregue ao canal")
+	}
+	return nil
+}
+
+func orderedProgress(raw *nats.OutboundMessage, caps *plugin.ChannelCapabilities, loaded []entity.AttachmentDeliveryProgress) []entity.AttachmentDeliveryProgress {
+	byID := make(map[string]entity.AttachmentDeliveryProgress, len(loaded))
+	for _, p := range loaded {
+		byID[p.ID] = p
+	}
+	out := make([]entity.AttachmentDeliveryProgress, 0, len(raw.Attachments)+1)
+	if deliveryPrelude(raw, caps) != nil {
+		p, ok := byID[entity.OutboundPreludeID]
+		if !ok {
+			p = entity.AttachmentDeliveryProgress{ID: entity.OutboundPreludeID, Status: "pending"}
+		}
+		out = append(out, p)
+	}
+	for _, att := range raw.Attachments {
+		if att.ID == "" {
+			continue
+		}
+		p, ok := byID[att.ID]
+		if !ok {
+			p = entity.AttachmentDeliveryProgress{ID: att.ID, Status: "pending"}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func markProgress(progress []entity.AttachmentDeliveryProgress, ids []string, status, externalID, errMsg string) []entity.AttachmentDeliveryProgress {
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	for i := range progress {
+		if set[progress[i].ID] {
+			progress[i].Status = status
+			progress[i].ExternalID = externalID
+			progress[i].Error = errMsg
+		}
+	}
+	return progress
+}
+
+func progressFailures(raw *nats.OutboundMessage, progress []entity.AttachmentDeliveryProgress) (string, bool) {
+	names := make(map[string]string, len(raw.Attachments))
+	for _, a := range raw.Attachments {
+		if a.ID != "" {
+			names[a.ID] = a.Filename
+		}
+	}
+	var parts []string
+	for _, p := range progress {
+		if p.Status != "failed" {
+			continue
+		}
+		label := p.ID
+		if p.ID == entity.OutboundPreludeID {
+			label = "corpo"
+		}
+		if n := names[p.ID]; n != "" {
+			label = n
+		}
+		parts = append(parts, fmt.Sprintf("unit (%s): %s", label, p.Error))
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, "; "), true
+}
+
+// firstUnitExternalID returns the provider id of the original first unit only.
+// It never substitutes a later unit's id when the first unit has no receipt.
+func firstUnitExternalID(progress []entity.AttachmentDeliveryProgress) string {
+	if len(progress) == 0 {
+		return ""
+	}
+	first := progress[0]
+	if first.Status == "sent" && first.ExternalID != "" {
+		return first.ExternalID
+	}
+	return ""
+}
+
+func unitMetadata(base map[string]string, first bool) map[string]string {
+	out := make(map[string]string, len(base))
+	for k, v := range base {
+		out[k] = v
+	}
+	if !first {
+		// Body HTML belongs to the first unit only; routing/threading keys
+		// (subject, in_reply_to, references, reply_to, cc, bcc, messaging_type,
+		// message_tag, service_url, campaign ids) stay on every unit.
+		delete(out, "html_body")
+	}
+	return out
+}
+
+func allAttachmentIDsPresent(atts []nats.AttachmentData) bool {
+	if len(atts) == 0 {
+		return false
+	}
+	for _, a := range atts {
+		if a.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func aggregateFailures(failures []unitFailure, totalUnits int) string {
+	if len(failures) == 1 && totalUnits == 1 {
+		return failures[0].err.Error()
+	}
+	parts := make([]string, 0, len(failures))
+	for _, f := range failures {
+		parts = append(parts, fmt.Sprintf("unit %d (%s): %v", f.index+1, unitLabel(f.unit), f.err))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func unitLabel(u DeliveryUnit) string {
+	var names []string
+	switch c := u.Content.(type) {
+	case Media:
+		if c.Filename != "" {
+			names = append(names, c.Filename)
+		}
+	case MediaGroup:
+		for _, item := range c.Items {
+			if item.Filename != "" {
+				names = append(names, item.Filename)
+			}
+		}
+	}
+	if len(names) > 0 {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(u.AttachmentIDs, ", ")
+}
+
+func deliveryMode(units []DeliveryUnit, caps *plugin.ChannelCapabilities) string {
+	if caps != nil && len(caps.MediaGroupRules) > 0 {
+		for _, u := range units {
+			if _, ok := u.Content.(MediaGroup); ok {
+				return metrics.AdaptiveModeGrouped
+			}
+		}
+	}
+	if len(units) > 1 {
+		return metrics.AdaptiveModeSplit
+	}
+	if len(units) == 1 {
+		if _, ok := units[0].Content.(MediaGroup); ok {
+			return metrics.AdaptiveModeCombined
+		}
+	}
+	return metrics.AdaptiveModeSingle
+}
+
+func (w *Worker) signContent(c Content) Content {
+	if w.signMediaURL == nil {
+		return c
+	}
+	switch v := c.(type) {
+	case Media:
+		if v.URL != "" {
+			v.URL = w.signMediaURL(v.URL)
+		}
+		return v
+	case MediaGroup:
+		items := make([]Media, len(v.Items))
+		for i, item := range v.Items {
+			if item.URL != "" {
+				item.URL = w.signMediaURL(item.URL)
+			}
+			items[i] = item
+		}
+		v.Items = items
+		return v
+	default:
+		return c
+	}
+}
+
+func (w *Worker) recordSuccess(ctx context.Context, raw *nats.OutboundMessage, msg *Message, receipt *Receipt) error {
 	if msg.CampaignRecipientID != "" {
 		// Campaign sends have no Message row; update the recipient directly.
-		// Delivery/read status later flows in via the status webhook pipeline.
 		if w.campaignRepo != nil {
-			_ = w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientSent, receipt.ProviderMessageID, "")
+			return w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientSent, receipt.ProviderMessageID, "")
 		}
-		return
+		return nil
 	}
-	// Conversation message: feed the message status pipeline.
-	w.publishStatus(ctx, raw, "sent", "", receipt.ProviderMessageID, "")
+	return w.publishStatus(ctx, raw, "sent", "", receipt.ProviderMessageID, "")
 }
 
-func (w *Worker) recordFailure(ctx context.Context, raw *nats.OutboundMessage, msg *Message, reason, blockedReason string) {
+func (w *Worker) recordFailure(ctx context.Context, raw *nats.OutboundMessage, msg *Message, reason, providerID, blockedReason string) error {
 	if msg.CampaignRecipientID != "" {
 		if w.campaignRepo != nil {
-			_ = w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientFailed, "", reason)
+			return w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientFailed, "", reason)
 		}
-		return
+		return nil
 	}
-	w.publishStatus(ctx, raw, "failed", reason, "", blockedReason)
+	return w.publishStatus(ctx, raw, "failed", reason, providerID, blockedReason)
 }
 
-func (w *Worker) publishStatus(ctx context.Context, raw *nats.OutboundMessage, status, errMsg, providerID, blockedReason string) {
+func (w *Worker) publishStatus(ctx context.Context, raw *nats.OutboundMessage, status, errMsg, providerID, blockedReason string) error {
 	if w.publisher == nil {
-		return
+		return nil
 	}
-	_ = w.publisher.PublishStatusUpdate(ctx, &nats.StatusUpdate{
+	return w.publisher.PublishStatusUpdate(ctx, &nats.StatusUpdate{
 		MessageID:     raw.ID,
 		ExternalID:    providerID,
 		ChannelType:   raw.ChannelType,
@@ -317,18 +656,10 @@ func mediaContent(mt MediaType, raw *nats.OutboundMessage, meta map[string]strin
 }
 
 // mediaTypeFromAttachment maps an attachment's declared type/MIME to a MediaType,
-// defaulting to document for anything unrecognized.
+// defaulting to document for anything unrecognized. It shares the same
+// normalization used by planDelivery validation (plugin.NormalizeAttachmentType).
 func mediaTypeFromAttachment(att nats.AttachmentData) MediaType {
-	switch {
-	case att.Type == "image" || strings.HasPrefix(att.MimeType, "image/"):
-		return MediaImage
-	case att.Type == "video" || strings.HasPrefix(att.MimeType, "video/"):
-		return MediaVideo
-	case att.Type == "audio" || strings.HasPrefix(att.MimeType, "audio/"):
-		return MediaAudio
-	default:
-		return MediaDocument
-	}
+	return mediaTypeForAttachment(att)
 }
 
 // translateInteractive reconstructs the channel-agnostic Interactive payload the
