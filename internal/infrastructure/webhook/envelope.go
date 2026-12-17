@@ -133,20 +133,8 @@ type ReactionPayload struct {
 
 // MessageContent carries text and/or the ordered attachment list.
 type MessageContent struct {
-	Text string `json:"text,omitempty"`
-	// Deprecated: kept temporarily so dispatcher/tests migrate in separate
-	// tasks; the cleanup task removes this field and MediaPayload.
-	Media       *MediaPayload       `json:"media,omitempty"`
+	Text        string              `json:"text,omitempty"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
-}
-
-// MediaPayload describes a legacy single attachment by URL (deprecated).
-type MediaPayload struct {
-	URL      string `json:"url"`
-	MimeType string `json:"mimeType,omitempty"`
-	Filename string `json:"filename,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-	Caption  string `json:"caption,omitempty"`
 }
 
 // AttachmentPayload describes one attachment by URL. The array order is the
