@@ -60,7 +60,8 @@ type ClientConfig struct {
 	// origin (same scheme and host) instead of the legacy default policy. A
 	// false value preserves the legacy redirect behavior.
 	RestrictRedirects bool
-	// DecodeChoiceErrors opts into OpenRouter's in-band choice errors.
+	// DecodeChoiceErrors opts into OpenRouter's in-band choice errors and
+	// bounded, sanitized handling of successful HTTP responses.
 	DecodeChoiceErrors bool
 }
 
@@ -82,7 +83,7 @@ func NewClient(config *ClientConfig) *Client {
 
 	httpClient := &http.Client{Timeout: timeout}
 	if config.RestrictRedirects {
-		httpClient.CheckRedirect = sameOriginRedirect
+		httpClient.CheckRedirect = egress.SameOriginRedirect
 	}
 	apiKey := config.APIKey
 	if config.CustomEndpoint {
@@ -181,27 +182,6 @@ func (e *ChoiceError) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// sameOriginRedirect confines redirects to the original origin (same scheme
-// and host) so credentials are never replayed to another host or downgraded
-// to HTTP.
-func sameOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("too many redirects")
-	}
-	if len(via) == 0 {
-		return nil
-	}
-	original := via[0].URL
-	if !strings.EqualFold(req.URL.Scheme, original.Scheme) ||
-		!strings.EqualFold(req.URL.Host, original.Host) {
-		return fmt.Errorf("redirect outside the original origin")
-	}
-	if req.URL.User != nil {
-		return fmt.Errorf("redirect URL must not include credentials")
-	}
-	return nil
-}
-
 // Usage represents token usage
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
@@ -289,7 +269,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 
 	var result ChatCompletionResponse
 	if err := c.decodeCompletion(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, c.responseDecodeError(err)
 	}
 
 	return &result, nil
@@ -369,13 +349,16 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 	var result EmbeddingResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, c.responseDecodeError(err)
 	}
 
 	return &result, nil
 }
 
 func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
+	if resp.StatusCode == http.StatusOK && c.decodeChoiceErrors {
+		return upstreamerr.ReadSuccessBody(resp.Body)
+	}
 	if resp.StatusCode != http.StatusOK && c.errorBodyReadLimit > 0 {
 		return nil, upstreamerr.ReadHTTPError(resp, c.errorBodyReadLimit, false)
 	}
@@ -384,6 +367,13 @@ func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
 		return nil, c.transportError("read response", err)
 	}
 	return body, nil
+}
+
+func (c *Client) responseDecodeError(cause error) error {
+	if c.decodeChoiceErrors {
+		return upstreamerr.InvalidResponse(cause)
+	}
+	return fmt.Errorf("unmarshal response: %w", cause)
 }
 
 func (c *Client) transportError(action string, cause error) error {

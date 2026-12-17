@@ -431,6 +431,56 @@ func callEmbedding(client *Client) error {
 	return err
 }
 
+func TestClient_OKDecodeErrorRespectsDedicatedOptIn(t *testing.T) {
+	const value = "123456789012345678901234567890"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"usage":{"total_tokens":`+value+`}}`)
+	}))
+	defer server.Close()
+
+	for _, tt := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dedicated := NewClient(&ClientConfig{BaseURL: server.URL, DecodeChoiceErrors: true})
+			err := tt.call(dedicated)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), value)
+			var cause *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &cause)
+			assert.Contains(t, cause.Value, value)
+
+			legacy := NewClient(&ClientConfig{BaseURL: server.URL})
+			legacyErr := tt.call(legacy)
+			require.ErrorAs(t, legacyErr, &cause)
+			assert.Contains(t, cause.Value, value)
+			assert.EqualError(t, legacyErr, "unmarshal response: "+cause.Error())
+		})
+	}
+}
+
+func TestClient_OKOversizedBodyRespectsDedicatedOptIn(t *testing.T) {
+	const limit = 8 << 20
+	body := `{"choices":[]}` + strings.Repeat(" ", limit)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	var readBytes int64
+	dedicated := NewClient(&ClientConfig{BaseURL: server.URL, DecodeChoiceErrors: true})
+	dedicated.httpClient.Transport = &countingRoundTripper{base: http.DefaultTransport, readBytes: &readBytes}
+	require.EqualError(t, callChatCompletion(dedicated), "gateway response exceeds size limit")
+	assert.EqualValues(t, limit+1, readBytes)
+
+	legacy := NewClient(&ClientConfig{BaseURL: server.URL})
+	require.NoError(t, callChatCompletion(legacy))
+}
+
 // countingRoundTripper delegates to base and wraps the response body so every
 // byte the client reads is accounted for. Reads happen in the caller's
 // goroutine, so the counter needs no synchronization.

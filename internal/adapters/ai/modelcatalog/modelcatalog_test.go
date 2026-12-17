@@ -29,6 +29,38 @@ func TestCatalog_Refresh_ParsesDataIDs(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, c.Models())
 }
 
+func TestCatalog_Refresh_RedirectConfinedToOrigin(t *testing.T) {
+	var destinationHits atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationHits.Add(1)
+		_, _ = io.WriteString(w, `{"data":[{"id":"other-origin"}]}`)
+	}))
+	defer destination.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/same-origin", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"same-origin"}]}`)
+	})
+	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/same-origin", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/other-origin", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	})
+	gateway := httptest.NewServer(mux)
+	defer gateway.Close()
+
+	same := NewCatalog(gateway.URL+"/models", "")
+	require.NoError(t, same.Refresh(context.Background()))
+	assert.Equal(t, []string{"same-origin"}, same.Models())
+
+	other := NewCatalog(gateway.URL+"/other-origin", "")
+	err := other.Refresh(context.Background())
+	assert.Zero(t, destinationHits.Load())
+	require.Error(t, err)
+	assert.Empty(t, other.Models())
+}
+
 func TestCatalog_Refresh_ErrorOnNonOK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
