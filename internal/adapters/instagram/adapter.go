@@ -30,27 +30,7 @@ func NewAdapter() *Adapter {
 		Description: "Instagram DM via Meta Graph API",
 		Version:     "1.0.0",
 		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeAudio,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        false,
-			SupportsTemplates:       false,
-			SupportsInteractive:     false,
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: false,
-			SupportsReactions:       true,
-			SupportsReplies:         false,
-			SupportsForwarding:      false,
-			MaxMessageLength:        1000,
-			MaxMediaSize:            8 * 1024 * 1024, // 8MB
-			MaxAttachments:          1,
-			SupportedMediaTypes:     []string{"image/jpeg", "image/png", "video/mp4", "audio/mp4"},
-		},
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeInstagram)),
 	}
 
 	return &Adapter{
