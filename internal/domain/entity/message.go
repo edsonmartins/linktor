@@ -58,17 +58,34 @@ const (
 
 // MessageAttachment represents a file attached to a message
 type MessageAttachment struct {
-	ID           string            `json:"id"`
-	MessageID    string            `json:"message_id"`
-	Type         string            `json:"type"`
-	Filename     string            `json:"filename,omitempty"`
-	MimeType     string            `json:"mime_type,omitempty"`
-	SizeBytes    int64             `json:"size_bytes,omitempty"`
-	URL          string            `json:"url"`
-	ThumbnailURL string            `json:"thumbnail_url,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
+	ID                 string            `json:"id"`
+	MessageID          string            `json:"message_id"`
+	Type               string            `json:"type"`
+	Filename           string            `json:"filename,omitempty"`
+	MimeType           string            `json:"mime_type,omitempty"`
+	SizeBytes          int64             `json:"size_bytes,omitempty"`
+	URL                string            `json:"url"`
+	ThumbnailURL       string            `json:"thumbnail_url,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	Position           int               `json:"position"`
+	DeliveryStatus     string            `json:"delivery_status,omitempty"`
+	DeliveryExternalID string            `json:"delivery_external_id,omitempty"`
+	DeliveryError      string            `json:"delivery_error,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
 }
+
+// AttachmentDeliveryProgress is the durable progress of one attachment in
+// persisted order (position, created_at, id).
+type AttachmentDeliveryProgress struct {
+	ID         string
+	Status     string // pending | sent | failed
+	ExternalID string
+	Error      string
+}
+
+// OutboundPreludeID identifies the optional original leading unit without
+// attachments. It cannot collide with persisted attachment UUIDs.
+const OutboundPreludeID = "prelude"
 
 // Message represents a chat message
 type Message struct {
