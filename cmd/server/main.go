@@ -464,6 +464,8 @@ func main() {
 	if consumer != nil && producer != nil {
 		// 80 msg/s/channel ~ WhatsApp Cloud API default throughput tier.
 		outboundWorker = outbound.NewWorker(consumer, producer, outboundResolver, campaignRepo, 80)
+		// Progresso durável por anexo: redelivery do NATS envia só o que falta.
+		outboundWorker.SetDeliveryTracker(messageRepo)
 		// Record delivery activity (sends, transient/permanent failures) to the
 		// observability log store so the admin channel-log viewer shows why a
 		// message did or did not reach the channel.
@@ -642,7 +644,7 @@ func main() {
 	webhookHandler.SetTypingDeps(contactRepo, conversationRepo, messageService)
 	webhookHandler.SetChannelLogger(channelActivityLogger{svc: observabilityService, source: entity.LogSourceWebhook})
 	messageHandler := handlers.NewMessageHandler(messageService)
-	attachmentHandler := handlers.NewAttachmentHandler(mediaStore)
+	attachmentHandler := handlers.NewAttachmentHandler(mediaStore, conversationRepo, channelRepo)
 	mediaAccess := handlers.MediaAccess{
 		Signer:        mediaSigner,
 		UnsignedUntil: mediaUnsignedUntil(),
@@ -2128,7 +2130,20 @@ func maybeTriggerBot(ctx context.Context, botRepo *database.BotRepository, produ
 	}
 }
 
-func handleMessageStatusUpdate(ctx context.Context, messageRepo *database.MessageRepository, conversationRepo *database.ConversationRepository, campaignRepo *database.CampaignRepository, producer nats.Publisher, status *nats.StatusUpdate) error {
+type statusMessageRepository interface {
+	messageByExternalIDFinder
+	FindByID(context.Context, string) (*entity.Message, error)
+	Update(context.Context, *entity.Message) error
+	UpdateStatus(context.Context, string, entity.MessageStatus, string) error
+	MarkFailedWithBlockedReason(context.Context, string, string, string) error
+}
+
+func isStatusMessageNotFound(err error) bool {
+	var appErr *apperrors.AppError
+	return errors.As(err, &appErr) && appErr.Code == apperrors.ErrCodeMessageNotFound
+}
+
+func handleMessageStatusUpdate(ctx context.Context, messageRepo statusMessageRepository, conversationRepo *database.ConversationRepository, campaignRepo *database.CampaignRepository, producer nats.Publisher, status *nats.StatusUpdate) error {
 	if status == nil {
 		return nil
 	}
@@ -2150,6 +2165,9 @@ func handleMessageStatusUpdate(ctx context.Context, messageRepo *database.Messag
 	if messageID == "" && status.ExternalID != "" {
 		message, err := findMessageByExternalID(ctx, messageRepo, status.ExternalID, time.Sleep)
 		if err != nil {
+			if !isStatusMessageNotFound(err) {
+				return err
+			}
 			logger.Warn("Ignoring status update for unknown external message id: " + status.ExternalID)
 			return nil
 		}
@@ -2161,23 +2179,32 @@ func handleMessageStatusUpdate(ctx context.Context, messageRepo *database.Messag
 	}
 
 	if status.ExternalID != "" {
-		if message, err := messageRepo.FindByID(ctx, messageID); err == nil && message.ExternalID == "" {
+		message, err := messageRepo.FindByID(ctx, messageID)
+		if err != nil {
+			if !isStatusMessageNotFound(err) {
+				return err
+			}
+			logger.Warn("Ignoring status update for unknown message id: " + messageID)
+			return nil
+		}
+		if message.ExternalID == "" {
 			message.ExternalID = status.ExternalID
-			if updateErr := messageRepo.Update(ctx, message); updateErr != nil {
-				return updateErr
+			if err := messageRepo.Update(ctx, message); err != nil {
+				return err
 			}
 		}
 	}
 
-	// A guard block records the machine-readable reason on the message
-	// (metadata.blocked_by) so the console distinguishes a local block from a
-	// provider rejection; a plain failure/other status uses the normal path.
+	var err error
 	if status.Status == "failed" && status.BlockedReason != "" {
-		if err := messageRepo.MarkFailedWithBlockedReason(ctx, messageID, status.ErrorMessage, status.BlockedReason); err != nil {
-			logger.Warn("Ignoring status update for unknown message id: " + messageID)
-			return nil
+		err = messageRepo.MarkFailedWithBlockedReason(ctx, messageID, status.ErrorMessage, status.BlockedReason)
+	} else {
+		err = messageRepo.UpdateStatus(ctx, messageID, toMessageStatus(status.Status), status.ErrorMessage)
+	}
+	if err != nil {
+		if !isStatusMessageNotFound(err) {
+			return err
 		}
-	} else if err := messageRepo.UpdateStatus(ctx, messageID, toMessageStatus(status.Status), status.ErrorMessage); err != nil {
 		logger.Warn("Ignoring status update for unknown message id: " + messageID)
 		return nil
 	}
@@ -2231,7 +2258,7 @@ func findMessageByExternalID(ctx context.Context, repo messageByExternalIDFinder
 // notifyMessageStatusChange carrega a mensagem já com o status novo e a
 // repassa ao admin pelo WebSocket (message_updated) e ao webhook de saída
 // como `message.<status>`, com o channel id para o dispatcher achar o destino.
-func notifyMessageStatusChange(ctx context.Context, messageRepo *database.MessageRepository, conversationRepo *database.ConversationRepository, producer nats.Publisher, messageID string, status *nats.StatusUpdate) {
+func notifyMessageStatusChange(ctx context.Context, messageRepo statusMessageRepository, conversationRepo *database.ConversationRepository, producer nats.Publisher, messageID string, status *nats.StatusUpdate) {
 	if conversationRepo == nil {
 		return
 	}
