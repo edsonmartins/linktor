@@ -201,3 +201,42 @@ func TestComplete_OllamaEmptyCatalogStillAllowed(t *testing.T) {
 	require.NotNil(t, provider.lastReq)
 	assert.Equal(t, "llama3", provider.lastReq.Model)
 }
+
+// TestGetModels_RespondsForDedicatedProvider pins the existing contract of
+// GET /ai/providers/:provider/models for the three dedicated providers: a 200
+// whose body carries the provider name and its models (spec §Testes). This is
+// a regression pin — no production code changes.
+func TestGetModels_RespondsForDedicatedProvider(t *testing.T) {
+	for _, p := range []entity.AIProviderType{
+		entity.AIProviderOpenRouter,
+		entity.AIProviderOpenCodeGo,
+		entity.AIProviderOpenCodeZen,
+	} {
+		t.Run(string(p), func(t *testing.T) {
+			provider := &fakeAIProvider{name: p, models: []string{"m-1"}}
+			h := newAITestHandler(provider)
+
+			gin.SetMode(gin.TestMode)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Params = gin.Params{{Key: "provider", Value: string(p)}}
+
+			h.GetModels(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+
+			var resp struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Provider string   `json:"provider"`
+					Models   []string `json:"models"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+
+			assert.True(t, resp.Success)
+			assert.Equal(t, string(p), resp.Data.Provider)
+			assert.Equal(t, []string{"m-1"}, resp.Data.Models)
+		})
+	}
+}
