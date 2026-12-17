@@ -22,6 +22,8 @@ import {
   Radio,
 } from 'lucide-react'
 import { Header } from '@/components/layout/header'
+import { ProviderTokenField } from '@/components/provider-token-field'
+import { ModelCombobox } from '@/components/model-combobox'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -64,46 +66,10 @@ import type {
   EscalationRule,
   EscalationRuleType,
   AIProvider,
+  AIProviderInfo,
+  AIProviderValidateResponse,
   UpdateBotInput,
 } from '@/types'
-
-/**
- * AI Provider configurations
- */
-const providerConfigs: Record<AIProvider, { label: string; models: string[] }> = {
-  openai: {
-    label: 'OpenAI',
-    models: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-  },
-  anthropic: {
-    label: 'Anthropic',
-    models: ['claude-3-opus', 'claude-3-sonnet', 'claude-3-haiku'],
-  },
-  ollama: {
-    label: 'Ollama (Local)',
-    models: ['llama2', 'mistral', 'codellama'],
-  },
-  custom: {
-    label: 'Custom',
-    models: [],
-  },
-  openrouter: {
-    label: 'OpenRouter',
-    models: ['openai/gpt-4o-mini', 'openai/gpt-6.3-astra', 'deepseek/deepseek-v4.1-flash-1214'],
-  },
-  'opencode-go': {
-    label: 'Opencode Go',
-    models: ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'glm-5.3'],
-  },
-  'opencode-zen': {
-    label: 'Opencode Zen',
-    models: ['deepseek-v4.1-flash-free', 'claude-sonnet-4-6'],
-  },
-}
-
-// Providers whose model list is served dynamically by the backend; the static
-// list above is only their fallback.
-const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']
 
 // Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
 // valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
@@ -261,43 +227,29 @@ export default function BotDetailPage() {
   const [hasChanges, setHasChanges] = useState(false)
   const { toast } = useToast()
   const [selectedProvider, setSelectedProvider] = useState<AIProvider | null>(null)
-  const [customToken, setCustomToken] = useState('')
+  // Write-only token: never prefilled with a saved token (the API only ever
+  // returns it redacted); empty means "keep the stored credential".
+  const [token, setToken] = useState('')
   const [customTokenless, setCustomTokenless] = useState(false)
-  const [customModels, setCustomModels] = useState<string[] | null>(null)
+  // Pending "remove bot token": the update sends clear_provider_api_key
+  // (non-custom) instead of a new key; custom clears via tokenless.
+  const [clearProviderToken, setClearProviderToken] = useState(false)
+  const [models, setModels] = useState<string[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
+  const [validating, setValidating] = useState(false)
+  // null = untouched (the bot's saved model is selected); '' = user cleared
+  // it; anything else = a model picked from the list.
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const modelsRequestRef = useRef(0)
-  // Catalog key (`botId:provider`) whose models are currently loaded; only a
-  // key change clears customModels.
-  const loadedCatalogKeyRef = useRef<string | null>(null)
 
-  // Invalidate listed models and discard in-flight responses tied to previous
-  // endpoint/token inputs.
-  const invalidateCustomModels = () => {
+  // Any change to the inputs discovery depends on invalidates the listed
+  // models and the selection, and drops any in-flight response.
+  const clearDiscovery = () => {
     modelsRequestRef.current += 1
-    setCustomModels(null)
+    setModels([])
     setModelsLoading(false)
-  }
-
-  const fetchDynamicModels = async (provider: AIProvider, catalogKey: string) => {
-    const requestId = ++modelsRequestRef.current
-    if (loadedCatalogKeyRef.current !== catalogKey) {
-      // Clear the catalog only when it belongs to another bot or provider; a
-      // save that changes the bot object keeps this key.
-      loadedCatalogKeyRef.current = catalogKey
-      setCustomModels(null)
-    }
-    setModelsLoading(true)
-    try {
-      const data = await api.get<{ models: string[] }>(`/ai/providers/${provider}/models`)
-      if (requestId !== modelsRequestRef.current) return
-      const models = data.models ?? []
-      if (models.length > 0) setCustomModels(models)
-    } catch {
-      // keep the loaded catalog or the static fallback
-    } finally {
-      if (requestId === modelsRequestRef.current) setModelsLoading(false)
-    }
+    setValidating(false)
+    setSelectedModel(null)
   }
 
   // Fetch bot
@@ -321,25 +273,89 @@ export default function BotDetailPage() {
   const channels = channelsData || []
   const knowledgeBases = kbData?.data || []
 
-  const activeProvider: AIProvider = selectedProvider ?? bot?.provider ?? 'openai'
-  const modelForSelection = (selected: string | null): string =>
-    selected ?? (bot && activeProvider === bot.provider ? bot.model : '')
-  const activeModel = modelForSelection(selectedModel)
-  // Sem consulta (null) o modelo salvo vale; com consulta, só modelo listado ([] desabilita).
-  const activeCustomModel =
-    activeProvider === 'custom' && (customModels === null || customModels.includes(activeModel))
-      ? activeModel
-      : ''
-  const customModelOptions = customModels === null ? (activeCustomModel ? [activeCustomModel] : []) : customModels
+  // Provider registry (labels, credential policy) drives the provider select,
+  // the token status and the save/test gating; nothing static in this page.
+  const { data: providersData } = useQuery({
+    queryKey: queryKeys.ai.providers(),
+    queryFn: () => api.get<{ providers: AIProviderInfo[] }>('/ai/providers'),
+  })
+  const providers = providersData?.providers ?? []
 
-  // Load the active dedicated provider's catalog on open and on provider
-  // switch. Keyed by the loaded bot id + effective provider, NOT the whole
-  // bot object: a save that replaces the bot reference must not re-fetch or
-  // clear the catalog.
+  const activeProvider: AIProvider = selectedProvider ?? bot?.provider ?? 'openai'
+  const selectedProviderInfo = providers.find((provider) => provider.name === activeProvider)
+  // The saved model only applies while it belongs to the active provider:
+  // switching providers clears the selection (and the backend clears the old
+  // token), so a switched-away model must not stay selected.
+  const savedModel = bot && activeProvider === bot.provider ? bot.model : ''
+  const activeModel = selectedModel ?? savedModel
+  // The saved model stays selectable even when the listing fails: it is
+  // offered as an option while it is the model saved for this provider.
+  const modelOptions =
+    bot && activeProvider === bot.provider && bot.model && !models.includes(bot.model)
+      ? [bot.model, ...models]
+      : models
+  const validModel =
+    activeModel !== '' && (models.includes(activeModel) || activeModel === savedModel)
+  const savedProviderToken = Boolean(
+    bot && activeProvider === bot.provider &&
+    bot.config?.provider_api_key === '__redacted__',
+  )
+  const savedCustomToken = Boolean(
+    bot && activeProvider === bot.provider && activeProvider === 'custom' &&
+    bot.config?.custom_api_key === '__redacted__',
+  )
+  // A pending clear removes the saved token from the effective credential.
+  const hasOwnToken = savedProviderToken && !clearProviderToken
+  // Clearing is offered only while a stored token applies to the active
+  // provider (custom: while the endpoint is not already no-auth).
+  const canClearSavedToken =
+    activeProvider === 'custom' ? savedCustomToken && !customTokenless : hasOwnToken
+  const tokenStatusText = hasOwnToken
+    ? tBots('botTokenSaved')
+    : selectedProviderInfo?.configured
+      ? tBots('useGlobalCredential')
+      : undefined
+  // Save/test stay blocked while the model is empty or not listed (only the
+  // saved model is valid without a listing) and when a required provider has
+  // no effective credential — a typed token or the bot's saved token count;
+  // the backend is the authority.
+  const missingCredential =
+    selectedProviderInfo?.credential_policy === 'required' &&
+    !selectedProviderInfo?.configured &&
+    !token.trim() &&
+    !hasOwnToken
+  const canSaveModel = validModel && !missingCredential
+
+  // Silent auto-load when the bot opens or the provider changes: the
+  // effective credential (the bot's stored override for this provider, then
+  // global/env) lists the models — custom discovery also carries the saved
+  // endpoint URL. Failure (or a missing required credential) leaves the
+  // combobox empty without a toast; the user retries with [Validar].
   const loadedBotId = bot?.id
   useEffect(() => {
-    if (!loadedBotId || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) return
-    void fetchDynamicModels(activeProvider, `${loadedBotId}:${activeProvider}`)
+    if (!loadedBotId) return
+    const requestId = ++modelsRequestRef.current
+    const body: Record<string, string | boolean> = { bot_id: botId }
+    if (activeProvider === 'custom') {
+      body.base_url = (bot?.config?.custom_base_url ?? '').trim()
+    }
+    setModels([])
+    setModelsLoading(true)
+    api
+      .post<AIProviderValidateResponse>(`/ai/providers/${activeProvider}/validate`, body)
+      .then((data) => {
+        if (requestId !== modelsRequestRef.current) return
+        setModels(data.models ?? [])
+      })
+      .catch(() => {
+        if (requestId !== modelsRequestRef.current) return
+        setModels([])
+      })
+      .finally(() => {
+        if (requestId === modelsRequestRef.current) setModelsLoading(false)
+      })
+    // Only the bot and the provider trigger the load; input changes (token,
+    // URL, tokenless) invalidate the list instead of re-fetching it.
   }, [loadedBotId, activeProvider])
 
   // Local state for editing
@@ -350,35 +366,6 @@ export default function BotDetailPage() {
 
   const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
   const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
-  const effectiveCustomBaseUrl = normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrlRaw)
-  const sameCustomDestination =
-    Boolean(effectiveCustomBaseUrl) && effectiveCustomBaseUrl === savedCustomBaseUrl
-  // Send the stored URL verbatim when the destination did not change; only the
-  // backend knows the exact persisted form (host case, default port, etc.).
-  const discoveryCustomBaseUrl =
-    sameCustomDestination && savedCustomBaseUrlRaw ? savedCustomBaseUrlRaw : effectiveCustomBaseUrl
-  const customUrlValid = Boolean(effectiveCustomBaseUrl)
-  const customDiscoveryReady =
-    customUrlValid &&
-    (customTokenless || customToken.trim() !== '' || sameCustomDestination)
-  const isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)
-  const fallbackModelOptions = providerConfigs[activeProvider]?.models ?? []
-  const dynamicModelOptions =
-    isDynamicProvider && customModels?.length
-      ? customModels
-      : fallbackModelOptions
-  const modelOptions =
-    isDynamicProvider && bot && activeProvider === bot.provider &&
-      bot.model && !dynamicModelOptions.includes(bot.model)
-      ? [bot.model, ...dynamicModelOptions]
-      : dynamicModelOptions
-  const invalidDynamicModel =
-    isDynamicProvider && !modelsLoading && !modelOptions.includes(activeModel)
-  const canSaveModel = activeProvider === 'custom'
-    ? Boolean(activeCustomModel.trim()) && customUrlValid
-    : isDynamicProvider
-      ? !modelsLoading && !invalidDynamicModel
-      : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 
   // Initialize state when bot loads
   useState(() => {
@@ -388,19 +375,14 @@ export default function BotDetailPage() {
   })
 
   const resetModelDraft = () => {
-    // Keep the loaded dynamic catalog when the provider did not change: a save
-    // with no effective changes produces no bot PUT, and a save that changes
-    // config returns a new bot object. In both cases the catalog load effect
-    // (keyed by bot id + provider) does not run again, so clearing customModels
-    // here would drop the dropdown to the static fallback.
-    const providerChanged = activeProvider !== bot?.provider
+    // The loaded model list stays: the auto-load effect is keyed by bot id +
+    // provider and does not run again after a save, and the list always
+    // belongs to the active provider. [Validar] refreshes it on demand.
     setSelectedProvider(null)
     setSelectedModel(null)
-    setCustomToken('')
+    setToken('')
+    setClearProviderToken(false)
     setCustomTokenless(false)
-    if (providerChanged || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) {
-      invalidateCustomModels()
-    }
   }
 
   const updateConfigMutation = useMutation({
@@ -516,9 +498,15 @@ export default function BotDetailPage() {
       }
       if (customTokenless) {
         botPayload.tokenless = true
-      } else if (customToken.trim()) {
-        botPayload.custom_api_key = customToken.trim()
+      } else if (token.trim()) {
+        botPayload.custom_api_key = token.trim()
       }
+    } else if (clearProviderToken) {
+      // Pending clear wins over a stale typed token: the two are mutually
+      // exclusive on the backend (typing a token cancels the pending clear).
+      botPayload.clear_provider_api_key = true
+    } else if (token.trim()) {
+      botPayload.provider_api_key = token.trim()
     }
     const draft = { ...generalConfig, escalation_rules: draftRules ?? undefined }
     const configPayload: Partial<BotConfig> = Object.fromEntries(
@@ -530,44 +518,65 @@ export default function BotDetailPage() {
     updateConfigMutation.mutate({ config: configPayload, bot: botPayload })
   }
 
-  // Ver modelos: em edição, o token em branco usa o token salvo do bot
-  // (bot_id) apenas quando a URL não mudou; URL nova exige token novo ou o
-  // modo explícito sem autenticação.
-  const handleViewModels = async () => {
+  // [Validar] sends the typed token (custom trims it like the old field),
+  // when empty the bot's stored credential (bot_id — the backend resolves
+  // stored override, then global/env); custom discovery also carries the
+  // endpoint URL and, in no-auth mode, tokenless. Success lists the models
+  // and keeps the selection while it is still listed; failure clears both.
+  const handleValidate = async () => {
     if (!bot) return
-    const baseUrl = discoveryCustomBaseUrl
-    if (!baseUrl) return
+    const typedToken = token.trim()
+    const body: Record<string, string | boolean> = {}
+    if (activeProvider === 'custom') {
+      body.base_url = (config.custom_base_url ?? bot.config?.custom_base_url ?? '').trim()
+      if (typedToken) body.api_key = typedToken
+      else if (customTokenless) body.tokenless = true
+      else body.bot_id = botId
+    } else if (typedToken) {
+      body.api_key = typedToken
+    } else {
+      body.bot_id = botId
+    }
     const requestId = ++modelsRequestRef.current
+    setValidating(true)
     setModelsLoading(true)
     try {
-      const body: Record<string, string | boolean> = { base_url: baseUrl }
-      if (customTokenless) {
-        body.tokenless = true
-      } else if (customToken.trim()) {
-        body.api_key = customToken.trim()
-      } else if (sameCustomDestination) {
-        // URL salva: o backend só envia o token salvo quando a URL confere.
-        body.bot_id = botId
-      } else {
-        // URL nova exige token novo ou modo explícito sem autenticação.
-        return
-      }
-      const data = await api.post<{ models: { id: string }[] }>('/ai/custom-models', body)
+      const data = await api.post<AIProviderValidateResponse>(
+        `/ai/providers/${activeProvider}/validate`,
+        body,
+      )
       if (requestId !== modelsRequestRef.current) return
-      const models = (data.models ?? []).map((m) => m.id)
-      setCustomModels(models)
-      // A selection not served by the current query is dropped, even when the list is empty.
-      setSelectedModel((prev) => (models.includes(modelForSelection(prev)) ? prev : ''))
-    } catch (err) {
+      const list = data.models ?? []
+      setModels(list)
+      // A picked model not served by the current list is dropped; the
+      // untouched state (null) keeps the bot's saved model selected.
+      setSelectedModel((prev) => (prev !== null && !list.includes(prev) ? null : prev))
+      toast({ title: tBots('tokenAccepted') })
+    } catch {
       if (requestId !== modelsRequestRef.current) return
-      toast({
-        title: tCommon('error'),
-        description: err instanceof Error ? err.message : String(err),
-        variant: 'error',
-      })
+      setModels([])
+      setSelectedModel(null)
+      toast({ title: tBots('tokenRejected'), variant: 'error' })
     } finally {
-      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+      if (requestId === modelsRequestRef.current) {
+        setValidating(false)
+        setModelsLoading(false)
+      }
     }
+  }
+
+  // Clearing a stored token: non-custom sends clear_provider_api_key on the
+  // update; custom has no such flag, so clearing switches the endpoint to the
+  // no-auth mode (tokenless), the existing contract.
+  const handleClearSavedToken = () => {
+    if (activeProvider === 'custom') {
+      setCustomTokenless(true)
+    } else {
+      setClearProviderToken(true)
+    }
+    setToken('')
+    clearDiscovery()
+    setHasChanges(true)
   }
 
   const handleTest = () => {
@@ -643,7 +652,11 @@ export default function BotDetailPage() {
             {t('backToBots')}
           </Button>
           <div className="flex items-center gap-2">
-            <Button variant="outline" onClick={() => setTestDialogOpen(true)}>
+            <Button
+              variant="outline"
+              onClick={() => setTestDialogOpen(true)}
+              disabled={!canSaveModel}
+            >
               <TestTube className="h-4 w-4 mr-2" />
               {tBots('testBot')}
             </Button>
@@ -676,7 +689,7 @@ export default function BotDetailPage() {
                 <div>
                   <h2 className="text-lg font-semibold">{bot.name}</h2>
                   <p className="text-sm text-muted-foreground">
-                    {providerConfigs[bot.provider]?.label} / {bot.model}
+                    {providers.find((provider) => provider.name === bot.provider)?.label ?? bot.provider} / {bot.model}
                   </p>
                 </div>
               </div>
@@ -729,8 +742,13 @@ export default function BotDetailPage() {
                       value={activeProvider}
                       onValueChange={(value: AIProvider) => {
                         setSelectedProvider(value)
-                         setSelectedModel(null)
-                        invalidateCustomModels()
+                        // Switching provider clears the typed token, the listed
+                        // models and the selection; the previous provider's
+                        // stored token is not inherited (the backend clears it
+                        // on save).
+                        setToken('')
+                        setClearProviderToken(false)
+                        clearDiscovery()
                         setHasChanges(true)
                       }}
                     >
@@ -738,35 +756,80 @@ export default function BotDetailPage() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {Object.entries(providerConfigs).map(([key, cfg]) => (
-                          <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
+                        {providers.map((provider) => (
+                          <SelectItem key={provider.name} value={provider.name}>
+                            {provider.label}
+                          </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
                   </div>
-                  {activeProvider !== 'custom' && (
-                    <div className="space-y-2">
-                      <Label>{t('model')}</Label>
-                      <Select
-                        value={activeModel}
-                        disabled={activeProvider === bot.provider && !isDynamicProvider}
-                        onValueChange={(value) => { setSelectedModel(value); setHasChanges(true) }}
-                      >
-                        <SelectTrigger aria-invalid={invalidDynamicModel}>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {modelOptions.map((m) => (
-                            <SelectItem key={m} value={m}>{m}</SelectItem>
-                          ))}
-                          {invalidDynamicModel && activeModel && (
-                            <SelectItem key={activeModel} value={activeModel} disabled>
-                              {activeModel}
-                            </SelectItem>
-                          )}
-                        </SelectContent>
-                      </Select>
-                    </div>
+                  <div className="space-y-2">
+                    <Label>{t('model')}</Label>
+                    <ModelCombobox
+                      models={modelOptions}
+                      value={activeModel}
+                      onChange={(model) => {
+                        setSelectedModel(model)
+                        setHasChanges(true)
+                      }}
+                      placeholder={tBots('modelPlaceholder')}
+                      emptyText={tBots('noModelsFound')}
+                      clearLabel={tBots('clearModel')}
+                      loading={modelsLoading}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-4 rounded-lg border p-4">
+                  <ProviderTokenField
+                    label={tBots('providerToken')}
+                    optionalLabel={tBots('providerTokenOptional')}
+                    value={token}
+                    onValueChange={(value) => {
+                      setToken(value)
+                      // A typed token replaces a pending clear: the backend
+                      // rejects clear + new key together.
+                      setClearProviderToken(false)
+                      clearDiscovery()
+                    }}
+                    onValidate={() => void handleValidate()}
+                    validating={validating}
+                    disabled={customTokenless}
+                    optional={selectedProviderInfo?.credential_policy === 'optional'}
+                    placeholder={t('customApiKeyKeepPlaceholder')}
+                    statusText={tokenStatusText}
+                    onClearSavedToken={canClearSavedToken ? handleClearSavedToken : undefined}
+                    clearSavedTokenLabel={tBots('clearBotToken')}
+                  />
+                  {activeProvider === 'custom' && (
+                    <>
+                      <div className="space-y-2">
+                        <Label>{t('customBaseUrl')}</Label>
+                        <Input
+                          type="url"
+                          placeholder="https://api.exemplo.com/v1"
+                          value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
+                          onChange={(e) => {
+                            clearDiscovery()
+                            setConfig({ ...config, custom_base_url: e.target.value })
+                            setHasChanges(true)
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between rounded-lg border p-3">
+                        <Label>{t('customTokenless')}</Label>
+                        <Switch
+                          checked={customTokenless}
+                          onCheckedChange={(checked) => {
+                            setCustomTokenless(checked)
+                            if (checked) setToken('')
+                            clearDiscovery()
+                            setHasChanges(true)
+                          }}
+                        />
+                      </div>
+                    </>
                   )}
                 </div>
 
@@ -816,90 +879,6 @@ export default function BotDetailPage() {
                 </div>
               </CardContent>
               </Card>
-
-              {activeProvider === 'custom' && (
-                <Card>
-                  <CardHeader>
-                    <CardTitle>{t('customModelTitle')}</CardTitle>
-                    <CardDescription>{t('customModelDesc')}</CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <div className="space-y-2">
-                      <Label>{t('customBaseUrl')}</Label>
-                      <Input
-                        type="url"
-                        placeholder="https://api.exemplo.com/v1"
-                        value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
-                        onChange={(e) => {
-                          invalidateCustomModels()
-                          setSelectedModel('')
-                          setConfig({ ...config, custom_base_url: e.target.value })
-                          setHasChanges(true)
-                        }}
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>{t('customApiKey')}</Label>
-                      <Input
-                        type="password"
-                        placeholder={t('customApiKeyKeepPlaceholder')}
-                        value={customToken}
-                        disabled={customTokenless}
-                        onChange={(e) => {
-                          invalidateCustomModels()
-                          setSelectedModel('')
-                          setCustomToken(e.target.value)
-                          setHasChanges(true)
-                        }}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between rounded-lg border p-3">
-                      <Label>{t('customTokenless')}</Label>
-                      <Switch
-                        checked={customTokenless}
-                        onCheckedChange={(checked) => {
-                          setCustomTokenless(checked)
-                          if (checked) setCustomToken('')
-                          invalidateCustomModels()
-                          setSelectedModel('')
-                          setHasChanges(true)
-                        }}
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>{t('model')}</Label>
-                      <div className="flex gap-2">
-                        <Select
-                          value={activeCustomModel}
-                          onValueChange={(value) => {
-                            setSelectedModel(value)
-                            setHasChanges(true)
-                          }}
-                        >
-                          <SelectTrigger className="flex-1">
-                            <SelectValue placeholder={t('customNoModels')} />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {customModelOptions.map((m) => (
-                              <SelectItem key={m} value={m}>
-                                {m}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={handleViewModels}
-                          disabled={modelsLoading || !customDiscoveryReady}
-                        >
-                          {t('customViewModels')}
-                        </Button>
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
-              )}
             </TabScrollContent>
           </TabsContent>
 
