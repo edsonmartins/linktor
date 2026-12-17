@@ -24,6 +24,9 @@ type MockBotRepository struct {
 	DeletedIDs      []string
 	ReturnError     error
 	FindByChannelFn func(ctx context.Context, channelID string) (*entity.Bot, error)
+	// LastUpdate records the bot as delivered to Update, before the
+	// repository consumes the write-only clear flags.
+	LastUpdate *entity.Bot
 }
 
 func NewMockBotRepository() *MockBotRepository {
@@ -101,6 +104,7 @@ func (m *MockBotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	if m.ReturnError != nil {
 		return m.ReturnError
 	}
+	m.LastUpdate = bot
 	out := *bot
 	if existing, ok := m.Bots[bot.ID]; ok && !out.Config.ClearCustomAPIKey &&
 		(out.Config.CustomAPIKey == "" || out.Config.CustomAPIKey == entity.RedactedSecret) {
@@ -113,6 +117,7 @@ func (m *MockBotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		out.Config.CustomAPIKey = existing.Config.CustomAPIKey
 	}
 	out.Config.ClearCustomAPIKey = false
+	out.Config.ClearProviderAPIKey = false
 	m.Bots[bot.ID] = &out
 	return nil
 }
@@ -316,13 +321,37 @@ func newTestBotService(botRepo *MockBotRepository, channelRepo *testutil.MockCha
 	return NewBotService(botRepo, channelRepo, contextRepo, NewConversationContextService(contextRepo, nil), aiFactory, nil)
 }
 
+// envCredentialFixture is the env credential given to test factories so tests
+// unrelated to the credential policy are not blocked by the required policy.
+const envCredentialFixture = "sk-env-fixture"
+
+// withEnvCredential adds a fixture env credential for one provider.
+func withEnvCredential(factory *AIProviderFactory, provider entity.AIProviderType) *AIProviderFactory {
+	factory.SetEnvCredentials(map[entity.AIProviderType]string{provider: envCredentialFixture})
+	return factory
+}
+
+// envCredFactory returns a factory with a fixture env credential for every
+// provider that requires one.
+func envCredFactory() *AIProviderFactory {
+	factory := NewAIProviderFactory()
+	factory.SetEnvCredentials(map[entity.AIProviderType]string{
+		entity.AIProviderOpenAI:      envCredentialFixture,
+		entity.AIProviderAnthropic:   envCredentialFixture,
+		entity.AIProviderOpenRouter:  envCredentialFixture,
+		entity.AIProviderOpenCodeGo:  envCredentialFixture,
+		entity.AIProviderOpenCodeZen: envCredentialFixture,
+	})
+	return factory
+}
+
 // ============================================================================
 // Tests: Create
 // ============================================================================
 
 func TestBotCreate_Success(t *testing.T) {
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory()
+	factory := envCredFactory()
 	factory.Register(&mockAIProvider{name: entity.AIProviderOpenAI, available: true})
 
 	svc := newTestBotService(botRepo, nil, factory)
@@ -370,9 +399,9 @@ func TestBotCreate_Success(t *testing.T) {
 	}
 }
 
-func TestBotCreate_AllowsUnavailableProvider(t *testing.T) {
+func TestBotCreate_RequiredProviderWithoutCredentialBlocked(t *testing.T) {
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory() // no providers registered
+	factory := NewAIProviderFactory() // no credential: env, store and override all absent
 
 	svc := newTestBotService(botRepo, nil, factory)
 
@@ -385,14 +414,21 @@ func TestBotCreate_AllowsUnavailableProvider(t *testing.T) {
 	}
 
 	bot, err := svc.Create(context.Background(), input)
-	if err != nil {
-		t.Fatalf("expected no error for unavailable provider, got %v", err)
+	if err == nil {
+		t.Fatalf("expected error for required provider without credential, got bot %+v", bot)
 	}
-	if bot == nil {
-		t.Fatal("expected bot to be created, got nil")
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
 	}
-	if bot.Provider != entity.AIProviderOpenAI {
-		t.Fatalf("expected provider openai, got %q", bot.Provider)
+	if appErr.Code != apperrors.ErrCodeBadRequest {
+		t.Fatalf("expected BAD_REQUEST, got %s", appErr.Code)
+	}
+	if appErr.Message != "AI provider openai requires an API token" {
+		t.Fatalf("expected policy message, got %q", appErr.Message)
+	}
+	if len(botRepo.Bots) != 0 {
+		t.Fatal("bot must not be persisted")
 	}
 }
 
@@ -473,7 +509,7 @@ func TestBotUpdate_Success(t *testing.T) {
 	bot.ID = "bot-1"
 	botRepo.Bots["bot-1"] = bot
 
-	svc := newTestBotService(botRepo, nil, nil)
+	svc := newTestBotService(botRepo, nil, envCredFactory())
 
 	newName := "New Name"
 	newModel := "gpt-4"
@@ -846,7 +882,7 @@ func TestBotForTenantWrappers_DenyCrossTenantAccess(t *testing.T) {
 	bot.ID = "bot-b"
 	botRepo.Bots["bot-b"] = bot
 
-	svc := newTestBotService(botRepo, nil, nil)
+	svc := newTestBotService(botRepo, nil, envCredFactory())
 	ctx := context.Background()
 
 	// Update
@@ -1057,7 +1093,7 @@ func TestBotService_Create_AcceptsDedicatedProviders(t *testing.T) {
 		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen,
 	} {
 		botRepo := NewMockBotRepository()
-		svc := newTestBotService(botRepo, nil, nil)
+		svc := newTestBotService(botRepo, nil, envCredFactory())
 		bot, err := svc.Create(ctx, &CreateBotInput{
 			TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
 			Provider: provider, Model: "modelo-1",
@@ -1094,7 +1130,7 @@ func TestBotService_Update_AcceptsDedicatedProviders(t *testing.T) {
 	bot := entity.NewBot("tenant-1", "OpenAI Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
 	bot.ID = "bot-1"
 	botRepo.Bots["bot-1"] = bot
-	svc := newTestBotService(botRepo, nil, nil)
+	svc := newTestBotService(botRepo, nil, envCredFactory())
 
 	for _, provider := range []entity.AIProviderType{
 		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen,
@@ -1546,7 +1582,7 @@ func TestBotService_UnrelatedEditsAllowedWithLegacyBlankModel(t *testing.T) {
 		for _, model := range []string{"", "   "} {
 			newLegacyBot := func() (*MockBotRepository, *BotServiceImpl) {
 				botRepo := NewMockBotRepository()
-				svc := newTestBotService(botRepo, nil, nil)
+				svc := newTestBotService(botRepo, nil, envCredFactory())
 				bot := entity.NewBot("tenant-1", "Legacy Bot", entity.BotTypeAI, provider, model)
 				bot.ID = "bot-1"
 				if provider == entity.AIProviderCustom {
@@ -1623,7 +1659,7 @@ func TestBotService_Update_ConversionToCustomRejectsBlankModel(t *testing.T) {
 func TestProcessAIMessage_PopulatesConversationID(t *testing.T) {
 	ctx := context.Background()
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory()
+	factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderOpenAI)
 	mock := &mockAIProvider{name: entity.AIProviderOpenAI, available: true}
 	factory.Register(mock)
 	svc := newTestBotService(botRepo, nil, factory)
@@ -1660,7 +1696,7 @@ func (e *sanitizedDiagnosticError) SanitizedUpstreamDiagnostic() string { return
 
 func TestBotService_TestBot_PropagatesSanitizedDiagnostic(t *testing.T) {
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory()
+	factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderOpenAI)
 	factory.Register(&mockAIProvider{
 		name:      entity.AIProviderOpenAI,
 		available: true,
@@ -1687,7 +1723,7 @@ func TestBotService_TestBot_PropagatesSanitizedDiagnostic(t *testing.T) {
 
 func TestBotService_TestBot_GenericErrorUnchanged(t *testing.T) {
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory()
+	factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderOpenAI)
 	factory.Register(&mockAIProvider{
 		name:      entity.AIProviderOpenAI,
 		available: true,
@@ -1732,7 +1768,7 @@ func TestBotService_TestBot_DedicatedProviderUnavailableMessage(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			botRepo := NewMockBotRepository()
-			factory := NewAIProviderFactory()
+			factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderOpenCodeGo)
 			if tc.registered {
 				factory.Register(&mockAIProvider{name: entity.AIProviderOpenCodeGo, available: false})
 			}
@@ -1758,7 +1794,7 @@ func TestBotService_TestBot_DedicatedProviderUnavailableMessage(t *testing.T) {
 
 func TestBotService_TestBot_LegacyProviderUnavailableMessageUnchanged(t *testing.T) {
 	botRepo := NewMockBotRepository()
-	factory := NewAIProviderFactory() // no providers registered
+	factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderOpenAI) // credential present; no provider registered
 	svc := newTestBotService(botRepo, nil, factory)
 
 	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
@@ -1776,4 +1812,456 @@ func TestBotService_TestBot_LegacyProviderUnavailableMessageUnchanged(t *testing
 	if appErr.Message != "failed to get AI provider" {
 		t.Fatalf("expected unchanged legacy message, got %q", appErr.Message)
 	}
+}
+
+// ============================================================================
+// Tests: credential policy and per-bot provider override
+// ============================================================================
+
+func TestBotService_Create_RequiredProviderWithoutCredential(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	// No env credential, no store: the required policy must block the create.
+	svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+
+	_, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI, Model: "gpt-4",
+	})
+	if err == nil {
+		t.Fatal("expected error for required provider without credential, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Code != apperrors.ErrCodeBadRequest {
+		t.Fatalf("expected BAD_REQUEST, got %s", appErr.Code)
+	}
+	if appErr.Message != "AI provider openai requires an API token" {
+		t.Fatalf("expected policy message, got %q", appErr.Message)
+	}
+	if len(botRepo.Bots) != 0 {
+		t.Fatal("bot must not be persisted")
+	}
+}
+
+func TestBotService_Create_OllamaWithoutCredentialOK(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	// Optional policy: ollama is created without any credential.
+	svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+
+	bot, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderOllama, Model: "llama3.1:8b",
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if botRepo.Bots[bot.ID] == nil {
+		t.Fatal("bot not persisted")
+	}
+	if bot.Config.ProviderAPIKey != "" {
+		t.Fatalf("expected no override, got %q", bot.Config.ProviderAPIKey)
+	}
+}
+
+func TestBotService_Create_ProviderAPIKeyOnCustomRejected(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+
+	_, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderCustom, Model: "modelo-1",
+		CustomBaseURL:  "https://api.exemplo.com/v1",
+		ProviderAPIKey: "sk-provider-override",
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Code != apperrors.ErrCodeBadRequest {
+		t.Fatalf("expected BAD_REQUEST, got %s", appErr.Code)
+	}
+	if appErr.Message != "provider_api_key is not accepted for the custom provider; use custom_api_key" {
+		t.Fatalf("expected custom rejection message, got %q", appErr.Message)
+	}
+	if len(botRepo.Bots) != 0 {
+		t.Fatal("bot must not be persisted")
+	}
+}
+
+func TestBotService_Create_WithProviderAPIKey(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	// The override alone satisfies the required policy: no env, no store.
+	svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+
+	bot, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI, Model: "gpt-4",
+		ProviderAPIKey: "sk-bot-override",
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	// The repository receives the plaintext; encryption is the repo's job.
+	stored := botRepo.Bots[bot.ID]
+	if stored == nil {
+		t.Fatal("bot not persisted")
+	}
+	if stored.Config.ProviderAPIKey != "sk-bot-override" {
+		t.Fatalf("override not persisted in plaintext, got %q", stored.Config.ProviderAPIKey)
+	}
+}
+
+func TestBotService_Create_ProviderAPIKeyTooShort(t *testing.T) {
+	cases := []struct{ key, wantMessage string }{
+		{"sk-1", "provider_api_key must be at least 8 characters"},
+		{" \t", "provider_api_key must not be blank"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("key %q", tc.key), func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+			_, err := svc.Create(context.Background(), &CreateBotInput{
+				TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+				Provider: entity.AIProviderOpenAI, Model: "gpt-4",
+				ProviderAPIKey: tc.key,
+			})
+			if !apperrors.IsValidation(err) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+			var appErr *apperrors.AppError
+			errors.As(err, &appErr)
+			if appErr.Message != tc.wantMessage {
+				t.Fatalf("expected %q, got %q", tc.wantMessage, appErr.Message)
+			}
+			if len(botRepo.Bots) != 0 {
+				t.Fatal("bot must not be persisted")
+			}
+		})
+	}
+}
+
+func TestBotService_Update_ProviderSwitchClearsOverride(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, envCredFactory())
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	bot.Config.ProviderAPIKey = "sk-old-override"
+	botRepo.Bots["bot-1"] = bot
+
+	anthropic := entity.AIProviderAnthropic
+	updated, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{Provider: &anthropic})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if updated.Provider != entity.AIProviderAnthropic {
+		t.Fatalf("provider not switched: %q", updated.Provider)
+	}
+	// The old override is not inherited: the repo receives the clear flag.
+	if botRepo.LastUpdate == nil || !botRepo.LastUpdate.Config.ClearProviderAPIKey {
+		t.Fatalf("expected ClearProviderAPIKey delivered to the repo: %+v", botRepo.LastUpdate)
+	}
+	if botRepo.LastUpdate.Config.ProviderAPIKey != "" {
+		t.Fatalf("override must be cleared in the delivered bot, got %q", botRepo.LastUpdate.Config.ProviderAPIKey)
+	}
+	if botRepo.Bots["bot-1"].Config.ProviderAPIKey != "" {
+		t.Fatalf("stored override must be cleared, got %q", botRepo.Bots["bot-1"].Config.ProviderAPIKey)
+	}
+}
+
+func TestBotService_Update_ProviderSwitchToRequiredBlockedWithoutFallback(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	// Only anthropic has an env credential; the switch target does not.
+	factory := withEnvCredential(NewAIProviderFactory(), entity.AIProviderAnthropic)
+	svc := newTestBotService(botRepo, nil, factory)
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderAnthropic, "claude-3")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	openrouter := entity.AIProviderOpenRouter
+	_, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{Provider: &openrouter})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Code != apperrors.ErrCodeBadRequest {
+		t.Fatalf("expected BAD_REQUEST, got %s", appErr.Code)
+	}
+	if appErr.Message != "AI provider openrouter requires an API token" {
+		t.Fatalf("expected policy message, got %q", appErr.Message)
+	}
+	if botRepo.Bots["bot-1"].Provider != entity.AIProviderAnthropic {
+		t.Fatal("rejected switch must not change the provider")
+	}
+}
+
+func TestBotService_Update_ProviderSwitchWithNewTokenOK(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, envCredFactory())
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	bot.Config.ProviderAPIKey = "sk-old-override"
+	botRepo.Bots["bot-1"] = bot
+
+	anthropic := entity.AIProviderAnthropic
+	newToken := "sk-new-token"
+	updated, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{
+		Provider:       &anthropic,
+		ProviderAPIKey: &newToken,
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if updated.Config.ProviderAPIKey != newToken {
+		t.Fatalf("new override not applied: %q", updated.Config.ProviderAPIKey)
+	}
+	if botRepo.LastUpdate == nil || botRepo.LastUpdate.Config.ClearProviderAPIKey {
+		t.Fatalf("switch with a new token must not clear the override: %+v", botRepo.LastUpdate)
+	}
+	if botRepo.Bots["bot-1"].Config.ProviderAPIKey != newToken {
+		t.Fatalf("new override not stored: %q", botRepo.Bots["bot-1"].Config.ProviderAPIKey)
+	}
+}
+
+func TestBotService_Update_RedactedProviderAPIKeyPreserves(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	svc := newTestBotService(botRepo, nil, envCredFactory())
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	bot.Config.ProviderAPIKey = "sk-stored-override"
+	botRepo.Bots["bot-1"] = bot
+
+	redacted := entity.RedactedSecret
+	name := "Renamed"
+	if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{
+		Name:           &name,
+		ProviderAPIKey: &redacted,
+	}); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	// The repo receives the redacted marker, never the plaintext.
+	if botRepo.LastUpdate == nil || botRepo.LastUpdate.Config.ProviderAPIKey != entity.RedactedSecret {
+		t.Fatalf("expected redacted value delivered to the repo, got %+v", botRepo.LastUpdate)
+	}
+}
+
+func TestBotService_Update_ClearProviderAPIKey(t *testing.T) {
+	newBot := func() (*MockBotRepository, *BotServiceImpl) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, envCredFactory())
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		bot.Config.ProviderAPIKey = "sk-stored-override"
+		botRepo.Bots["bot-1"] = bot
+		return botRepo, svc
+	}
+
+	t.Run("flag clears the override", func(t *testing.T) {
+		botRepo, svc := newBot()
+		if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{ClearProviderAPIKey: true}); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.LastUpdate == nil || !botRepo.LastUpdate.Config.ClearProviderAPIKey {
+			t.Fatalf("expected clear flag delivered to the repo: %+v", botRepo.LastUpdate)
+		}
+		if botRepo.Bots["bot-1"].Config.ProviderAPIKey != "" {
+			t.Fatalf("stored override must be cleared, got %q", botRepo.Bots["bot-1"].Config.ProviderAPIKey)
+		}
+	})
+
+	t.Run("clear with new token rejected", func(t *testing.T) {
+		botRepo, svc := newBot()
+		newToken := "sk-new-token"
+		if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{
+			ProviderAPIKey:      &newToken,
+			ClearProviderAPIKey: true,
+		}); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.ProviderAPIKey != "sk-stored-override" {
+			t.Fatal("rejected update must not change the stored override")
+		}
+	})
+}
+
+func TestBotService_Update_ProviderAPIKeyOnCustomRejected(t *testing.T) {
+	t.Run("update on custom rejected", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, NewAIProviderFactory())
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		botRepo.Bots["bot-1"] = bot
+
+		newKey := "sk-provider-key"
+		_, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{ProviderAPIKey: &newKey})
+		if !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		var appErr *apperrors.AppError
+		errors.As(err, &appErr)
+		if appErr == nil || !strings.Contains(appErr.Message, "provider_api_key is not accepted for the custom provider") {
+			t.Fatalf("expected custom rejection message, got %v", err)
+		}
+	})
+
+	t.Run("switch to custom with override rejected", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, envCredFactory())
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		botRepo.Bots["bot-1"] = bot
+
+		custom := entity.AIProviderCustom
+		newKey := "sk-provider-key"
+		if _, err := svc.Update(context.Background(), "bot-1", &UpdateBotInput{
+			Provider:       &custom,
+			ProviderAPIKey: &newKey,
+		}); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Provider != entity.AIProviderOpenAI {
+			t.Fatal("rejected switch must not change the provider")
+		}
+	})
+}
+
+func TestBotService_Test_RequiredWithoutCredential400BeforeProvider(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory() // no credential anywhere
+	mock := &mockAIProvider{name: entity.AIProviderOpenAI, available: true}
+	factory.Register(mock)
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Code != apperrors.ErrCodeBadRequest {
+		t.Fatalf("expected BAD_REQUEST, got %s", appErr.Code)
+	}
+	if appErr.Message != "AI provider openai requires an API token" {
+		t.Fatalf("expected policy message, got %q", appErr.Message)
+	}
+	if mock.lastReq != nil {
+		t.Fatal("provider must not be called without a credential")
+	}
+}
+
+func TestBotService_Test_RequiredUnavailableOverrideBlocks(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	// Env credential present: the policy pre-check passes and the blocking
+	// comes from the unavailable override marker.
+	factory := envCredFactory()
+	mock := &mockAIProvider{name: entity.AIProviderOpenCodeGo, available: true}
+	factory.Register(mock)
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenCodeGo, "modelo-1")
+	bot.ID = "bot-1"
+	bot.Config.ProviderAPIKeyUnavailable = true
+	botRepo.Bots["bot-1"] = bot
+
+	_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "credential is unavailable") {
+		t.Fatalf("expected clear unavailable cause, got %q", err.Error())
+	}
+	if mock.lastReq != nil {
+		t.Fatal("provider must not be called with an unavailable override")
+	}
+}
+
+func TestBotService_UpdateConfig_ProviderAPIKey(t *testing.T) {
+	newBot := func() (*MockBotRepository, *BotServiceImpl) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, envCredFactory())
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		bot.Config.ProviderAPIKey = "sk-stored-override"
+		botRepo.Bots["bot-1"] = bot
+		return botRepo, svc
+	}
+
+	t.Run("new token replaces", func(t *testing.T) {
+		botRepo, svc := newBot()
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.ProviderAPIKey = "sk-new-override"
+		if err := svc.UpdateConfig(context.Background(), "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.ProviderAPIKey != "sk-new-override" {
+			t.Fatalf("new override not stored: %q", botRepo.Bots["bot-1"].Config.ProviderAPIKey)
+		}
+	})
+
+	t.Run("redacted preserves", func(t *testing.T) {
+		botRepo, svc := newBot()
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.ProviderAPIKey = entity.RedactedSecret
+		if err := svc.UpdateConfig(context.Background(), "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.LastUpdate == nil || botRepo.LastUpdate.Config.ProviderAPIKey != entity.RedactedSecret {
+			t.Fatalf("expected redacted value delivered to the repo: %+v", botRepo.LastUpdate)
+		}
+	})
+
+	t.Run("clear removes the override", func(t *testing.T) {
+		botRepo, svc := newBot()
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.ProviderAPIKey = "" // a clear request carries no new token
+		cfg.ClearProviderAPIKey = true
+		if err := svc.UpdateConfig(context.Background(), "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if botRepo.LastUpdate == nil || !botRepo.LastUpdate.Config.ClearProviderAPIKey {
+			t.Fatalf("expected clear flag delivered to the repo: %+v", botRepo.LastUpdate)
+		}
+		if botRepo.Bots["bot-1"].Config.ProviderAPIKey != "" {
+			t.Fatalf("stored override must be cleared, got %q", botRepo.Bots["bot-1"].Config.ProviderAPIKey)
+		}
+	})
+
+	t.Run("clear with new token rejected", func(t *testing.T) {
+		_, svc := newBot()
+		cfg := entity.BotConfig{ProviderAPIKey: "sk-new-override", ClearProviderAPIKey: true}
+		if err := svc.UpdateConfig(context.Background(), "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+	})
+
+	t.Run("required without credential blocked", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, NewAIProviderFactory()) // no env credential
+		bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+		bot.ID = "bot-1"
+		botRepo.Bots["bot-1"] = bot
+
+		cfg := bot.Config
+		cfg.SystemPrompt = "novo prompt"
+		if err := svc.UpdateConfig(context.Background(), "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		if botRepo.Bots["bot-1"].Config.SystemPrompt == "novo prompt" {
+			t.Fatal("rejected update must not change the stored config")
+		}
+	})
 }
