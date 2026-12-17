@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState, useRef, type ReactNode } from 'react'
+import { useState, useRef, useEffect, type ReactNode } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -100,6 +100,10 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
     models: ['deepseek-v4.1-flash-free', 'claude-sonnet-4-6'],
   },
 }
+
+// Providers whose model list is served dynamically by the backend; the static
+// list above is only their fallback.
+const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']
 
 // Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
 // valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
@@ -263,6 +267,9 @@ export default function BotDetailPage() {
   const [modelsLoading, setModelsLoading] = useState(false)
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const modelsRequestRef = useRef(0)
+  // Catalog key (`botId:provider`) whose models are currently loaded; only a
+  // key change clears customModels.
+  const loadedCatalogKeyRef = useRef<string | null>(null)
 
   // Invalidate listed models and discard in-flight responses tied to previous
   // endpoint/token inputs.
@@ -270,6 +277,27 @@ export default function BotDetailPage() {
     modelsRequestRef.current += 1
     setCustomModels(null)
     setModelsLoading(false)
+  }
+
+  const fetchDynamicModels = async (provider: AIProvider, catalogKey: string) => {
+    const requestId = ++modelsRequestRef.current
+    if (loadedCatalogKeyRef.current !== catalogKey) {
+      // Clear the catalog only when it belongs to another bot or provider; a
+      // save that changes the bot object keeps this key.
+      loadedCatalogKeyRef.current = catalogKey
+      setCustomModels(null)
+    }
+    setModelsLoading(true)
+    try {
+      const data = await api.get<{ models: string[] }>(`/ai/providers/${provider}/models`)
+      if (requestId !== modelsRequestRef.current) return
+      const models = data.models ?? []
+      if (models.length > 0) setCustomModels(models)
+    } catch {
+      // keep the loaded catalog or the static fallback
+    } finally {
+      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+    }
   }
 
   // Fetch bot
@@ -304,6 +332,16 @@ export default function BotDetailPage() {
       : ''
   const customModelOptions = customModels === null ? (activeCustomModel ? [activeCustomModel] : []) : customModels
 
+  // Load the active dedicated provider's catalog on open and on provider
+  // switch. Keyed by the loaded bot id + effective provider, NOT the whole
+  // bot object: a save that replaces the bot reference must not re-fetch or
+  // clear the catalog.
+  const loadedBotId = bot?.id
+  useEffect(() => {
+    if (!loadedBotId || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) return
+    void fetchDynamicModels(activeProvider, `${loadedBotId}:${activeProvider}`)
+  }, [loadedBotId, activeProvider])
+
   // Local state for editing
   const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [selectedChannels, setSelectedChannels] = useState<string[]>([])
@@ -323,9 +361,24 @@ export default function BotDetailPage() {
   const customDiscoveryReady =
     customUrlValid &&
     (customTokenless || customToken.trim() !== '' || sameCustomDestination)
+  const isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)
+  const fallbackModelOptions = providerConfigs[activeProvider]?.models ?? []
+  const dynamicModelOptions =
+    isDynamicProvider && customModels?.length
+      ? customModels
+      : fallbackModelOptions
+  const modelOptions =
+    isDynamicProvider && bot && activeProvider === bot.provider &&
+      bot.model && !dynamicModelOptions.includes(bot.model)
+      ? [bot.model, ...dynamicModelOptions]
+      : dynamicModelOptions
+  const invalidDynamicModel =
+    isDynamicProvider && !modelsLoading && !modelOptions.includes(activeModel)
   const canSaveModel = activeProvider === 'custom'
     ? Boolean(activeCustomModel.trim()) && customUrlValid
-    : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
+    : isDynamicProvider
+      ? !modelsLoading && !invalidDynamicModel
+      : activeProvider === bot?.provider || providerConfigs[activeProvider].models.includes(activeModel)
 
   // Initialize state when bot loads
   useState(() => {
@@ -335,11 +388,19 @@ export default function BotDetailPage() {
   })
 
   const resetModelDraft = () => {
+    // Keep the loaded dynamic catalog when the provider did not change: a save
+    // with no effective changes produces no bot PUT, and a save that changes
+    // config returns a new bot object. In both cases the catalog load effect
+    // (keyed by bot id + provider) does not run again, so clearing customModels
+    // here would drop the dropdown to the static fallback.
+    const providerChanged = activeProvider !== bot?.provider
     setSelectedProvider(null)
     setSelectedModel(null)
     setCustomToken('')
     setCustomTokenless(false)
-    invalidateCustomModels()
+    if (providerChanged || !DYNAMIC_MODEL_PROVIDERS.includes(activeProvider)) {
+      invalidateCustomModels()
+    }
   }
 
   const updateConfigMutation = useMutation({
@@ -688,16 +749,21 @@ export default function BotDetailPage() {
                       <Label>{t('model')}</Label>
                       <Select
                         value={activeModel}
-                        disabled={activeProvider === bot.provider}
+                        disabled={activeProvider === bot.provider && !isDynamicProvider}
                         onValueChange={(value) => { setSelectedModel(value); setHasChanges(true) }}
                       >
-                        <SelectTrigger>
+                        <SelectTrigger aria-invalid={invalidDynamicModel}>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {providerConfigs[activeProvider]?.models.map((m) => (
+                          {modelOptions.map((m) => (
                             <SelectItem key={m} value={m}>{m}</SelectItem>
                           ))}
+                          {invalidDynamicModel && activeModel && (
+                            <SelectItem key={activeModel} value={activeModel} disabled>
+                              {activeModel}
+                            </SelectItem>
+                          )}
                         </SelectContent>
                       </Select>
                     </div>
