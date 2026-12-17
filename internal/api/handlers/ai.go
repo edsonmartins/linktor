@@ -17,9 +17,12 @@ const maxCompletionTokens = 4096
 // Anything outside this set is rejected so a caller cannot pivot to an
 // unexpected provider using the server's global credentials.
 var allowedProviders = map[string]bool{
-	string(entity.AIProviderOpenAI):    true,
-	string(entity.AIProviderAnthropic): true,
-	string(entity.AIProviderOllama):    true,
+	string(entity.AIProviderOpenAI):      true,
+	string(entity.AIProviderAnthropic):   true,
+	string(entity.AIProviderOllama):      true,
+	string(entity.AIProviderOpenRouter):  true,
+	string(entity.AIProviderOpenCodeGo):  true,
+	string(entity.AIProviderOpenCodeZen): true,
 }
 
 // AIHandler handles AI-related endpoints
@@ -50,7 +53,7 @@ func NewAIHandler(
 
 // CompletionRequest represents a completion request
 type CompletionRequest struct {
-	Provider    string           `json:"provider" binding:"required"` // openai, anthropic, ollama
+	Provider    string           `json:"provider" binding:"required"` // openai, anthropic, ollama, openrouter, opencode-go, opencode-zen
 	Model       string           `json:"model" binding:"required"`
 	Messages    []MessageRequest `json:"messages" binding:"required"`
 	MaxTokens   int              `json:"max_tokens"`
@@ -96,12 +99,20 @@ type EscalateRequest struct {
 }
 
 // modelAllowed reports whether model is one the provider advertises via
-// Models(). If the provider exposes no static model list (e.g. a locally-managed
-// Ollama with dynamic models), the check is skipped so those providers keep
-// working; otherwise the model must be a known one.
+// Models(). Dedicated providers (openrouter, opencode-go, opencode-zen) fail
+// closed on an empty catalog: the fetch failed, so every model must be
+// rejected. Legacy providers (e.g. a locally-managed Ollama with dynamic
+// models) keep the escape hatch: an empty static list skips the check.
 func modelAllowed(provider service.AIProvider, model string) bool {
 	models := provider.Models()
 	if len(models) == 0 {
+		// Dedicated providers with a dedicated gateway catalog fail closed: an
+		// empty catalog means the fetch failed, and every model must be rejected
+		// rather than forwarded unvalidated.
+		switch provider.Name() {
+		case entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
+			return false
+		}
 		return true
 	}
 	for _, m := range models {

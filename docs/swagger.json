@@ -18,6 +18,89 @@
     "host": "api.linktor.io",
     "basePath": "/api/v1",
     "paths": {
+        "/ai/custom-models": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Calls GET {base_url}/models and returns the available model ids. When api_key is empty and bot_id is given, the stored token of that bot (tenant-scoped) is used only if base_url matches the bot's normalized stored endpoint; another destination requires api_key or tokenless. API-key callers need bots:read when bot_id is used.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "bots"
+                ],
+                "summary": "List models from a custom OpenAI-compatible endpoint",
+                "parameters": [
+                    {
+                        "description": "Discovery request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.CustomModelsRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "models": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "$ref": "#/definitions/handlers.customModel"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/analytics/channels": {
             "get": {
                 "security": [
@@ -11382,12 +11465,26 @@
             "enum": [
                 "openai",
                 "anthropic",
-                "ollama"
+                "ollama",
+                "custom",
+                "openrouter",
+                "opencode-go",
+                "opencode-zen"
             ],
+            "x-enum-comments": {
+                "AIProviderCustom": "OpenAI-compatible endpoint configured per bot",
+                "AIProviderOpenCodeGo": "Opencode Go gateway (x-opencode-session required)",
+                "AIProviderOpenCodeZen": "Opencode Zen gateway (session optional)",
+                "AIProviderOpenRouter": "OpenRouter gateway (OpenAI-compatible, global key)"
+            },
             "x-enum-varnames": [
                 "AIProviderOpenAI",
                 "AIProviderAnthropic",
-                "AIProviderOllama"
+                "AIProviderOllama",
+                "AIProviderCustom",
+                "AIProviderOpenRouter",
+                "AIProviderOpenCodeGo",
+                "AIProviderOpenCodeZen"
             ]
         },
         "entity.AnalyticsPeriod": {
@@ -11430,7 +11527,7 @@
                     "type": "string"
                 },
                 "provider": {
-                    "description": "openai, anthropic, ollama",
+                    "description": "openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen",
                     "allOf": [
                         {
                             "$ref": "#/definitions/entity.AIProviderType"
@@ -11471,6 +11568,13 @@
                 "context_window_size": {
                     "description": "Number of messages to include",
                     "type": "integer"
+                },
+                "custom_api_key": {
+                    "type": "string"
+                },
+                "custom_base_url": {
+                    "description": "Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured\nper bot. CustomAPIKey is encrypted at rest by BotRepository (when an\nencryptor is configured) and redacted from API responses by Bot.MarshalJSON.",
+                    "type": "string"
                 },
                 "enable_vre_tools": {
                     "description": "Enable built-in VRE visual tools",
@@ -14103,6 +14207,13 @@
                 "type"
             ],
             "properties": {
+                "custom_api_key": {
+                    "type": "string"
+                },
+                "custom_base_url": {
+                    "description": "Custom provider (provider == \"custom\")",
+                    "type": "string"
+                },
                 "max_tokens": {
                     "type": "integer"
                 },
@@ -14113,7 +14224,7 @@
                     "type": "string"
                 },
                 "provider": {
-                    "description": "openai, anthropic, ollama",
+                    "description": "openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen",
                     "type": "string"
                 },
                 "system_prompt": {
@@ -14404,6 +14515,27 @@
                         "supervisor",
                         "admin"
                     ]
+                }
+            }
+        },
+        "handlers.CustomModelsRequest": {
+            "type": "object",
+            "required": [
+                "base_url"
+            ],
+            "properties": {
+                "api_key": {
+                    "type": "string"
+                },
+                "base_url": {
+                    "type": "string"
+                },
+                "bot_id": {
+                    "type": "string"
+                },
+                "tokenless": {
+                    "description": "Tokenless explicitly requests discovery without any Authorization header.\nRequired when the base URL differs from the stored bot endpoint and no new\napi_key is supplied.",
+                    "type": "boolean"
                 }
             }
         },
@@ -14863,6 +14995,13 @@
                 "context_window_size": {
                     "type": "integer"
                 },
+                "custom_api_key": {
+                    "description": "CustomAPIKey: empty or \"__redacted__\" preserves the stored token.",
+                    "type": "string"
+                },
+                "custom_base_url": {
+                    "type": "string"
+                },
                 "escalation_rules": {
                     "type": "array",
                     "items": {
@@ -14878,11 +15017,18 @@
                 "max_tokens": {
                     "type": "integer"
                 },
+                "model": {
+                    "type": "string"
+                },
                 "system_prompt": {
                     "type": "string"
                 },
                 "temperature": {
                     "type": "number"
+                },
+                "tokenless": {
+                    "description": "Tokenless explicitly configures the endpoint without a token (clears it).",
+                    "type": "boolean"
                 },
                 "welcome_message": {
                     "type": "string"
@@ -14895,6 +15041,14 @@
         "handlers.UpdateBotRequest": {
             "type": "object",
             "properties": {
+                "custom_api_key": {
+                    "description": "CustomAPIKey: empty or \"__redacted__\" preserves the stored token.",
+                    "type": "string"
+                },
+                "custom_base_url": {
+                    "description": "Custom provider (provider == \"custom\")",
+                    "type": "string"
+                },
                 "fallback_message": {
                     "type": "string"
                 },
@@ -14907,11 +15061,18 @@
                 "name": {
                     "type": "string"
                 },
+                "provider": {
+                    "type": "string"
+                },
                 "system_prompt": {
                     "type": "string"
                 },
                 "temperature": {
                     "type": "number"
+                },
+                "tokenless": {
+                    "description": "Tokenless explicitly configures the endpoint without a token (clears it).",
+                    "type": "boolean"
                 },
                 "welcome_message": {
                     "type": "string"
@@ -15160,6 +15321,14 @@
                     "type": "string"
                 },
                 "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.customModel": {
+            "type": "object",
+            "properties": {
+                "id": {
                     "type": "string"
                 }
             }

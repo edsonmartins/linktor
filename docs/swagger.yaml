@@ -784,11 +784,24 @@ definitions:
     - openai
     - anthropic
     - ollama
+    - custom
+    - openrouter
+    - opencode-go
+    - opencode-zen
     type: string
+    x-enum-comments:
+      AIProviderCustom: OpenAI-compatible endpoint configured per bot
+      AIProviderOpenCodeGo: Opencode Go gateway (x-opencode-session required)
+      AIProviderOpenCodeZen: Opencode Zen gateway (session optional)
+      AIProviderOpenRouter: OpenRouter gateway (OpenAI-compatible, global key)
     x-enum-varnames:
     - AIProviderOpenAI
     - AIProviderAnthropic
     - AIProviderOllama
+    - AIProviderCustom
+    - AIProviderOpenRouter
+    - AIProviderOpenCodeGo
+    - AIProviderOpenCodeZen
   entity.AnalyticsPeriod:
     enum:
     - daily
@@ -820,7 +833,7 @@ definitions:
       provider:
         allOf:
         - $ref: '#/definitions/entity.AIProviderType'
-        description: openai, anthropic, ollama
+        description: openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen
       status:
         allOf:
         - $ref: '#/definitions/entity.BotStatus'
@@ -842,6 +855,14 @@ definitions:
       context_window_size:
         description: Number of messages to include
         type: integer
+      custom_api_key:
+        type: string
+      custom_base_url:
+        description: |-
+          Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured
+          per bot. CustomAPIKey is encrypted at rest by BotRepository (when an
+          encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
+        type: string
       enable_vre_tools:
         description: Enable built-in VRE visual tools
         type: boolean
@@ -2707,6 +2728,11 @@ definitions:
     type: object
   handlers.CreateBotRequest:
     properties:
+      custom_api_key:
+        type: string
+      custom_base_url:
+        description: Custom provider (provider == "custom")
+        type: string
       max_tokens:
         type: integer
       model:
@@ -2714,7 +2740,7 @@ definitions:
       name:
         type: string
       provider:
-        description: openai, anthropic, ollama
+        description: openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen
         type: string
       system_prompt:
         type: string
@@ -2927,6 +2953,23 @@ definitions:
     - name
     - password
     - role
+    type: object
+  handlers.CustomModelsRequest:
+    properties:
+      api_key:
+        type: string
+      base_url:
+        type: string
+      bot_id:
+        type: string
+      tokenless:
+        description: |-
+          Tokenless explicitly requests discovery without any Authorization header.
+          Required when the base URL differs from the stored bot endpoint and no new
+          api_key is supplied.
+        type: boolean
+    required:
+    - base_url
     type: object
   handlers.DirectSendRequest:
     properties:
@@ -3235,6 +3278,11 @@ definitions:
         type: number
       context_window_size:
         type: integer
+      custom_api_key:
+        description: 'CustomAPIKey: empty or "__redacted__" preserves the stored token.'
+        type: string
+      custom_base_url:
+        type: string
       escalation_rules:
         items:
           $ref: '#/definitions/entity.EscalationRule'
@@ -3245,10 +3293,16 @@ definitions:
         type: string
       max_tokens:
         type: integer
+      model:
+        type: string
       system_prompt:
         type: string
       temperature:
         type: number
+      tokenless:
+        description: Tokenless explicitly configures the endpoint without a token
+          (clears it).
+        type: boolean
       welcome_message:
         type: string
       working_hours:
@@ -3256,6 +3310,12 @@ definitions:
     type: object
   handlers.UpdateBotRequest:
     properties:
+      custom_api_key:
+        description: 'CustomAPIKey: empty or "__redacted__" preserves the stored token.'
+        type: string
+      custom_base_url:
+        description: Custom provider (provider == "custom")
+        type: string
       fallback_message:
         type: string
       max_tokens:
@@ -3264,10 +3324,16 @@ definitions:
         type: string
       name:
         type: string
+      provider:
+        type: string
       system_prompt:
         type: string
       temperature:
         type: number
+      tokenless:
+        description: Tokenless explicitly configures the endpoint without a token
+          (clears it).
+        type: boolean
       welcome_message:
         type: string
     type: object
@@ -3433,6 +3499,11 @@ definitions:
     required:
     - channel_id
     - name
+    type: object
+  handlers.customModel:
+    properties:
+      id:
+        type: string
     type: object
   payments.DailyPaymentStats:
     properties:
@@ -3830,6 +3901,60 @@ info:
   title: Linktor API
   version: "1.0"
 paths:
+  /ai/custom-models:
+    post:
+      consumes:
+      - application/json
+      description: Calls GET {base_url}/models and returns the available model ids.
+        When api_key is empty and bot_id is given, the stored token of that bot (tenant-scoped)
+        is used only if base_url matches the bot's normalized stored endpoint; another
+        destination requires api_key or tokenless. API-key callers need bots:read
+        when bot_id is used.
+      parameters:
+      - description: Discovery request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.CustomModelsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  properties:
+                    models:
+                      items:
+                        $ref: '#/definitions/handlers.customModel'
+                      type: array
+                  type: object
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: List models from a custom OpenAI-compatible endpoint
+      tags:
+      - bots
   /analytics/channels:
     get:
       consumes:
