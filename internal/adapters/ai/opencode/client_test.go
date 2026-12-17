@@ -39,12 +39,9 @@ func TestClient_Chat_SendsAuthUAAndSession(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var gotAuth, gotUA string
-			var gotSession []string
+			captured := make(chan http.Header, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotAuth = r.Header.Get("Authorization")
-				gotUA = r.Header.Get("User-Agent")
-				gotSession = r.Header.Values("x-opencode-session")
+				captured <- r.Header.Clone()
 				assert.Equal(t, http.MethodPost, r.Method)
 				assert.Equal(t, "/chat/completions", r.URL.Path)
 				w.Header().Set("Content-Type", "application/json")
@@ -59,18 +56,19 @@ func TestClient_Chat_SendsAuthUAAndSession(t *testing.T) {
 			require.NotNil(t, resp)
 			require.Len(t, resp.Choices, 1)
 			assert.Equal(t, "pong", resp.Choices[0].Message.Content)
-			assert.Equal(t, "Bearer sk-oc-test", gotAuth)
-			assert.Equal(t, "linktor/1.0", gotUA)
-			assert.Equal(t, tt.wantHeader, gotSession)
+			got := <-captured
+			assert.Equal(t, "Bearer sk-oc-test", got.Get("Authorization"))
+			assert.Equal(t, "linktor/1.0", got.Get("User-Agent"))
+			assert.Equal(t, tt.wantHeader, got.Values("x-opencode-session"))
 		})
 	}
 }
 
 func TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho(t *testing.T) {
-	var gotAuth string
+	captured := make(chan http.Header, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		echo := strings.TrimPrefix(gotAuth, "Bearer ")
+		captured <- r.Header.Clone()
+		echo := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":"AuthError","message":"invalid key %s"}}`, echo)
 	}))
@@ -80,7 +78,8 @@ func TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho(t *testing.T) {
 	_, err := c.chat(context.Background(), newChatRequest(), "conv-1")
 
 	require.Error(t, err)
-	assert.Equal(t, "Bearer sk-oc-secret", gotAuth)
+	got := <-captured
+	assert.Equal(t, "Bearer sk-oc-secret", got.Get("Authorization"))
 	msg := err.Error()
 	assert.Contains(t, msg, "API error (401)")
 	assert.Contains(t, msg, "AuthError")
@@ -171,6 +170,7 @@ func TestClient_Chat_InterruptedBodyKeepsStatusAndRedacts(t *testing.T) {
 	const key = "sk-oc-secret"
 	partial := "quota exceeded for key " + key
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // drain so the abort closes cleanly
 		w.Header().Set("Content-Length", "256")
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(partial))
