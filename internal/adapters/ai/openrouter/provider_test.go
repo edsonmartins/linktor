@@ -388,7 +388,8 @@ func TestOpenRouterProvider_ModelsOmitEffectiveKey(t *testing.T) {
 
 func TestOpenRouterProvider_ModelsOmitURLEncodedKey(t *testing.T) {
 	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"id":"sk-or%2Ffixture"},{"id":"%73k-or/fixture"},{"id":"sk%2Dor%2Ffixture"},{"id":"public/model"}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-or%2Ffixture"},{"id":"%73k-or/fixture"},{"id":"sk%2Dor%2Ffixture"},
+			{"id":"sk%252Dor%252Ffixture"},{"id":"%zz/sk%2Dor%2Ffixture"},{"id":"public/model"}]}`)
 	}, failHandler)
 	defer server.Close()
 
@@ -551,6 +552,8 @@ func TestOpenRouterProvider_Complete_RejectsURLEncodedKeyEcho(t *testing.T) {
 	encodedForms := map[string]string{
 		"percent dashes":      "sk%2Dor%2Dsecret",
 		"percent first chars": "%73%6B-or-secret",
+		"double encoded":      "sk%252Dor%252Dsecret",
+		"invalid escape":      "50% off sk%2Dor%2Dsecret",
 	}
 	for encodingName, encoded := range encodedForms {
 		for _, field := range []string{"content", "model"} {

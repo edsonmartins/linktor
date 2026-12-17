@@ -233,6 +233,11 @@ func TestUpstreamError_ContainsKey_URLEncodedForms(t *testing.T) {
 		"percent first letters": "%73%6B%2Dtest-123",
 		"lowercase hex":         "%73k%2dtest%2d123",
 		"double encoded":        "model/%2573k-test-123",
+		"literal percent":       "50% off sk%2Dtest%2D123",
+		"invalid hex":           "%zz sk%2Dtest%2D123",
+		"trailing percent":      "sk%2Dtest%2D123%",
+		"double with invalid":   "%zz sk%252Dtest%252D123",
+		"triple with invalid":   "%zz %252573k-test-123",
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.True(t, ContainsKey(text, key))
@@ -242,7 +247,11 @@ func TestUpstreamError_ContainsKey_URLEncodedForms(t *testing.T) {
 	const specialKey = "sk test+123"
 	assert.True(t, ContainsKey("prefix/"+url.PathEscape(specialKey), specialKey))
 	assert.True(t, ContainsKey("prefix/"+url.QueryEscape(specialKey), specialKey))
+	assert.True(t, ContainsKey("%zz %73k%20test+123", specialKey))
+	assert.True(t, ContainsKey("%zz %73k+test%2B123", specialKey))
 	assert.False(t, ContainsKey("model/sk-test-999", key))
+	assert.False(t, ContainsKey("sk%zz%2Dtest%2D123", key))
+	assert.False(t, ContainsKey("%zz %25252573k-test-123", key))
 }
 
 func TestUpstreamError_KeyForms(t *testing.T) {
