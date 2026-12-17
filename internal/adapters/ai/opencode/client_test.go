@@ -270,7 +270,7 @@ type countingReadCloser struct {
 }
 
 func (r *countingReadCloser) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
+	n, err := r.ReadCloser.Read(p)
 	*r.read += int64(n)
 	return n, err
 }
