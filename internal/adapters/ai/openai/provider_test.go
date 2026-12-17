@@ -346,7 +346,7 @@ func TestOpenAIProvider_ListModels_FiltersKeyForms(t *testing.T) {
 func TestOpenAIProvider_ListModels_ErrorOnNonOK(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":{"message":"Incorrect API key provided: sk-secret-echo","type":"invalid_request_error","code":"invalid_api_key"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"Incorrect API key provided: sk-secret-echo; backend detail gtw-secret-detail","type":"invalid_request_error","code":"invalid_api_key"}}`))
 	}))
 	defer server.Close()
 
@@ -356,6 +356,7 @@ func TestOpenAIProvider_ListModels_ErrorOnNonOK(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
 	assert.NotContains(t, err.Error(), "sk-secret-echo")
+	assert.NotContains(t, err.Error(), "gtw-secret-detail")
 }
 
 func TestOpenAIProvider_ListModels_ErrorOnInvalidJSON(t *testing.T) {

@@ -275,7 +275,7 @@ func TestAnthropicProvider_ListModels_PaginationCap(t *testing.T) {
 func TestAnthropicProvider_ListModels_ErrorOnNonOK(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key: sk-ant-echo-secret"}}`))
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key: sk-ant-echo-secret; backend detail gtw-secret-detail"}}`))
 	}))
 	defer server.Close()
 
@@ -285,6 +285,7 @@ func TestAnthropicProvider_ListModels_ErrorOnNonOK(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
 	assert.NotContains(t, err.Error(), "sk-ant-echo-secret")
+	assert.NotContains(t, err.Error(), "gtw-secret-detail")
 }
 
 func TestAnthropicProvider_ListModels_FiltersKeyForms(t *testing.T) {

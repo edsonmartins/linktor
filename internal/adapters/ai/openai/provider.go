@@ -104,12 +104,13 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, false)
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, egress.MaxResponseBytes))
 	if err != nil {
 		return nil, upstreamerr.Transport(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, upstreamerr.New(resp.StatusCode, string(body), p.client.apiKey)
 	}
 
 	var payload struct {
