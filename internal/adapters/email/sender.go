@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"mime"
 	"net/textproto"
+	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -98,7 +100,10 @@ func buildOutboundEmail(ctx context.Context, msg *outbound.Message) *OutboundEma
 	// attachment BYTES (Content) — none of them fetch a bare URL — so download the
 	// media and attach it. If the fetch fails, fall back to putting the link in
 	// the body so the media is never silently lost.
-	if m, ok := msg.Content.(outbound.Media); ok && m.URL != "" {
+	attach := func(m outbound.Media) {
+		if m.URL == "" {
+			return
+		}
 		data, name, err := outbound.FetchMedia(ctx, m.URL, m.Filename)
 		if err == nil && len(data) > 0 {
 			email.Attachments = append(email.Attachments, &Attachment{
@@ -106,11 +111,26 @@ func buildOutboundEmail(ctx context.Context, msg *outbound.Message) *OutboundEma
 				ContentType: tipoDoConteudo(m.MimeType, msg.Meta("mime_type"), name),
 				Content:     data,
 			})
-		} else {
-			if email.TextBody != "" {
-				email.TextBody += "\n"
+			return
+		}
+		if email.TextBody != "" {
+			email.TextBody += "\n"
+		}
+		email.TextBody += m.URL
+		if email.HTMLBody != "" {
+			escaped := html.EscapeString(m.URL)
+			if u, err := url.Parse(m.URL); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+				escaped = `<a href="` + escaped + `">` + escaped + `</a>`
 			}
-			email.TextBody += m.URL
+			email.HTMLBody += `<p>` + escaped + `</p>`
+		}
+	}
+	switch c := msg.Content.(type) {
+	case outbound.Media:
+		attach(c)
+	case outbound.MediaGroup:
+		for _, item := range c.Items {
+			attach(item)
 		}
 	}
 	return email
@@ -184,6 +204,8 @@ func emailSubjectBody(msg *outbound.Message) (subject, body string) {
 	case outbound.Template:
 		body = strings.TrimSpace(strings.Join(c.BodyParams, " "))
 	case outbound.Media:
+		body = strings.TrimSpace(c.Caption)
+	case outbound.MediaGroup:
 		body = strings.TrimSpace(c.Caption)
 	}
 	return subject, body
