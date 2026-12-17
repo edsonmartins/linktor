@@ -67,6 +67,73 @@ func TestBot_MarshalJSON_ClearFlagNotSerialized(t *testing.T) {
 	assert.NotContains(t, string(raw), "custom_api_key_unavailable")
 }
 
+func TestBot_MarshalJSON_RedactsProviderAPIKey(t *testing.T) {
+	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderOpenAI, "gpt-4")
+	bot.Config.ProviderAPIKey = "sk-live-secret"
+
+	raw, err := json.Marshal(bot)
+	require.NoError(t, err)
+
+	var got struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &got))
+
+	assert.NotContains(t, string(raw), "sk-live-secret")
+	assert.Equal(t, RedactedSecret, got.Config["provider_api_key"])
+
+	// The in-memory struct is untouched (redaction happens on a copy).
+	assert.Equal(t, "sk-live-secret", bot.Config.ProviderAPIKey)
+}
+
+func TestBot_MarshalJSON_ProviderAPIKeyOmitted(t *testing.T) {
+	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderOpenAI, "gpt-4")
+
+	raw, err := json.Marshal(bot)
+	require.NoError(t, err)
+
+	var got struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &got))
+
+	_, present := got.Config["provider_api_key"]
+	assert.False(t, present, "omitempty must drop an empty provider_api_key")
+}
+
+func TestBot_MarshalJSON_BothSecretsRedacted(t *testing.T) {
+	bot := NewBot("tenant1", "Bot", BotTypeAI, AIProviderCustom, "modelo-1")
+	bot.Config.CustomAPIKey = "sk-custom-secret"
+	bot.Config.ProviderAPIKey = "sk-live-secret"
+
+	raw, err := json.Marshal(bot)
+	require.NoError(t, err)
+
+	var got struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &got))
+
+	assert.NotContains(t, string(raw), "sk-custom-secret")
+	assert.NotContains(t, string(raw), "sk-live-secret")
+	assert.Equal(t, RedactedSecret, got.Config["custom_api_key"])
+	assert.Equal(t, RedactedSecret, got.Config["provider_api_key"])
+}
+
+func TestBotConfig_ProviderAPIKeyJSONRoundTrip(t *testing.T) {
+	var cfg BotConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"provider_api_key":"x","clear_provider_api_key":true}`), &cfg))
+
+	// provider_api_key binds; the write-only flag (json:"-") never binds.
+	assert.Equal(t, "x", cfg.ProviderAPIKey)
+	assert.False(t, cfg.ClearProviderAPIKey)
+
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"provider_api_key":"x"`)
+	assert.NotContains(t, string(raw), "clear_provider_api_key")
+}
+
 func TestBot_UnmarshalJSON_LegacyAliasKeyIgnoredAndAbsentFromResponse(t *testing.T) {
 	legacy := `{"tenant_id":"tenant1","name":"Bot","type":"ai","provider":"custom","model":"modelo-1",` +
 		`"config":{"system_prompt":"oi","custom_model_alias":"meu endpoint","custom_base_url":"https://api.exemplo.com/v1","custom_api_key":"sk-super-secret"}}`
