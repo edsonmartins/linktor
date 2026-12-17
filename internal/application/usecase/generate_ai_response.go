@@ -156,10 +156,11 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	}
 
 	completionReq := &service.CompletionRequest{
-		Messages:    messages,
-		Model:       bot.Model,
-		MaxTokens:   maxTokens,
-		Temperature: temperature,
+		Messages:       messages,
+		Model:          bot.Model,
+		MaxTokens:      maxTokens,
+		Temperature:    temperature,
+		ConversationID: input.ConversationID,
 	}
 
 	// Generate completion
