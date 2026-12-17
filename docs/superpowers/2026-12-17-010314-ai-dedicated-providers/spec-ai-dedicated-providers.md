@@ -133,10 +133,12 @@ verificados via `GET /models` (público nos três gateways).
    está fechada; PR #7 ficou descartado): os adapters novos implementam diagnósticos
    sanitizados autocontidos, exigidos pelos critérios de aceite da #8.
 3. **OpenRouter reutiliza `openai.Client`** (chat completions, embeddings, rate
-   limiter, parsing e erro com corpo). Única alteração existente: campo
+   limiter, parsing e erro com corpo). Extensões do cliente:
    `ExtraHeaders map[string]string` em `openai.ClientConfig`, aplicado em
    `setHeaders` **antes** dos fixos (fixos vencem colisão); `nil` = no-op byte a
    byte para os providers atuais. Por ele entram os headers de atribuição.
+   `ErrorBodyReadLimit int64`, positivo só no OpenRouter, habilita leitura
+   limitada e best-effort de respostas não-200 (§3); zero mantém o legado.
 4. **Opencode tem client dedicado** (não reutiliza `openai.Client`): precisa
    injetar `x-opencode-session` **por request** e o envelope de erro é diferente.
    Um package `internal/adapters/ai/opencode` com um client compartilhado e duas
@@ -209,6 +211,12 @@ verificados via `GET /models` (público nos três gateways).
 - `openai.ClientConfig` ganha `ExtraHeaders map[string]string`; `NewClient` armazena;
   `setHeaders` aplica os extras antes dos fixos (`Content-Type`, `Authorization`,
   `OpenAI-Organization` vencem colisão). Nil → nenhuma mudança de request.
+- Com `ErrorBodyReadLimit` positivo, `CreateChatCompletion` e `CreateEmbedding`
+  limitam a leitura do corpo não-200 antes de alocá-lo por inteiro e preservam
+  status e bytes lidos em caso de interrupção para o diagnóstico da seção 5.
+  O OpenRouter ativa o limite mesmo sem headers de atribuição; sem opt-in,
+  falha de leitura continua retornando `read response: %w`. Respostas 200,
+  `postCustom` e requests permanecem inalterados.
 - `ProviderConfig`: APIKey, DefaultModel, SiteURL, AppTitle, Timeout.
   `Provider` guarda `*openai.Client` + default/model list dinâmica.
 - `Name()=openrouter`; `DefaultModel()` via `OPENROUTER_DEFAULT_MODEL` (default
