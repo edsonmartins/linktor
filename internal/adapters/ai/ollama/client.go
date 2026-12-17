@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
+	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
 )
 
@@ -22,6 +24,7 @@ const (
 type Client struct {
 	httpClient  *http.Client
 	baseURL     string
+	apiKey      string // effective key, already normalized with egress.NormalizeAPIKey
 	rateLimiter *rate.Limiter
 	mu          sync.RWMutex
 	available   bool
@@ -29,6 +32,7 @@ type Client struct {
 
 // ClientConfig holds configuration for the Ollama client
 type ClientConfig struct {
+	APIKey    string
 	BaseURL   string
 	Timeout   time.Duration
 	RateLimit int // requests per minute
@@ -56,6 +60,7 @@ func NewClient(config *ClientConfig) *Client {
 			Timeout: timeout,
 		},
 		baseURL:     baseURL,
+		apiKey:      egress.NormalizeAPIKey(config.APIKey),
 		rateLimiter: rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
 	}
 
@@ -63,6 +68,14 @@ func NewClient(config *ClientConfig) *Client {
 	go client.checkAvailability()
 
 	return client
+}
+
+// setAuthHeader injects the Bearer credential only when a key is configured:
+// local Ollama setups run keyless, so no empty "Bearer " header is sent.
+func (c *Client) setAuthHeader(req *http.Request) {
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 }
 
 // ChatRequest represents an Ollama chat request
@@ -152,6 +165,7 @@ func (c *Client) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, err
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	c.setAuthHeader(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -194,6 +208,7 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	c.setAuthHeader(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -222,27 +237,28 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/tags", nil)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
+	c.setAuthHeader(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, false)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, string(respBody))
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
 	}
 
 	var result TagsResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, upstreamerr.InvalidResponse(err)
 	}
 
 	return result.Models, nil
