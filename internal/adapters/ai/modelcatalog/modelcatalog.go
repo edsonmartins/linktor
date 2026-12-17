@@ -10,8 +10,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
+	"github.com/msgfy/linktor/internal/egress"
 )
 
 // maxCatalogBytes caps how much of a /models response is read into memory.
@@ -57,7 +61,7 @@ func NewCatalog(modelsURL, userAgent string) *Catalog {
 	return &Catalog{
 		modelsURL:     modelsURL,
 		userAgent:     userAgent,
-		httpClient:    &http.Client{Timeout: 5 * time.Second},
+		httpClient:    &http.Client{Timeout: 5 * time.Second, CheckRedirect: egress.SameOriginRedirect},
 		retryInterval: time.Minute,
 	}
 }
@@ -108,6 +112,14 @@ func (c *Catalog) Models() []string {
 	models = c.models
 	c.mu.Unlock()
 	return append([]string{}, models...)
+}
+
+// ModelsWithoutKey excludes IDs containing the inference credential before
+// they are exposed to callers. Catalog requests themselves remain unauthenticated.
+func (c *Catalog) ModelsWithoutKey(apiKey string) []string {
+	return slices.DeleteFunc(c.Models(), func(id string) bool {
+		return upstreamerr.ContainsKey(id, apiKey)
+	})
 }
 
 // fetch GETs modelsURL and parses {"data":[{"id":"..."},...]}, skipping empty

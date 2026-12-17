@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
@@ -37,31 +35,10 @@ func newClient(baseURL, apiKey string, timeout time.Duration) *client {
 		timeout = defaultTimeout
 	}
 	return &client{
-		httpClient: &http.Client{Timeout: timeout, CheckRedirect: sameOriginRedirect},
+		httpClient: &http.Client{Timeout: timeout, CheckRedirect: egress.SameOriginRedirect},
 		baseURL:    baseURL,
 		apiKey:     egress.NormalizeAPIKey(apiKey),
 	}
-}
-
-// sameOriginRedirect confines redirects to the original origin (same scheme
-// and host) so the Authorization header is never replayed to another host or
-// downgraded to HTTP.
-func sameOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("too many redirects")
-	}
-	if len(via) == 0 {
-		return nil
-	}
-	original := via[0].URL
-	if !strings.EqualFold(req.URL.Scheme, original.Scheme) ||
-		!strings.EqualFold(req.URL.Host, original.Host) {
-		return fmt.Errorf("redirect outside the original origin")
-	}
-	if req.URL.User != nil {
-		return fmt.Errorf("redirect URL must not include credentials")
-	}
-	return nil
 }
 
 // chatMessage is one message of a chat completion exchange.
@@ -138,13 +115,13 @@ func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (
 		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, true)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := upstreamerr.ReadSuccessBody(resp.Body)
 	if err != nil {
-		return nil, upstreamerr.Transport(err)
+		return nil, err
 	}
 	var result chatResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, upstreamerr.InvalidResponse(err)
 	}
 	return &result, nil
 }

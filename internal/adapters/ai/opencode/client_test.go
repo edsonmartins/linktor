@@ -22,6 +22,38 @@ import (
 // by the test server on the 200 path.
 const okChatBody = `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}`
 
+func TestClient_Chat_OKDecodeErrorOmitsUpstreamValue(t *testing.T) {
+	const value = "123456789012345678901234567890"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"usage":{"total_tokens":`+value+`}}`)
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, "test-key", 0)
+	_, err := c.chat(context.Background(), &chatRequest{}, "")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), value)
+	var cause *json.UnmarshalTypeError
+	require.ErrorAs(t, err, &cause)
+	assert.Contains(t, cause.Value, value)
+}
+
+func TestClient_Chat_OKOversizedBodyStopsReading(t *testing.T) {
+	const limit = 8 << 20
+	body := okChatBody + strings.Repeat(" ", limit)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+
+	var readBytes int64
+	c := newClient(srv.URL, "test-key", 0)
+	c.httpClient.Transport = &countingTransport{base: http.DefaultTransport, read: &readBytes}
+	_, err := c.chat(context.Background(), &chatRequest{}, "")
+	require.EqualError(t, err, "gateway response exceeds size limit")
+	assert.EqualValues(t, limit+1, readBytes)
+}
+
 // newChatRequest builds the minimal chat request the client posts.
 func newChatRequest() *chatRequest {
 	return &chatRequest{

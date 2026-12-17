@@ -460,6 +460,15 @@ func TestOpencodeProvider_ModelsFromCatalog(t *testing.T) {
 	assert.ElementsMatch(t, []string{"deepseek-v4.1-flash", "glm-5.3"}, p.Models())
 }
 
+func TestOpencodeProvider_ModelsOmitEffectiveKey(t *testing.T) {
+	srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-oc/fixture"},{"id":"prefix/sk-oc/fixture/suffix"},{"id":"sk-oc\\/fixture"},{"id":"public-model"}]}`)
+	}, failHandler)
+
+	p := NewGoProvider(&ProviderConfig{APIKey: "sk-oc/fixture \t", baseURL: srv.URL})
+	assert.Equal(t, []string{"public-model"}, p.Models())
+}
+
 func TestOpencodeProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

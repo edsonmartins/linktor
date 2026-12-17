@@ -23,6 +23,10 @@ const MaxDiagnosticRunes = 512
 // upstream bodies, including envelope overhead.
 const MaxErrorBodyBytes = 8 * 1024
 
+// maxSuccessBodyBytes allows generous completion payloads (8 MiB) while
+// bounding memory even if a dedicated gateway ignores token limits.
+const maxSuccessBodyBytes = 8 << 20
+
 const redactedMarker = "[redacted]"
 
 // withheldFreeText replaces upstream free text: redacting arbitrary upstream
@@ -104,6 +108,24 @@ func envelopeLabel(errType string, code any) string {
 // redirect Location that net/http may have included.
 func Transport(cause error) *UpstreamError {
 	return &UpstreamError{Body: "transport error", cause: cause}
+}
+
+// InvalidResponse retains the decoder cause without rendering upstream values.
+func InvalidResponse(cause error) *UpstreamError {
+	return &UpstreamError{Body: "invalid response from gateway", cause: cause}
+}
+
+// ReadSuccessBody reads a dedicated gateway response with one extra byte to
+// detect overflow without accepting a truncated prefix.
+func ReadSuccessBody(body io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxSuccessBodyBytes+1))
+	if len(raw) > maxSuccessBodyBytes {
+		return nil, &UpstreamError{Body: "gateway response exceeds size limit"}
+	}
+	if err != nil {
+		return nil, Transport(err)
+	}
+	return raw, nil
 }
 
 // ReadHTTPError builds a local diagnostic from a complete decoded envelope:

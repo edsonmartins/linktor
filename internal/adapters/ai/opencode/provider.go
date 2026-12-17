@@ -100,7 +100,7 @@ func (p *Provider) Name() entity.AIProviderType {
 
 // Models returns the models exposed by the gateway catalog.
 func (p *Provider) Models() []string {
-	return p.catalog.Models()
+	return p.catalog.ModelsWithoutKey(p.apiKey)
 }
 
 // DefaultModel returns the default model.

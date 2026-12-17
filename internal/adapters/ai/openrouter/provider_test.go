@@ -376,6 +376,16 @@ func TestOpenRouterProvider_ModelsFromCatalog(t *testing.T) {
 	assert.ElementsMatch(t, []string{"openai/gpt-4o-mini", "deepseek/deepseek-v4.1-flash-1214"}, p.Models())
 }
 
+func TestOpenRouterProvider_ModelsOmitEffectiveKey(t *testing.T) {
+	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"sk-or/fixture"},{"id":"prefix/sk-or/fixture/suffix"},{"id":"sk-or\\/fixture"},{"id":"public/model"}]}`)
+	}, failHandler)
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or/fixture \t", baseURL: server.URL})
+	assert.Equal(t, []string{"public/model"}, p.Models())
+}
+
 func TestOpenRouterProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	server := newOpenRouterServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
