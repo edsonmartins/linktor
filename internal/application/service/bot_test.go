@@ -1845,6 +1845,35 @@ func TestBotService_Create_RequiredProviderWithoutCredential(t *testing.T) {
 	}
 }
 
+func TestBotService_Create_StoreFailurePropagatesInternal(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory()
+	store := newFakeCredentialStore()
+	store.failWith = errors.New("db down")
+	factory.SetCredentialStore(store)
+	svc := newTestBotService(botRepo, nil, factory)
+
+	_, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1", Name: "Bot", Type: entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI, Model: "gpt-4",
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	// A credential-store I/O failure is internal class: it must propagate
+	// unwrapped, never surface as a 400 BAD_REQUEST.
+	var appErr *apperrors.AppError
+	if errors.As(err, &appErr) {
+		t.Fatalf("store failure must propagate unwrapped (internal class), got AppError %v", err)
+	}
+	if !strings.Contains(err.Error(), "failed to load credential for AI provider openai") {
+		t.Fatalf("expected store failure cause, got %q", err.Error())
+	}
+	if len(botRepo.Bots) != 0 {
+		t.Fatal("bot must not be persisted")
+	}
+}
+
 func TestBotService_Create_OllamaWithoutCredentialOK(t *testing.T) {
 	botRepo := NewMockBotRepository()
 	// Optional policy: ollama is created without any credential.

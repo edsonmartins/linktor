@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
@@ -337,6 +338,18 @@ func (f *AIProviderFactory) resolveCredentialState(ctx context.Context, provider
 	return credentialState{meta: meta, stored: stored, token: token, source: source, unavailable: unavailable}, nil
 }
 
+// Credential-policy sentinels raised by ResolveCredential. Their messages
+// complete the "AI provider %s ..." template, so the wrapped errors render
+// the historical messages verbatim. Callers map these sentinels to
+// bad-request responses; unknown-provider and credential-store failures are
+// deliberately NOT sentinels: they are internal-class errors.
+var (
+	// ErrProviderCredentialRequired marks a required provider without a credential.
+	ErrProviderCredentialRequired = errors.New("requires an API token")
+	// ErrProviderCredentialUnavailable marks an undecryptable stored credential blocking a required provider.
+	ErrProviderCredentialUnavailable = errors.New("credential is unavailable; replace or remove it")
+)
+
 // ResolveCredential returns the effective credential for the provider
 // (bot token > global UI credential > env) and its source. A required
 // provider without a credential is an error; an undecryptable stored
@@ -351,11 +364,11 @@ func (f *AIProviderFactory) ResolveCredential(ctx context.Context, provider enti
 	if state.token == "" {
 		switch {
 		case state.unavailable && state.meta.CredentialPolicy == CredentialPolicyRequired:
-			return "", state.source, fmt.Errorf("AI provider %s credential is unavailable; replace or remove it", provider)
+			return "", state.source, fmt.Errorf("AI provider %s %w", provider, ErrProviderCredentialUnavailable)
 		case state.unavailable:
 			logger.Warn(fmt.Sprintf("AI provider %s credential is unavailable; continuing without token", provider))
 		case state.meta.CredentialPolicy == CredentialPolicyRequired:
-			return "", state.source, fmt.Errorf("AI provider %s requires an API token", provider)
+			return "", state.source, fmt.Errorf("AI provider %s %w", provider, ErrProviderCredentialRequired)
 		}
 	}
 	return state.token, state.source, nil

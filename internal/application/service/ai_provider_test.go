@@ -78,6 +78,8 @@ func (m *listableFakeProvider) ListModels(ctx context.Context) ([]string, error)
 type fakeCredentialStore struct {
 	mu    sync.Mutex
 	creds map[entity.AIProviderType]GlobalCredential
+	// failWith, when set, makes GetGlobalCredential fail (store I/O fault).
+	failWith error
 }
 
 func newFakeCredentialStore() *fakeCredentialStore {
@@ -87,6 +89,9 @@ func newFakeCredentialStore() *fakeCredentialStore {
 func (s *fakeCredentialStore) GetGlobalCredential(_ context.Context, provider entity.AIProviderType) (GlobalCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failWith != nil {
+		return GlobalCredential{}, s.failWith
+	}
 	return s.creds[provider], nil
 }
 
