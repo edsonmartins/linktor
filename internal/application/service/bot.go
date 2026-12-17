@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	stderrors "errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +12,8 @@ import (
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // CreateBotInput represents input for creating a bot
@@ -429,12 +432,13 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	// Generate completion
 	startTime := time.Now()
 	completion, err := provider.Complete(ctx, &CompletionRequest{
-		Messages:    messages,
-		Model:       bot.Model,
-		MaxTokens:   bot.Config.MaxTokens,
-		Temperature: bot.Config.Temperature,
-		Tools:       tools,
-		ToolChoice:  bot.Config.ToolChoice,
+		Messages:       messages,
+		Model:          bot.Model,
+		MaxTokens:      bot.Config.MaxTokens,
+		Temperature:    bot.Config.Temperature,
+		Tools:          tools,
+		ToolChoice:     bot.Config.ToolChoice,
+		ConversationID: conversation.ID,
 	})
 	if err != nil {
 		// Use fallback message
@@ -690,7 +694,14 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 	// Get AI provider (custom bots resolve to their own endpoint)
 	provider, err := s.aiFactory.GetForBot(bot)
 	if err != nil {
-		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
+		// Dedicated providers surface the clear GetForBot cause (spec §1);
+		// legacy providers keep the historical public message.
+		errMessage := "failed to get AI provider"
+		switch bot.Provider {
+		case entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
+			errMessage += ": " + err.Error()
+		}
+		return nil, errors.Wrap(err, errors.ErrCodeInternal, errMessage)
 	}
 
 	// Build simple message array
@@ -708,6 +719,16 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 		Temperature: bot.Config.Temperature,
 	})
 	if err != nil {
+		// Dedicated providers (openrouter, opencode-go, opencode-zen) expose a
+		// sanitized upstream diagnostic (credential redacted, truncated); generic
+		// provider errors keep the generic message so internals stay hidden.
+		var upstream interface{ SanitizedUpstreamDiagnostic() string }
+		if stderrors.As(err, &upstream) {
+			diagnostic := upstream.SanitizedUpstreamDiagnostic()
+			logger.Error("AI provider request failed",
+				zap.String("bot_id", bot.ID), zap.String("diagnostic", diagnostic))
+			return nil, errors.Wrap(err, errors.ErrCodeInternal, "AI generation failed: "+diagnostic)
+		}
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "AI generation failed")
 	}
 
@@ -972,7 +993,8 @@ func validateModel(model string) error {
 
 func validateProvider(provider entity.AIProviderType) error {
 	switch provider {
-	case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllama, entity.AIProviderCustom:
+	case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllama, entity.AIProviderCustom,
+		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
 		return nil
 	default:
 		return errors.New(errors.ErrCodeBadRequest, "unsupported provider: "+string(provider))

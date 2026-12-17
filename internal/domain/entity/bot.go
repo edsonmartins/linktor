@@ -21,10 +21,13 @@ const MaxBotModelLength = 100
 type AIProviderType string
 
 const (
-	AIProviderOpenAI    AIProviderType = "openai"
-	AIProviderAnthropic AIProviderType = "anthropic"
-	AIProviderOllama    AIProviderType = "ollama"
-	AIProviderCustom    AIProviderType = "custom" // OpenAI-compatible endpoint configured per bot
+	AIProviderOpenAI      AIProviderType = "openai"
+	AIProviderAnthropic   AIProviderType = "anthropic"
+	AIProviderOllama      AIProviderType = "ollama"
+	AIProviderCustom      AIProviderType = "custom"       // OpenAI-compatible endpoint configured per bot
+	AIProviderOpenRouter  AIProviderType = "openrouter"   // OpenRouter gateway (OpenAI-compatible, global key)
+	AIProviderOpenCodeGo  AIProviderType = "opencode-go"  // Opencode Go gateway (x-opencode-session required)
+	AIProviderOpenCodeZen AIProviderType = "opencode-zen" // Opencode Zen gateway (session optional)
 )
 
 // BotStatus represents the status of a bot
@@ -126,7 +129,7 @@ type Bot struct {
 	TenantID  string         `json:"tenant_id"`
 	Name      string         `json:"name"`
 	Type      BotType        `json:"type"`     // ai, rule_based, hybrid
-	Provider  AIProviderType `json:"provider"` // openai, anthropic, ollama, custom
+	Provider  AIProviderType `json:"provider"` // openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen
 	Model     string         `json:"model"`    // gpt-4, claude-3, llama3
 	Config    BotConfig      `json:"config"`
 	Status    BotStatus      `json:"status"`   // active, inactive, training

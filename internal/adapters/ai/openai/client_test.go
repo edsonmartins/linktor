@@ -3,8 +3,11 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -262,5 +265,444 @@ func requireRequestModel(t *testing.T, r *http.Request, want string) {
 	var body ChatCompletionRequest
 	if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
 		assert.Equal(t, want, body.Model)
+	}
+}
+
+// newHeaderCaptureServer serves requests while capturing each request's
+// headers (r.Header.Clone) and answering with a minimal valid completion.
+func newHeaderCaptureServer(t *testing.T, captured chan<- http.Header) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID:      "chatcmpl-headers",
+			Object:  "chat.completion",
+			Model:   "gpt-4",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+		})
+	}))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersApplied(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"HTTP-Referer": "https://app.example",
+			"X-Title":      "Linktor",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Equal(t, "https://app.example", h.Get("HTTP-Referer"))
+	assert.Equal(t, "Linktor", h.Get("X-Title"))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersLoseToFixedHeaders(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		OrgID:   "org-real",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"Content-Type":        "text/plain",
+			"Authorization":       "Bearer evil",
+			"OpenAI-Organization": "evil-org",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Equal(t, []string{"application/json"}, h.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, h.Values("Authorization"))
+	assert.Equal(t, []string{"org-real"}, h.Values("OpenAI-Organization"))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersCannotSetReservedHeaders(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"Content-Type":        "text/plain",
+			"Authorization":       "Bearer evil",
+			"OpenAI-Organization": "evil-org",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Empty(t, h.Values("OpenAI-Organization"))
+	assert.Equal(t, []string{"application/json"}, h.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, h.Values("Authorization"))
+}
+
+func TestClient_CreateChatCompletion_NilExtraHeadersUnchanged(t *testing.T) {
+	captured := make(chan http.Header, 2)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	nilClient := NewClient(&ClientConfig{
+		APIKey:       "sk-test",
+		BaseURL:      server.URL,
+		ExtraHeaders: nil,
+	})
+	baselineClient := NewClient(&ClientConfig{
+		APIKey:       "sk-test",
+		BaseURL:      server.URL,
+		ExtraHeaders: map[string]string{},
+	})
+
+	req := &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	}
+	_, err := nilClient.CreateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+	_, err = baselineClient.CreateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+
+	nilHeaders := <-captured
+	baselineHeaders := <-captured
+	assert.Equal(t, nilHeaders, baselineHeaders)
+	assert.Equal(t, []string{"application/json"}, nilHeaders.Values("Content-Type"))
+	assert.Equal(t, []string{"Bearer sk-test"}, nilHeaders.Values("Authorization"))
+	assert.Empty(t, nilHeaders.Values("OpenAI-Organization"))
+}
+
+// interruptedBodyFragment is the body fragment written by the truncated-body
+// servers below: it stays below the 64-byte test limit and is not valid JSON,
+// so non-200 handling reports the raw bytes.
+const interruptedBodyFragment = "upstream-error-body"
+
+// newTruncatedBodyServer answers with status while declaring a Content-Length
+// larger than the fragment it writes, so the client sees an interrupted body:
+// the read fails with io.ErrUnexpectedEOF after the fragment.
+func newTruncatedBodyServer(status int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(status)
+		w.Write([]byte(interruptedBodyFragment))
+	}))
+}
+
+// callChatCompletion and callEmbedding invoke the two endpoints that share
+// the response-reading path, so the tests below vary only client config.
+func callChatCompletion(client *Client) error {
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	return err
+}
+
+func callEmbedding(client *Client) error {
+	_, err := client.CreateEmbedding(context.Background(), &EmbeddingRequest{
+		Model: "text-embedding-ada-002",
+		Input: "Hi",
+	})
+	return err
+}
+
+func TestClient_OKDecodeErrorRespectsDedicatedOptIn(t *testing.T) {
+	const value = "123456789012345678901234567890"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"usage":{"total_tokens":`+value+`}}`)
+	}))
+	defer server.Close()
+
+	for _, tt := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dedicated := NewClient(&ClientConfig{BaseURL: server.URL, DecodeChoiceErrors: true})
+			err := tt.call(dedicated)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), value)
+			var cause *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &cause)
+			assert.Contains(t, cause.Value, value)
+
+			legacy := NewClient(&ClientConfig{BaseURL: server.URL})
+			legacyErr := tt.call(legacy)
+			require.ErrorAs(t, legacyErr, &cause)
+			assert.Contains(t, cause.Value, value)
+			assert.EqualError(t, legacyErr, "unmarshal response: "+cause.Error())
+		})
+	}
+}
+
+func TestClient_OKOversizedBodyRespectsDedicatedOptIn(t *testing.T) {
+	const limit = 8 << 20
+	body := `{"choices":[]}` + strings.Repeat(" ", limit)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	var readBytes int64
+	dedicated := NewClient(&ClientConfig{BaseURL: server.URL, DecodeChoiceErrors: true})
+	dedicated.httpClient.Transport = &countingRoundTripper{base: http.DefaultTransport, readBytes: &readBytes}
+	require.EqualError(t, callChatCompletion(dedicated), "gateway response exceeds size limit")
+	assert.EqualValues(t, limit+1, readBytes)
+
+	legacy := NewClient(&ClientConfig{BaseURL: server.URL})
+	require.NoError(t, callChatCompletion(legacy))
+}
+
+// countingRoundTripper delegates to base and wraps the response body so every
+// byte the client reads is accounted for. Reads happen in the caller's
+// goroutine, so the counter needs no synchronization.
+type countingRoundTripper struct {
+	base      http.RoundTripper
+	readBytes *int64
+}
+
+func (t *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &countingBody{ReadCloser: resp.Body, readBytes: t.readBytes}
+	return resp, nil
+}
+
+type countingBody struct {
+	io.ReadCloser
+	readBytes *int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	*b.readBytes += int64(n)
+	return n, err
+}
+
+// TestClient_NonOK_InterruptedBody covers a non-200 response whose declared
+// Content-Length is larger than the fragment written (interrupted body):
+// without the opt-in the legacy read error stands; with it, status is
+// preserved without publishing any fragment.
+func TestClient_NonOK_InterruptedBody(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int64
+		call  func(*Client) error
+	}{
+		{"chat legacy", 0, callChatCompletion},
+		{"chat limited", 64, callChatCompletion},
+		{"embedding legacy", 0, callEmbedding},
+		{"embedding limited", 64, callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTruncatedBodyServer(http.StatusBadGateway)
+			defer server.Close()
+
+			// ExtraHeaders stays nil: the read limit is independent of it.
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: tt.limit,
+			})
+
+			err := tt.call(client)
+			require.Error(t, err)
+			if tt.limit == 0 {
+				assert.True(t, strings.HasPrefix(err.Error(), "read response: "), "got %q", err.Error())
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.NotContains(t, err.Error(), "API error (502)")
+				assert.NotContains(t, err.Error(), interruptedBodyFragment)
+			} else {
+				assert.EqualError(t, err, "API error (502): body unavailable: redaction not guaranteed")
+				assert.NotContains(t, err.Error(), interruptedBodyFragment)
+			}
+		})
+	}
+}
+
+// TestClient_NonOK_OversizedBody covers a non-200 body far above the limit:
+// the client must read only the limit bytes and not publish the prefix.
+func TestClient_NonOK_OversizedBody(t *testing.T) {
+	const limit = 64
+	fullBody := strings.Repeat("A", 200) // well above the test limit
+
+	tests := []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(fullBody))
+			}))
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: limit,
+			})
+			var readBytes int64
+			client.httpClient.Transport = &countingRoundTripper{base: http.DefaultTransport, readBytes: &readBytes}
+
+			err := tt.call(client)
+			require.Error(t, err)
+			assert.EqualError(t, err, "API error (429): body unavailable: redaction not guaranteed")
+			assert.Equal(t, int64(limit), readBytes, "only the limit bytes may be read from the body")
+		})
+	}
+}
+
+// TestClient_OK_InterruptedBodyStillReturnsReadError pins that the opt-in
+// does not change the success path: a truncated 200 body still fails with
+// the legacy read error even with a positive limit.
+func TestClient_RestrictRedirects_CrossOrigin(t *testing.T) {
+	tests := []struct {
+		name       string
+		restricted bool
+		wantErr    bool
+		wantHits   int32
+	}{
+		{name: "legacy default follows redirect", restricted: false, wantErr: false, wantHits: 1},
+		{name: "opt-in blocks redirect", restricted: true, wantErr: true, wantHits: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var targetHits int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&targetHits, 1)
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(ChatCompletionResponse{
+					ID:      "chatcmpl-target",
+					Object:  "chat.completion",
+					Model:   "gpt-4",
+					Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+				})
+			}))
+			defer target.Close()
+
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/chat/completions", http.StatusTemporaryRedirect)
+			}))
+			defer origin.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:            "sk-test",
+				BaseURL:           origin.URL,
+				RestrictRedirects: tt.restricted,
+			})
+			err := callChatCompletion(client)
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.EqualError(t, err, "transport error")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantHits, atomic.LoadInt32(&targetHits))
+		})
+	}
+}
+
+func TestClient_NonOK_LegacyPreservesRawBody(t *testing.T) {
+	const raw = `{"detail":"body containing \u0073\u006b-test"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(raw))
+	}))
+	defer server.Close()
+
+	for _, call := range []func(*Client) error{callChatCompletion, callEmbedding} {
+		client := NewClient(&ClientConfig{APIKey: "sk-test", BaseURL: server.URL})
+		assert.EqualError(t, call(client), "API error (401): "+raw)
+	}
+}
+
+func TestClient_RestrictRedirects_AllowsSameOrigin(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID:      "chatcmpl-redirected",
+			Object:  "chat.completion",
+			Model:   "gpt-4",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:            "sk-test",
+		BaseURL:           server.URL,
+		RestrictRedirects: true,
+	})
+	require.NoError(t, callChatCompletion(client))
+}
+
+func TestClient_OK_InterruptedBodyStillReturnsReadError(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"chat", callChatCompletion},
+		{"embedding", callEmbedding},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTruncatedBodyServer(http.StatusOK)
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:             "sk-test",
+				BaseURL:            server.URL,
+				ErrorBodyReadLimit: 64,
+			})
+
+			err := tt.call(client)
+			require.Error(t, err)
+			assert.True(t, strings.HasPrefix(err.Error(), "read response: "), "got %q", err.Error())
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		})
 	}
 }

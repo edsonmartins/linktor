@@ -235,7 +235,7 @@ export interface ListMessagesParams {
 
 // Bot Types
 export type BotType = 'ai' | 'rule_based' | 'hybrid';
-export type AIProviderType = 'openai' | 'anthropic' | 'ollama';
+export type AIProviderType = 'openai' | 'anthropic' | 'ollama' | 'openrouter' | 'opencode-go' | 'opencode-zen';
 export type BotStatus = 'active' | 'inactive' | 'training';
 
 export interface EscalationRule {
