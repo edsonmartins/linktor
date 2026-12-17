@@ -278,12 +278,14 @@ func (m *MockConversationContextRepository) Delete(ctx context.Context, id strin
 type mockAIProvider struct {
 	name      entity.AIProviderType
 	available bool
+	lastReq   *CompletionRequest
 }
 
 func (m *mockAIProvider) Name() entity.AIProviderType { return m.name }
 func (m *mockAIProvider) Models() []string            { return []string{"test-model"} }
 func (m *mockAIProvider) DefaultModel() string        { return "test-model" }
 func (m *mockAIProvider) Complete(ctx context.Context, req *CompletionRequest) (*CompletionResponse, error) {
+	m.lastReq = req
 	return &CompletionResponse{Content: "test response"}, nil
 }
 func (m *mockAIProvider) Embed(ctx context.Context, req *EmbeddingRequest) (*EmbeddingResponse, error) {
@@ -305,8 +307,8 @@ func newTestBotService(botRepo *MockBotRepository, channelRepo *testutil.MockCha
 	if channelRepo == nil {
 		channelRepo = testutil.NewMockChannelRepository()
 	}
-	contextRepo := NewMockConversationContextRepository()
-	return NewBotService(botRepo, channelRepo, contextRepo, nil, aiFactory, nil)
+	contextRepo := newMockConversationContextRepository()
+	return NewBotService(botRepo, channelRepo, contextRepo, NewConversationContextService(contextRepo, nil), aiFactory, nil)
 }
 
 // ============================================================================
@@ -1606,5 +1608,35 @@ func TestBotService_Update_ConversionToCustomRejectsBlankModel(t *testing.T) {
 				t.Fatal("rejected conversion must not change provider")
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Tests: processAIMessage
+// ============================================================================
+
+func TestProcessAIMessage_PopulatesConversationID(t *testing.T) {
+	ctx := context.Background()
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory()
+	mock := &mockAIProvider{name: entity.AIProviderOpenAI, available: true}
+	factory.Register(mock)
+	svc := newTestBotService(botRepo, nil, factory)
+
+	if err := svc.contextService.AddUserMessage(ctx, "conv-uuid-1", "hi", "msg-1"); err != nil {
+		t.Fatalf("seed context: %v", err)
+	}
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+	_, err := svc.processAIMessage(ctx,
+		&entity.Message{Content: "hi"},
+		&entity.Conversation{ID: "conv-uuid-1"},
+		bot, &entity.ConversationContext{})
+	if err != nil {
+		t.Fatalf("processAIMessage: %v", err)
+	}
+	if mock.lastReq == nil || mock.lastReq.ConversationID != "conv-uuid-1" {
+		t.Fatalf("expected ConversationID conv-uuid-1, got %+v", mock.lastReq)
 	}
 }
