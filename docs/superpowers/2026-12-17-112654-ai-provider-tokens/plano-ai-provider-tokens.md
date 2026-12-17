@@ -19,11 +19,11 @@
 - Credencial global (decisão 2): tabela `ai_provider_credentials` (uma linha por provedor, `provider` PK); escrita com `EncryptPlaintext` (nunca confia no prefixo `enc:v1:` do cliente); leitura com `Decrypt`; ciphertext indecifrável = credencial **indisponível** (log sem token, não é "sem token" silencioso; provedor `required` fica bloqueado até substituir/remover). `custom` não aceita credencial global.
 - Endpoints globais (decisão 7): grupo protegido com `RequireRole("admin", "owner")`; `GET /api/v1/settings/ai-providers`, `PUT/DELETE /api/v1/settings/ai-providers/:provider/token`; auditoria `ai_provider_credential.set`/`ai_provider_credential.delete` com `resource_type: "ai_provider_credential"`, `resource_id: <provider>` e `changes` **sem o token**; ator de `CurrentActor(c)`; tenant do ator. Nunca retornar o token, nem mascarado.
 - Validação/listagem (decisão 9): `POST /api/v1/ai/providers/:provider/validate` no grupo `/ai` existente (gate `ScopeAiUse`; `bot_id` por API key exige `bots:read`, como `POST /ai/custom-models`). Precedência `api_key digitado > credencial salva do bot > global da UI > env`. `api_key`+`tokenless` mutuamente exclusivos; `tokenless` só para `custom`; `base_url` só para `custom`; o token digitado **não é persistido** por este endpoint. `GET /ai/providers/:provider/models` e `POST /ai/custom-models` continuam existindo (testes atuais seguem valendo).
-- Listagem real (decisão 10): cada adapter ganha `ListModels(ctx)`; sem fallback estático na validação; tokens nunca em erro/log; IDs com formas da credencial filtrados com `upstreamerr.NewKeyForms`; Anthropic pagina (`has_more`/`last_id`) com limite de segurança; OpenRouter faz `GET /key` antes de `/models`; Ollama lê `/api/tags` (Bearer só com token); `custom` reutiliza `fetchCustomModels`/egress policy.
+- Listagem real (decisão 10): cada adapter ganha `ListModels(ctx)`; sem fallback estático na validação; tokens nunca em erro/log; IDs com formas da credencial filtrados com `upstreamerr.NewKeyForms`; Anthropic pagina (`has_more`/`last_id`) com limite de segurança; OpenRouter faz `GET /key` antes de `/models`; Ollama lê o endpoint de tags pelo client existente (`GET {baseURL}/tags`; a base default `http://localhost:11434/api` já inclui `/api` — nunca duplicar), Bearer só com token; `custom` reutiliza `fetchCustomModels`/egress policy.
 - UI (decisões 11–13): `ProviderTokenField` e `ModelCombobox` sem dependência nova (Radix Popover/Input/Button/ScrollArea existentes); mesmo visual/comportamento em todos os provedores e nas duas telas de bot; remover o botão **Ver modelos** e o `Select` estático de modelo; provedores/labels/regra de credencial do select vêm do registro via API (nada de `providerConfigs` estático); chaves i18n nos 3 locales (`pt-BR`, `en`, `es`); `custom` envia `tokenless: true` ao limpar token.
 - Arquitetura existente (confirmada no código): `internal/application/service` **não importa** `internal/adapters/ai/*` (builders/hook injetados no `cmd/server/main.go`, padrão do `SetCustomProviderBuilder` atual); cifragem via `pkg/crypto.Encryptor` (AES-256-GCM, `enc:v1:`) no padrão de `internal/infrastructure/database/bot_secrets.go`; egress policy (`internal/egress`) para `custom`; auditoria tenant-scoped via `service.AuditService.Record(ctx, tenantID, actor, action, resourceType, resourceID, changes)` (`internal/application/service/audit.go:33`) com `CurrentActor(c)` (`internal/api/handlers/audit.go:26`).
 - Migração: goose (`-- +goose Up` / `-- +goose Down`), arquivo `internal/infrastructure/database/migrations/00021_ai_provider_credentials.sql` (próxima após `00020_drop_duplicate_message_index.sql`), aplicada por `PostgresDB.RunMigrations` (embed `all:migrations`).
-- Testes: Go + `github.com/stretchr/testify`; adapters/handlers com `httptest`; testes de integração de banco atrás da build tag `integration` (padrão `bot_secrets_integration_test.go`, Postgres via env `LINKTOR_DATABASE_*`). O admin **não tem runner de testes de componente**: verificação = type-check `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` em `web/admin` + checklist manual quando a spec exigir.
+- Testes: Go + `github.com/stretchr/testify`; adapters/handlers com `httptest`; testes de integração de banco atrás da build tag `integration` (padrão `bot_secrets_integration_test.go`, Postgres via env `LINKTOR_DATABASE_*`). O admin **não tem runner de testes de componente**: verificação = type-check `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` em `web/admin` + checklist manual quando a spec exigir. **Pré-requisito do type-check**: `web/admin/node_modules` não existe em checkout novo (há `package-lock.json`); antes do primeiro type-check rodar `npm ci --prefix web/admin --no-audit --no-fund` (raiz do repo).
 - Convenções do repo: godoc/código em inglês; mudanças cirúrgicas (S3); TDD (E4); commits conventional-commit em pt-BR (`feat(ai): ...`, `test(ai): ...`, `fix(ai): ...` — histórico da branch). **Antes de cada commit**, na raiz do repo: `code-review-graph update` (se a saída informar índice de outra branch: `code-review-graph build`) — AGENTS.md.
 
 ## Review Focus
@@ -57,7 +57,7 @@ Modos de falha que a spec implica e onde cada um fica pinado:
 | `internal/api/handlers/ai.go` (+ `ai_validate_test.go`) | `POST /ai/providers/:provider/validate` | 11 |
 | `internal/adapters/ai/openai`, `.../anthropic` | `ListModels` (headers, paginação Anthropic, filtros) | 12 |
 | `internal/adapters/ai/openrouter`, `.../opencode` | `ListModels` (`/key`→`/models`; Bearer+UA) | 13 |
-| `internal/adapters/ai/ollama` | `APIKey` no config/client + `ListModels` via `/api/tags` | 14 |
+| `internal/adapters/ai/ollama` | `APIKey` no config/client + `Provider.ListModels` (wrapper do `Client.ListModels` existente, `/tags`) | 14 |
 | `cmd/server/main.go` | Builders do registro, store de credenciais, rotas novas; `dedicated_providers_test.go` | 15 |
 | `web/admin/src/types/index.ts` + 3 locales | Tipos `AIProviderInfo` etc. + chaves i18n | 16 |
 | `web/admin/src/components/provider-token-field.tsx` | Componente token + [Validar] | 17 |
@@ -359,6 +359,7 @@ git commit -m "feat(ai): contrato de resolução de credencial no service"
 
 **Interfaces:**
 - Consumes: `service.GlobalCredential`/`GlobalCredentialStore` (Task 5), `pkg/crypto.Encryptor`.
+- **Desvio da spec (aceito):** a spec sugere "Repositório de credenciais globais (`internal/domain/repository` + `internal/infrastructure/database`)"; o plano define a interface no **consumidor** (`internal/application/service`, porta definida pelo consumidor — a factory é quem consome) em vez de `internal/domain/repository`. Justificativa verificada no código: o pacote `database` **já importa** `internal/application/service` em produção (`internal/infrastructure/database/knowledge_repo.go:11`) e `service` não importa `database` (sem ciclo); `entity` não tem tipo novo para a porta.
 - Produces (Tasks 10, 15 consomem):
 
 ```go
@@ -452,6 +453,11 @@ func (f *AIProviderFactory) InvalidateProvider(provider entity.AIProviderType)
 
 func (f *AIProviderFactory) ResolveCredential(ctx context.Context, provider entity.AIProviderType, botToken string) (token string, source CredentialSource, err error)
 
+// ProviderCredentialStatus resolves ONLY the credential state of a provider
+// (store + env, no builder, no instance construction) for the settings
+// endpoints (Task 10).
+func (f *AIProviderFactory) ProviderCredentialStatus(ctx context.Context, provider entity.AIProviderType) (source CredentialSource, configured bool, hasStoredToken bool, err error)
+
 // ModelLister is implemented by adapters that can list their models using the
 // credential they were built with (decision 10).
 type ModelLister interface {
@@ -484,13 +490,13 @@ type ProviderInfo struct {
   - `TestAIProviderFactory_ResolveCredential_OptionalWithoutCredentialOK`: ollama sem token → `("", none, nil)`.
   - `TestAIProviderFactory_ResolveCredential_UnknownProvider`: erro `"unknown AI provider: <x>"`.
   - `TestAIProviderFactory_Get_UsesBuilderAndCaches`: mesmo credencial → 1 construção; credencial trocada no store → nova construção (cache por fingerprint); `InvalidateProvider(openai)` → força reconstrução.
-  - `TestAIProviderFactory_Get_RequiredWithoutCredential`: erro claro (decisão 6 runtime).
+  - `TestAIProviderFactory_Get_RequiredWithoutCredential`: com builder fake registrado (a ordem de `Get` cheque builder antes de credencial — ver Step 3), openai sem credencial → erro de política `"requires an API token"` (decisão 6 runtime).
   - `TestAIProviderFactory_GetForBot_UsesBotOverride`: builder recebe `bot.Config.ProviderAPIKey`.
   - `TestAIProviderFactory_GetForBot_OverrideUnavailable`: `ProviderAPIKeyUnavailable: true` → erro com mensagem clara de reentrada (decisão 5).
   - `TestAIProviderFactory_GetForBot_CustomUnchanged`: caminho custom existente (`CustomAPIKeyUnavailable`, base URL) segue idêntico.
-  - `TestAIProviderFactory_ListProviders_AllSeven`: 7 entradas na ordem do registro; campos de metadados corretos; custom → `Available: false`, `Configured: false`, `Source: none`, `Models: nil`; openai com env → `Configured: true`, `Source: env`.
+  - `TestAIProviderFactory_ListProviders_AllSeven`: 7 entradas na ordem do registro; campos de metadados corretos; custom → `Available: false`, `Configured: false`, `Source: none`, `Models: nil`; openai com env → `Configured: true`, `Source: env`; instância registrada via `Register` aparece com seus dados (`Available`/`Models`/`DefaultModel` da instância).
   - `TestAIProviderFactory_ListModelsForValidation`: builder recebido com a credencial dada; sem builder → erro; provider sem `ModelLister` → erro.
-  - Manter `List()`/`ListAvailable()` com a semântica atual (provedores registrados; sem call sites de produção) e os testes existentes de `Register`/`Get`/`List`/`ListAvailable` do arquivo passando sem alteração de asserção: `Register` continua como caminho legado e `Get` devolve, para provedor registrado, a lógica de hoje (instância disponível → devolve; registrada mas indisponível → erro `"not available"`); builders valem só para não registrados.
+  - **Contrato dos testes existentes de `Register`/`Get`/`List`/`ListAvailable`/`ListProviders`** (`ai_provider_test.go`): a ordem de `Get` fixada no Step 3 (legado → builder → credencial) preserva o subteste `"not found"` de `TestAIProviderFactory_Get` (linhas 75–79: `Get(anthropic)` não registrado, sem credencial, espera `"not found"`) e `TestAIProviderFactory_GetForBot` (linhas 93–105: openai registrado no mapa legado sem credencial espera `NoError` — `GetForBot` consulta o mapa legado antes do `ResolveCredential`, como `Get`); `TestNewAIProviderFactory`/`TestAIProviderFactory_Register`/`TestAIProviderFactory_ListAvailable` (semântica registrada) passam sem alteração. `TestAIProviderFactory_ListProviders` (linhas 142–161, `Len(infos, 2)`) é **substituído** pela versão dirigida pelo registro acima (`TestAIProviderFactory_ListProviders_AllSeven`), que absorve as asserções por provedor (openai registrado `Available=true`/models; ollama registrada `Available=false`) sobre as 7 entradas.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -499,7 +505,7 @@ Expected: FAIL — métodos novos indefinidos.
 
 - [ ] **Step 3: Implementar em `ai_provider.go`**
 
-Estado novo na factory: `store GlobalCredentialStore`, `envCreds map[entity.AIProviderType]string`, `envConfig ProviderEnvConfig`, `builders map[entity.AIProviderType]ProviderBuilder`, `cache map[cacheKey]AIProvider` com `cacheKey{provider entity.AIProviderType; fp string}` (fingerprint = `sha256` hex da credencial efetiva — `crypto/sha256`; a credencial em si nunca é a chave). `ResolveCredential`: lookup do meta → env normalizada de `envCreds` → `resolveEffectiveCredential` → quando token vazio: `stored.Unavailable` + policy `required` → erro `"AI provider %s credential is unavailable; replace or remove it"`; policy `required` → erro `"AI provider %s requires an API token"`; policy `optional` → sem erro (unavailable logado como warn, sem token). `Get`: (1) provedor registrado no mapa legado → lógica idêntica à atual (`IsAvailable()` → devolve; senão erro `"AI provider not available: <x>"`; não registrado → `"AI provider not found: <x>"`); (2) não registrado → `ResolveCredential(context.Background(), providerType, "")`; (3) builder registrado (ausente → erro `"AI provider builder not configured: <x>"`); (4) cache hit → devolve; senão constrói com `ProviderBuildInput{Credential: token, Env: f.envConfig}`, cacheia e devolve. `GetForBot`: custom → lógica atual intacta; senão override indisponível → erro claro; `ResolveCredential(context.Background(), bot.Provider, bot.Config.ProviderAPIKey)`; builder/cache iguais ao `Get`. `ListModelsForValidation`: builder do provider (custom → erro `"custom provider uses its own discovery endpoint"`), constrói com `ProviderBuildInput{Credential: credential, Env: f.envConfig}` **fora do cache** (validação usa exatamente a credencial dada), type-assert `ModelLister`. `ListProviders`: itera `AIProviderRegistry()`; custom → campos zerados/none; demais → resolve credencial (source/configured/has_stored_token) e, havendo credencial + builder, constrói via cache para `Available`/`Models`/`DefaultModel` (erro de resolução → `Available: false`, `Models: nil`). `List`/`ListAvailable`/`Register` mantidos sem alteração de semântica.
+Estado novo na factory: `store GlobalCredentialStore`, `envCreds map[entity.AIProviderType]string`, `envConfig ProviderEnvConfig`, `builders map[entity.AIProviderType]ProviderBuilder`, `cache map[cacheKey]AIProvider` com `cacheKey{provider entity.AIProviderType; fp string}` (fingerprint = `sha256` hex da credencial efetiva — `crypto/sha256`; a credencial em si nunca é a chave). **Locking (observação do revisor):** a factory atual segura `f.mu.RLock()` em `Get`/`ListProviders`; `RWMutex` não é reentrante — os caminhos novos NÃO podem segurar `f.mu` durante `ResolveCredential` (query no store), build do builder ou escrita no cache (que usa `Lock`). Padrão: snapshot dos mapas sob `RLock`, soltar o lock, resolver/construir fora do lock, gravar o cache sob `Lock` no final; `InvalidateProvider`/`SetCredentialStore`/`RegisterBuilder` seguem com `Lock` curto. `ResolveCredential`: lookup do meta → env normalizada de `envCreds` → `resolveEffectiveCredential` → quando token vazio: `stored.Unavailable` + policy `required` → erro `"AI provider %s credential is unavailable; replace or remove it"`; policy `required` → erro `"AI provider %s requires an API token"`; policy `optional` → sem erro (unavailable logado como warn, sem token). `Get`, nesta ordem: (1) provedor registrado no mapa legado → lógica idêntica à atual (`IsAvailable()` → devolve; senão erro `"AI provider not available: <x>"`) — preserva `TestAIProviderFactory_Get` subteste `"not found"`/`"not available"`; (2) sem builder registrado para o provider → erro `"AI provider not found: <x>"` (mensagem legada preservada para provider que o deployment não configura; `ListModelsForValidation`/`GetForBot` seguem a mesma precedência legado→builder→credencial); (3) `ResolveCredential(context.Background(), providerType, "")`; (4) cache hit → devolve; senão constrói com `ProviderBuildInput{Credential: token, Env: f.envConfig}`, cacheia e devolve. `GetForBot`: custom → lógica atual intacta; override indisponível (`bot.Config.ProviderAPIKeyUnavailable`) → erro claro ANTES de qualquer lookup; (2) mapa legado → mesma lógica do item 1 do `Get`; (3) sem builder → `"AI provider not found: <x>"`; (4) `ResolveCredential(context.Background(), bot.Provider, bot.Config.ProviderAPIKey)`; (5) builder/cache iguais ao `Get`. `ProviderCredentialStatus(ctx context.Context, provider entity.AIProviderType) (source CredentialSource, configured bool, hasStoredToken bool, err error)`: resolve SOMENTE o estado da credencial (store + env, sem builder/construção) para o endpoint de configurações (Task 10). `ListModelsForValidation`: builder do provider (custom → erro `"custom provider uses its own discovery endpoint"`), constrói com `ProviderBuildInput{Credential: credential, Env: f.envConfig}` **fora do cache** (validação usa exatamente a credencial dada), type-assert `ModelLister`. `ListProviders`: itera `AIProviderRegistry()`; custom → campos zerados/none; demais → `ProviderCredentialStatus` (source/configured/has_stored_token) e, para `Available`/`Models`/`DefaultModel`, usa a instância registrada no mapa legado quando houver, senão constrói via builder/cache (sem builder ou erro de resolução → `Available: false`, `Models: nil`). `List`/`ListAvailable`/`Register` mantidos sem alteração de semântica.
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -528,7 +534,13 @@ git commit -m "feat(ai): factory com resolução sob demanda, cache por credenci
 - Consumes: `AIProviderFactory.ResolveCredential` (Task 7), campos `BotConfig` (Task 2).
 - Produces (Tasks 9, 11 consomem): `CreateBotInput.ProviderAPIKey string`; `UpdateBotInput.ProviderAPIKey *string` + `UpdateBotInput.ClearProviderAPIKey bool`; nova validação exportada `ValidateProviderAPIKeyInput(raw string) error` (espelha `ValidateCustomAPIKeyInput` com `egress.NormalizeAPIKey` + mínimo de 8 caracteres, mensagens `"provider_api_key must not be blank"` / `"provider_api_key must be at least 8 characters"`).
 
-- [ ] **Step 1: Escrever os testes falhando** (`bot_test.go`; setup com factory real + fake store + `SetEnvCredentials` para os casos de fallback; fixture de credencial para os testes de criação existentes — os casos que criam bots openai/anthropic/openrouter sem credencial passam a precisar de `factory.SetEnvCredentials(map[...]{"...": "test-key"})` ou store fake com token)
+- [ ] **Step 1: Escrever os testes falhando** (`bot_test.go`; setup com factory real + fake store + `SetEnvCredentials` para os casos de fallback)
+
+  **Fixtures obrigatórias dos testes existentes** (a política `required` quebra os testes abaixo, que criam/testam bots com provider required sem credencial; a correção é adicionar `factory.SetEnvCredentials(map[entity.AIProviderType]string{...fixture...})` no factory do teste — ou store fake com token — EXCETO quando a intenção do teste for justamente a ausência de credencial, caso em que a asserção passa a esperar 400):
+  - `internal/application/service/bot_test.go`: `TestBotCreate_AllowsUnavailableProvider` (linha 373 — intenção substituída pela decisão 6: passa a esperar `ErrCodeBadRequest` com `"AI provider openai requires an API token"`; renomear para `TestBotCreate_RequiredProviderWithoutCredentialBlocked`), `TestBotUpdate_Success` (470), `TestBotService_Update_AcceptsDedicatedProviders` (1092), `TestBotService_UnrelatedEditsAllowedWithLegacyBlankModel` (1541), `TestProcessAIMessage_PopulatesConversationID` (1623), `TestBotService_TestBot_PropagatesSanitizedDiagnostic` (1661), `TestBotService_TestBot_GenericErrorUnchanged` (1688), `TestBotService_TestBot_DedicatedProviderUnavailableMessage` (1715 — com credencial de env no factory, a checagem 400 prévia passa e a intenção original é preservada: `"not registered"` → `"AI provider not found: opencode-go"`; `"registered but unavailable"` → `"AI provider not available: opencode-go"`), `TestBotService_TestBot_LegacyProviderUnavailableMessageUnchanged` (1759), e os demais testes do arquivo que montam factory sem credencial para provider required (varredura: todo `NewAIProviderFactory()` do arquivo que chega a `Create`/`Update`/`TestBot` com provider required).
+  - `internal/api/handlers` (helpers compartilhados, corrigidos na Task 9): `setupBotTest` (`bot_test.go:191`) e `setupPreservingBotHandler` (`bot_custom_config_test.go:79`) ganham `SetEnvCredentials` de fixture — sem isso `TestBotHandler_Update` (`bot_test.go:324`) e os testes de update/create de config quebram.
+
+  Testes novos:
 
   - `TestBotService_Create_RequiredProviderWithoutCredential`: openai sem credencial → erro `ErrCodeBadRequest` com `"AI provider openai requires an API token"`.
   - `TestBotService_Create_OllamaWithoutCredentialOK`: ollama sem token → criado.
@@ -573,6 +585,7 @@ git commit -m "feat(ai): bloqueio por política de credencial e override não he
 
 **Files:**
 - Modify: `internal/api/handlers/bot.go` (`CreateBotRequest` ~45–57, `UpdateBotRequest` ~60–76, `UpdateBotConfigRequest` ~79–96, mapeamento em `Create` ~193, `Update` ~280, `UpdateConfig` ~516)
+- Modify: `internal/api/handlers/bot_test.go` (helper `setupBotTest` ~191) e `internal/api/handlers/bot_custom_config_test.go` (helper `setupPreservingBotHandler` ~79)
 - Test: `internal/api/handlers/bot_provider_key_test.go` (create)
 
 **Depends on:** [8]
@@ -582,6 +595,10 @@ git commit -m "feat(ai): bloqueio por política de credencial e override não he
 - Produces (Tasks 20, 21 consomem via API): campos JSON `provider_api_key` e `clear_provider_api_key` nos três requests.
 
 - [ ] **Step 1: Escrever os testes falhando** (`bot_provider_key_test.go`; padrão `bot_custom_config_test.go`: `mockBotRepository` + `service.BotServiceImpl` real com factory que tem credencial de env configurada)
+
+  **Fixtures dos helpers compartilhados** (dono desta task, apontado pela Task 8): `setupBotTest` (`bot_test.go:191`) e `setupPreservingBotHandler` (`bot_custom_config_test.go:79`) constroem `service.NewAIProviderFactory()` sem credencial — adicionar `aiFactory.SetEnvCredentials(map[entity.AIProviderType]string{openai/anthropic/openrouter/opencode-go/opencode-zen: "test-key-fixture"})` nos dois helpers, senão `TestBotHandler_Update` (`bot_test.go:324`) e os testes de create/update de config que usam os helpers quebram com o 400 de política (correção atribuída aqui; ver Task 8 Step 1).
+
+  Testes novos:
 
   - `TestBotHandler_Create_ProviderAPIKeySaved`: POST `/bots` openai com `provider_api_key` → 2xx; resposta JSON tem `provider_api_key: "__redacted__"` e nunca o token claro.
   - `TestBotHandler_Create_ProviderAPIKeyOnCustom400`: custom + token → 400.
@@ -607,7 +624,7 @@ Expected: PASS (todos os testes de handlers, incluindo `bot_custom_models_test.g
 
 ```bash
 code-review-graph update
-git add internal/api/handlers/bot.go internal/api/handlers/bot_provider_key_test.go
+git add internal/api/handlers/bot.go internal/api/handlers/bot_provider_key_test.go internal/api/handlers/bot_test.go internal/api/handlers/bot_custom_config_test.go
 git commit -m "feat(ai): provider_api_key e clear_provider_api_key nos handlers de bot"
 ```
 
@@ -652,7 +669,7 @@ Expected: FAIL — handler indefinido.
 
 - [ ] **Step 3: Implementar `ai_provider_credentials.go`**
 
-`List`: itera `service.AIProviderRegistry()`; para custom devolve o status fixo (global_credential false, source none, configured false, has_stored_token false); para os demais lê `creds.GetGlobalCredential` + env do factory (expor leitura via método público do factory ou reconstruir com os mesmos dados do `ListProviders` — decisão: reutilizar `AIProviderFactory.ListProviders()` e mapear para o shape da decisão 7, evitando lógica duplicada). `SetToken`: valida provider conhecido + `GlobalCredential` + `strings.TrimSpace(token) != ""` → senão 400 (`RespondValidationError`); `creds.SetGlobalCredential(ctx, provider, token, actor.Email)`; `factory.InvalidateProvider(provider)`; `h.audit.Record(ctx, tenantID, CurrentActor(c), "ai_provider_credential.set", "ai_provider_credential", provider, map[string]interface{}{"provider": provider})`; responde `RespondSuccess` com o item de status do provider. `DeleteToken`: mesmas validações de provider; `creds.DeleteGlobalCredential` (idempotente); `factory.InvalidateProvider`; auditoria `ai_provider_credential.delete`; responde status atual (env visível quando houver).
+`List`: itera `service.AIProviderRegistry()`; para custom devolve o status fixo (global_credential false, source none, configured false, has_stored_token false); para os demais chama `factory.ProviderCredentialStatus(ctx, provider)` (Task 7) — resolve SOMENTE o estado da credencial (store + env), **sem construir providers**: o `ListProviders()` da factory constrói instâncias quando há credencial (catalog fetch best-effort de ~5s nos dedicados no cold start) e não pode ser arrastado para este endpoint. `SetToken`: valida provider conhecido + `GlobalCredential` + `strings.TrimSpace(token) != ""` → senão 400 (`RespondValidationError`); `creds.SetGlobalCredential(ctx, provider, token, actor.Email)`; `factory.InvalidateProvider(provider)`; `h.audit.Record(ctx, tenantID, CurrentActor(c), "ai_provider_credential.set", "ai_provider_credential", provider, map[string]interface{}{"provider": provider})`; responde `RespondSuccess` com o item de status do provider. `DeleteToken`: mesmas validações de provider; `creds.DeleteGlobalCredential` (idempotente); `factory.InvalidateProvider`; auditoria `ai_provider_credential.delete`; responde status atual (env visível quando houver).
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -680,7 +697,19 @@ git commit -m "feat(ai): endpoints de credenciais globais de provedores com audi
 
 **Interfaces:**
 - Consumes: `AIProviderFactory.ResolveCredential`/`ListModelsForValidation`/`ModelLister` (Task 7), `fetchCustomModels` (`internal/api/handlers/bot.go:797`), `service.ValidateProviderAPIKeyInput` (Task 8), `middleware.GrantedScopes`/`HasScope`/`ScopeBotsRead` (padrão de `bot.go:741-746`).
-- Produces (Task 15 registra a rota; Tasks 19–21 consomem): `AIHandler.ValidateProviderModels(c *gin.Context)`; `NewAIHandler` ganha `botService *service.BotServiceImpl` e `egressPolicy egress.Policy` (call site em `cmd/server/main.go:612` atualizado nesta task para manter o build verde). Body reusa o shape de `CustomModelsRequest` (`base_url`, `api_key`, `bot_id`, `tokenless` — mesmos campos da decisão 9).
+- Produces (Task 15 registra a rota; Tasks 19–21 consomem): `AIHandler.ValidateProviderModels(c *gin.Context)`; `NewAIHandler` ganha `botService *service.BotServiceImpl` e `egressPolicy egress.Policy` (call site em `cmd/server/main.go:612` atualizado nesta task para manter o build verde). **Struct própria do body** — não reutilizar `CustomModelsRequest`: o campo `BaseURL` dele tem `binding:"required"` (`bot.go:693`) e `base_url` é opcional no endpoint novo (só obrigatório para custom sem destino salvo). Nova struct em `ai.go`:
+
+```go
+// ValidateProviderModelsRequest is the body of POST /ai/providers/:provider/validate.
+// Same JSON fields as CustomModelsRequest (decision 9) but base_url is NOT
+// required: only custom uses it, and only when there is no stored destination.
+type ValidateProviderModelsRequest struct {
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	BotID     string `json:"bot_id"`
+	Tokenless bool   `json:"tokenless"`
+}
+```
 
 - [ ] **Step 1: Escrever os testes falhando** (`ai_validate_test.go`; factory real com builder fake registrando a credencial recebida e um `ModelLister` fake que conta chamadas; `botService` com `mockBotRepository`; store fake)
 
@@ -706,7 +735,7 @@ Expected: FAIL — `ValidateProviderModels` indefinido.
 
 - [ ] **Step 3: Implementar**
 
-Em `bot.go` (handlers): extrair de `CustomModels` a função `resolveCustomDiscoveryToken(ctx context.Context, botService *service.BotServiceImpl, tenantID string, req CustomModelsRequest) (baseURL, apiKey string, err error)` com a lógica atual (normalização da URL, gate `bots:read`, validação do `api_key` digitado, regra de mesmo destino/tokenless) — `CustomModels` passa a consumí-la, mensagens/códigos idênticos. Em `ai.go`: adicionar campos + parâmetros no `AIHandler`/`NewAIHandler` (atualizar `cmd/server/main.go:612`); `ValidateProviderModels`: provider do param → `LookupProviderMeta` (desconhecido → 400 `"unknown provider: <x>"`); exclusividades (`api_key`+`tokenless`, `tokenless` não-custom, `base_url` não-custom) → 400; `bot_id` → gate `bots:read` + `GetByTenantAndID`; custom → `resolveCustomDiscoveryToken` + `fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey)` mapeando `customModel`→`string`; demais → `service.ValidateProviderAPIKeyInput(req.APIKey)` quando digitado, `botToken` do bot quando `bot.Provider == provider` (indisponível → 400), depois `ResolveCredential` (required sem credencial → 400 **sem chamar upstream**) e `ListModelsForValidation(ctx, provider, credencial)`; erros → `RespondError` (já sanitizados por `upstreamerr`/`fetchCustomModels`); sucesso → `RespondSuccess(c, gin.H{"provider": provider, "models": models})`.
+Em `bot.go` (handlers): extrair de `CustomModels` a função `resolveCustomDiscoveryToken(ctx context.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, err error)` com a lógica atual (normalização da URL, gate `bots:read`, validação do `api_key` digitado, regra de mesmo destino/tokenless) — params separados (não o struct) para ser consumido tanto por `CustomModels` (`CustomModelsRequest`) quanto pelo validate (`ValidateProviderModelsRequest`); `CustomModels` passa a consumi-la com mensagens/códigos idênticos. Em `ai.go`: adicionar campos + parâmetros no `AIHandler`/`NewAIHandler` (atualizar `cmd/server/main.go:612`); `ValidateProviderModels`: bind de `ValidateProviderModelsRequest`; provider do param → `LookupProviderMeta` (desconhecido → 400 `"unknown provider: <x>"`); exclusividades (`api_key`+`tokenless`, `tokenless` não-custom, `base_url` não-custom) → 400; `bot_id` → gate `bots:read` + `GetByTenantAndID`; custom → `resolveCustomDiscoveryToken` + `fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey)` mapeando `customModel`→`string`; demais → `service.ValidateProviderAPIKeyInput(req.APIKey)` quando digitado, `botToken` do bot quando `bot.Provider == provider` (indisponível → 400), depois `ResolveCredential` (required sem credencial → 400 **sem chamar upstream**) e `ListModelsForValidation(ctx, provider, credencial)`; erros → `RespondError` (já sanitizados por `upstreamerr`/`fetchCustomModels`); sucesso → `RespondSuccess(c, gin.H{"provider": provider, "models": models})`.
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -813,7 +842,7 @@ Expected: FAIL — `ListModels` indefinido.
 
 - [ ] **Step 3: Implementar**
 
-OpenRouter: `GET {baseURL}/key` (Bearer + headers de atribuição já configurados no provider) → non-2xx = token rejeitado (erro sanitizado, sem corpo cru); depois `GET {baseURL}/models` público; parse `data[].id` com filtro de `KeyForms`/vazios/longos. Opencode: `GET {baseURL}/models` com Bearer + `User-Agent: linktor/1.0` (UA já usado no adapter); parse/filtro iguais. Timeout/leitura limitada como na Task 12.
+OpenRouter (E1 — reaproveitar `modelcatalog`, `internal/adapters/ai/modelcatalog/modelcatalog.go`): `GET {baseURL}/key` (Bearer + headers de atribuição já configurados no provider) → non-2xx = token rejeitado (erro sanitizado, sem corpo cru); depois o passo público `/models` via `modelcatalog.NewCatalog(modelsURL, "").Refresh(ctx)` + `ModelsWithoutKey(key)` (reusa parse `data[].id`, filtro de vazio/formas da chave e `FetchError` sanitizado — sem duplicar parse/filtro). Opencode: request direto `GET {baseURL}/models` com Bearer + `User-Agent: linktor/1.0` (UA já usado no adapter) — `modelcatalog` **não** é reutilizável aqui porque nunca envia credenciais e o gateway exige `Authorization` (decisão 10 da spec); parse `data[].id` com filtro de `KeyForms`/vazios/longos. Timeout/leitura limitada como na Task 12.
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -839,24 +868,26 @@ git commit -m "feat(ai): listagem de modelos nos adapters openrouter e opencode"
 **Depends on:** [7]
 
 **Interfaces:**
-- Consumes: `service.ModelLister` (Task 7); a Task 15 passa `APIKey: in.Credential` no `ollama.ProviderConfig`.
-- Produces: `ollama.ProviderConfig.APIKey string` (novo campo); `Authorization: Bearer <token>` nos requests do client **somente quando não vazio** (inference com token de bot/global — critério "token por bot funciona para todos os provedores, incluindo Ollama"); `func (p *ollama.Provider) ListModels(ctx context.Context) ([]string, error)`.
+- Consumes: `service.ModelLister` (Task 7); o `Client.ListModels` **já existente** (`internal/adapters/ai/ollama/client.go:222-249`: `GET {baseURL}/tags` parseando `TagsResponse.Models[].Name`); a Task 15 passa `APIKey: in.Credential` no `ollama.ProviderConfig`.
+- Produces: `ollama.ClientConfig.APIKey string` e `ollama.ProviderConfig.APIKey string` (campos novos); `Authorization: Bearer <token>` injetado pelo client **somente quando não vazio** nas requests (chat, embeddings, `/tags`) — inference com token de bot/global e token opcional (critério "token por bot funciona para todos os provedores, incluindo Ollama"); `func (p *ollama.Provider) ListModels(ctx context.Context) ([]string, error)` como wrapper de `Client.ListModels` (satisfaz `service.ModelLister`).
+- **Convenção de URL (achado do revisor):** `defaultBaseURL = "http://localhost:11434/api"` (`client.go:17`) — a base configurada **já inclui** `/api` no default; NUNCA concatenar `/api` de novo (produziria `/api/api/tags` → 404). A listagem é `GET {baseURL}/tags` (ou seja, `.../api/tags` na configuração default), como o client já faz.
 
-- [ ] **Step 1: Escrever os testes falhando** (httptest; padrão dos arquivos existentes)
+- [ ] **Step 1: Escrever os testes falhando** (httptest com `BaseURL` = `srv.URL` — o client acrescenta `/tags`/`/chat` ao path; padrão dos arquivos existentes, lembrando que `NewClient` dispara `checkAvailability` em goroutine, best-effort)
 
-  - `TestOllamaClient_AuthorizationSentWhenKeySet` / `TestOllamaClient_NoAuthHeaderWithoutToken`: chat/completions envia `Authorization: Bearer` só com key; sem key **nenhum** header (não enviar `Bearer ` vazio).
-  - `TestOllamaProvider_ListModels_TagsShape`: GET path `/api/tags`; payload `{"models":[{"name":"llama3.1:8b"},{"name":""}]}` → `["llama3.1:8b"]`; com token → header Bearer presente.
+  - `TestOllamaClient_AuthorizationSentWhenKeySet` / `TestOllamaClient_NoAuthHeaderWithoutToken`: requests do client (`/chat`, `/tags`) enviam `Authorization: Bearer` só com key; sem key **nenhum** header (não enviar `Bearer ` vazio).
+  - `TestOllamaProvider_ListModels_TagsShape`: `Provider.ListModels` → request no path `/tags` (não `/api/tags` duplicado); payload `{"models":[{"name":"llama3.1:8b"},{"name":""}]}` → `["llama3.1:8b"]` (nomes vazios descartados); com token → header Bearer presente.
+  - `TestOllamaProvider_ListModels_FiltersKeyForms`: nome contendo a chave (formas) descartado via `upstreamerr.NewKeyForms`.
   - `TestOllamaProvider_ListModels_NoAuthHeaderWithoutToken`: sem token → request sem `Authorization`.
   - `TestOllamaProvider_ListModels_ErrorOnUnreachable`: servidor parado/5xx → erro de validação genérico (não "token rejeitado" — decisão 10 da spec), sem token no texto.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
 Run: `go test ./internal/adapters/ai/ollama/ -count=1`
-Expected: FAIL — `APIKey`/`ListModels` inexistentes.
+Expected: FAIL — `APIKey`/`Provider.ListModels` inexistentes.
 
 - [ ] **Step 3: Implementar**
 
-`ollama.ProviderConfig`/`ClientConfig` ganham `APIKey string`; o client guarda a key efetiva e injeta `Authorization: Bearer` apenas quando não vazia em todas as requests. `ListModels`: `GET {BaseURL}/api/tags`, Bearer condicional, parse `models[].name` (descartar vazios; filtrar `KeyForms` quando houver token). Inference existente inalterada além do header condicional.
+`ollama.ClientConfig`/`ProviderConfig` ganham `APIKey string` (normalizado com `egress.NormalizeAPIKey`, mesmo padrão dos adapters dedicados); o client guarda a key efetiva e injeta `Authorization: Bearer` apenas quando não vazia em todas as requests existentes (Chat/CreateEmbedding/ListModels). `Provider.ListModels` (o `ModelLister`) embrulha `Client.ListModels` existente — sem novo HTTP: mapeia `[]ModelInfo`→`[]string`, descarta nomes vazios e filtra `KeyForms` quando houver token. Nenhum path novo: a listagem continua `GET {baseURL}/tags` (default `http://localhost:11434/api` + `/tags`). Inference existente inalterada além do header condicional.
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -953,6 +984,11 @@ export interface AIProviderValidateResponse { provider: AIProvider; models: stri
 ```
 
 `BotConfig` += `provider_api_key?: string`; `CreateBotInput` += `provider_api_key?: string`; `UpdateBotInput` += `provider_api_key?: string` + `clear_provider_api_key?: boolean`.
+
+- [ ] **Step 0: Instalar dependências do admin (pré-requisito do type-check)**
+
+Run (raiz do repo): `npm ci --prefix web/admin --no-audit --no-fund`
+Expected: exit 0; `web/admin/node_modules/typescript/bin/tsc` existe. `git status --short -- web/admin/package-lock.json` não imprime nada (lockfile intacto).
 
 - [ ] **Step 1: Adicionar os tipos em `types/index.ts`** (acrescentivo — não quebra código existente).
 
