@@ -44,6 +44,9 @@ const (
 	// Timeout errors
 	ErrCodeTimeout ErrorCode = "TIMEOUT"
 
+	// Payload acima do limite aceito pelo canal/upload.
+	ErrCodePayloadTooLarge ErrorCode = "PAYLOAD_TOO_LARGE"
+
 	// Recurso que o tipo de canal não oferece (ex.: foto do contato num canal
 	// que não é WhatsApp em device).
 	ErrCodeNotImplemented ErrorCode = "NOT_IMPLEMENTED"
@@ -130,6 +133,8 @@ func codeToStatus(code ErrorCode) int {
 		return http.StatusNotImplemented
 	case ErrCodeBadGateway:
 		return http.StatusBadGateway
+	case ErrCodePayloadTooLarge:
+		return http.StatusRequestEntityTooLarge
 	default:
 		return http.StatusInternalServerError
 	}
