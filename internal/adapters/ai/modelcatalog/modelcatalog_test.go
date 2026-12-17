@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -185,6 +186,54 @@ func TestCatalog_Models_ConcurrentRetrySingleFetch(t *testing.T) {
 
 	assert.Equal(t, []string{"a"}, c.Models())
 	assert.EqualValues(t, 2, atomic.LoadInt32(&hits))
+}
+
+func TestCatalog_Refresh_RejectsOversizedBody(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if atomic.AddInt32(&calls, 1) == 1 {
+			io.WriteString(w, `{"data":[{"id":"a"}]}`)
+			return
+		}
+		io.WriteString(w, `{"data":[{"id":"`+strings.Repeat("x", maxCatalogBytes)+`"}]}`)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL, "")
+	require.NoError(t, c.Refresh(context.Background()))
+	require.Equal(t, []string{"a"}, c.Models())
+
+	require.Error(t, c.Refresh(context.Background()))
+	assert.Equal(t, []string{"a"}, c.Models(), "failed refresh must leave the cache unchanged")
+
+	fresh := NewCatalog(srv.URL, "")
+	require.Error(t, fresh.Refresh(context.Background()))
+	assert.Empty(t, fresh.Models())
+}
+
+func TestCatalog_Refresh_RejectsTrailingGarbage(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if atomic.AddInt32(&calls, 1) == 1 {
+			io.WriteString(w, `{"data":[{"id":"a"}]}`)
+			return
+		}
+		io.WriteString(w, `{"data":[{"id":"b"}]} {"data":[{"id":"c"}]}`)
+	}))
+	defer srv.Close()
+
+	c := NewCatalog(srv.URL, "")
+	require.NoError(t, c.Refresh(context.Background()))
+	require.Equal(t, []string{"a"}, c.Models())
+
+	require.Error(t, c.Refresh(context.Background()))
+	assert.Equal(t, []string{"a"}, c.Models(), "failed refresh must leave the cache unchanged")
+
+	fresh := NewCatalog(srv.URL, "")
+	require.Error(t, fresh.Refresh(context.Background()))
+	assert.Empty(t, fresh.Models())
 }
 
 func TestCatalog_Refresh_SendsUserAgentWithoutAuth(t *testing.T) {

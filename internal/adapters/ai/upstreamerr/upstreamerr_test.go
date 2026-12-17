@@ -1,6 +1,7 @@
 package upstreamerr
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUpstreamError_New_RedactsAPIKey(t *testing.T) {
@@ -71,4 +73,60 @@ func TestUpstreamError_Wrap_Truncates(t *testing.T) {
 	e := Wrap(errors.New(strings.Repeat("x", 1000)), "")
 
 	assert.Equal(t, 512, utf8.RuneCountInString(e.Body))
+}
+
+func TestUpstreamError_Wrap_PreservesCause(t *testing.T) {
+	cause := errors.New("connection reset by peer")
+	e := Wrap(cause, "sk-or-secret")
+
+	assert.ErrorIs(t, e, cause)
+	assert.NotContains(t, e.Error(), "sk-or-secret")
+}
+
+func TestUpstreamError_New_RedactsJSONEscapedKey(t *testing.T) {
+	key := `sk-"<secret>"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+
+	e := New(401, `{"detail":"bad key `+escaped+`"}`, key)
+
+	diag := e.SanitizedUpstreamDiagnostic()
+	assert.Contains(t, diag, "[redacted]")
+	assert.NotContains(t, diag, escaped)
+	assert.NotContains(t, diag, key)
+}
+
+func TestUpstreamError_New_TrimsTruncatedKeySuffix(t *testing.T) {
+	const key = "sk-oc-midsecret"
+
+	t.Run("raw key cut mid-way", func(t *testing.T) {
+		e := New(403, "quota exceeded for key "+key[:len(key)-3], key)
+
+		assert.Equal(t, "quota exceeded for key ", e.Body)
+		assert.NotContains(t, e.Body, key[:len(key)-3])
+	})
+
+	t.Run("JSON-escaped key cut mid-way", func(t *testing.T) {
+		key := `sk-"secret"`
+		encoded, err := json.Marshal(key)
+		require.NoError(t, err)
+		escapedKey := string(encoded[1 : len(encoded)-1])
+		partial := escapedKey[:len(escapedKey)-4]
+		e := New(403, `{"error":"bad `+partial, key)
+
+		assert.NotContains(t, e.Body, partial)
+	})
+}
+
+func TestUpstreamError_ContainsKey(t *testing.T) {
+	key := `sk-"<secret>"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+
+	assert.True(t, ContainsKey("bad key "+key, key))
+	assert.True(t, ContainsKey("bad key "+escaped, key))
+	assert.False(t, ContainsKey("no credential here", key))
+	assert.False(t, ContainsKey("sk-\"<secret>", ""))
 }

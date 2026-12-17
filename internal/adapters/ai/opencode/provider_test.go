@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,6 +294,57 @@ func TestOpencodeProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
 			assert.Equal(t, 8, resp.CompTokens)
 			assert.Equal(t, "stop", resp.FinishReason)
 		})
+	}
+}
+
+func TestOpencodeProvider_Complete_RejectsKeyEcho(t *testing.T) {
+	const effectiveKey = "sk-oc-secret"
+	tests := []struct {
+		name  string
+		build func(baseURL string) *Provider
+	}{
+		{
+			name: "Go",
+			build: func(baseURL string) *Provider {
+				return NewGoProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: baseURL})
+			},
+		},
+		{
+			name: "Zen",
+			build: func(baseURL string) *Provider {
+				return NewZenProvider(&ProviderConfig{APIKey: effectiveKey + " \t ", baseURL: baseURL})
+			},
+		},
+	}
+	echoFields := []string{"content", "model"}
+	for _, tt := range tests {
+		for _, field := range echoFields {
+			t.Run(tt.name+"/"+field, func(t *testing.T) {
+				srv := newOpencodeServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+					content, model := "pong", "modelo"
+					if field == "content" {
+						content = key
+					} else {
+						model = key
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(chatCompletionJSONWithModel(content, model))
+				})
+
+				p := tt.build(srv.URL)
+				resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+					Messages: []service.Message{{Role: "user", Content: "Hi"}},
+				})
+
+				require.Error(t, err)
+				assert.Nil(t, resp)
+				assert.NotContains(t, err.Error(), effectiveKey)
+				var diag interface{ SanitizedUpstreamDiagnostic() string }
+				require.ErrorAs(t, err, &diag)
+				assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), effectiveKey)
+			})
+		}
 	}
 }
 

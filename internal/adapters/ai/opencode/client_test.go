@@ -2,12 +2,14 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -227,6 +229,146 @@ func TestClient_Chat_OversizedBodyLimitsReadAndRedacts(t *testing.T) {
 	assert.Contains(t, ue.Body, "[redacted]")
 	assert.NotContains(t, ue.Body, key)
 	assert.Equal(t, upstreamerr.MaxDiagnosticRunes, utf8.RuneCountInString(ue.Body))
+}
+
+func TestClient_Chat_BlocksCrossOriginRedirect(t *testing.T) {
+	const key = "sk-oc-secret"
+	var targetHits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		_, _ = w.Write([]byte(okChatBody))
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	c := newClient(origin.URL, key, 0)
+	_, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.Error(t, err)
+	assert.Zero(t, atomic.LoadInt32(&targetHits), "redirect target must not receive the request")
+	assert.NotContains(t, err.Error(), key)
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.ErrorAs(t, err, &diag)
+	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "redirect outside the original origin")
+	assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), key)
+}
+
+func TestClient_Chat_AllowsSameOriginRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+			return
+		}
+		_, _ = w.Write([]byte(okChatBody))
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, "sk-oc-test", 0)
+	resp, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	assert.Equal(t, "pong", resp.Choices[0].Message.Content)
+}
+
+func TestClient_Chat_InvalidLocationRedactsKey(t *testing.T) {
+	const key = "sk-oc-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://%zz/"+key)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, key, 0)
+	_, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), key)
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.ErrorAs(t, err, &diag)
+	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "[redacted]")
+	assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), key)
+}
+
+func TestClient_Chat_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
+	const key = "sk-oc-midsecret"
+	partial := "quota exceeded for key " + key[:len(key)-3]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "256")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(partial))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		hj := w.(http.Hijacker)
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, key, 0)
+	_, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.Error(t, err)
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.ErrorAs(t, err, &diag)
+	got := diag.SanitizedUpstreamDiagnostic()
+	assert.Contains(t, got, "quota exceeded for key")
+	assert.NotContains(t, got, key[:len(key)-3])
+}
+
+func TestClient_Chat_ParsedEnvelopeRedactsDecodedKey(t *testing.T) {
+	const key = `sk-"esc"`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		payload, err := json.Marshal(map[string]any{
+			"error": map[string]any{"type": "AuthError", "message": "bad key " + key},
+		})
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, key, 0)
+	_, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), key)
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.ErrorAs(t, err, &diag)
+	got := diag.SanitizedUpstreamDiagnostic()
+	assert.Contains(t, got, "AuthError")
+	assert.Contains(t, got, "[redacted]")
+	assert.NotContains(t, got, key)
+}
+
+func TestClient_Chat_FallbackRedactsJSONEscapedKey(t *testing.T) {
+	const key = `sk-"esc"`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"detail":"bad key sk-\"esc\""}`))
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL, key, 0)
+	_, err := c.chat(context.Background(), newChatRequest(), "")
+
+	require.Error(t, err)
+	var diag interface{ SanitizedUpstreamDiagnostic() string }
+	require.ErrorAs(t, err, &diag)
+	got := diag.SanitizedUpstreamDiagnostic()
+	assert.Contains(t, got, "[redacted]")
+	assert.NotContains(t, got, `sk-\"esc\"`)
+	assert.NotContains(t, got, key)
 }
 
 func TestClient_TimeoutDefaultAndConfigurable(t *testing.T) {

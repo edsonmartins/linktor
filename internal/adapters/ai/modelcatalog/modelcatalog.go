@@ -8,10 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 )
+
+// maxCatalogBytes caps how much of a /models response is read into memory.
+const maxCatalogBytes = 1 << 20 // 1 MiB
 
 // Catalog caches the model ids exposed by a gateway's public /models endpoint.
 type Catalog struct {
@@ -105,12 +109,19 @@ func (c *Catalog) fetch(ctx context.Context) ([]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("modelcatalog: GET %s: unexpected status %d", c.modelsURL, resp.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("modelcatalog: read GET %s: %w", c.modelsURL, err)
+	}
+	if len(body) > maxCatalogBytes {
+		return nil, fmt.Errorf("modelcatalog: GET %s: response exceeds %d bytes", c.modelsURL, maxCatalogBytes)
+	}
 	var payload struct {
 		Data []struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("modelcatalog: decode GET %s: %w", c.modelsURL, err)
 	}
 	models := make([]string, 0, len(payload.Data))

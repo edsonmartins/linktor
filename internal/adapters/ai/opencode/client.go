@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
@@ -36,10 +37,31 @@ func newClient(baseURL, apiKey string, timeout time.Duration) *client {
 		timeout = defaultTimeout
 	}
 	return &client{
-		httpClient: &http.Client{Timeout: timeout},
+		httpClient: &http.Client{Timeout: timeout, CheckRedirect: sameOriginRedirect},
 		baseURL:    baseURL,
 		apiKey:     egress.NormalizeAPIKey(apiKey),
 	}
+}
+
+// sameOriginRedirect confines redirects to the original origin (same scheme
+// and host) so the Authorization header is never replayed to another host or
+// downgraded to HTTP.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("too many redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	original := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, original.Scheme) ||
+		!strings.EqualFold(req.URL.Host, original.Host) {
+		return fmt.Errorf("redirect outside the original origin")
+	}
+	if req.URL.User != nil {
+		return fmt.Errorf("redirect URL must not include credentials")
+	}
+	return nil
 }
 
 // chatMessage is one message of a chat completion exchange.
@@ -108,7 +130,9 @@ func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		// Transport errors (including an invalid redirect Location) can embed
+		// upstream text; sanitize before it reaches logs or EscalateReason.
+		return nil, upstreamerr.Wrap(fmt.Errorf("execute request: %w", err), c.apiKey)
 	}
 	defer resp.Body.Close()
 

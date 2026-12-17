@@ -53,6 +53,10 @@ type ClientConfig struct {
 	// and keeps partial bytes on read errors. A non-positive value preserves
 	// legacy reads. It does not affect successful or custom responses.
 	ErrorBodyReadLimit int64
+	// RestrictRedirects, when true, refuses redirects that leave the original
+	// origin (same scheme and host) instead of the legacy default policy. A
+	// false value preserves the legacy redirect behavior.
+	RestrictRedirects bool
 }
 
 // NewClient creates a new OpenAI client
@@ -72,6 +76,9 @@ func NewClient(config *ClientConfig) *Client {
 	}
 
 	httpClient := &http.Client{Timeout: timeout}
+	if config.RestrictRedirects {
+		httpClient.CheckRedirect = sameOriginRedirect
+	}
 	apiKey := config.APIKey
 	if config.CustomEndpoint {
 		// net/http trims trailing spaces/tabs from header values; use the same
@@ -136,6 +143,52 @@ type Choice struct {
 	Index        int         `json:"index"`
 	Message      ChatMessage `json:"message"`
 	FinishReason string      `json:"finish_reason"`
+	// Error carries an in-band error some gateways (OpenRouter) report inside
+	// a choice of an HTTP 200 response.
+	Error *ChoiceError `json:"error,omitempty"`
+}
+
+// ChoiceError is an in-band error object inside a chat choice.
+type ChoiceError struct {
+	Code    interface{} `json:"code"`
+	Message string      `json:"message"`
+}
+
+// UnmarshalJSON accepts either an error object or a plain error string.
+func (e *ChoiceError) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		e.Message = text
+		return nil
+	}
+	type alias ChoiceError
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = ChoiceError(decoded)
+	return nil
+}
+
+// sameOriginRedirect confines redirects to the original origin (same scheme
+// and host) so credentials are never replayed to another host or downgraded
+// to HTTP.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("too many redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	original := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, original.Scheme) ||
+		!strings.EqualFold(req.URL.Host, original.Host) {
+		return fmt.Errorf("redirect outside the original origin")
+	}
+	if req.URL.User != nil {
+		return fmt.Errorf("redirect URL must not include credentials")
+	}
+	return nil
 }
 
 // Usage represents token usage

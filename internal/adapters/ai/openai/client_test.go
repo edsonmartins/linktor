@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -542,6 +543,78 @@ func TestClient_NonOK_OversizedBody(t *testing.T) {
 // TestClient_OK_InterruptedBodyStillReturnsReadError pins that the opt-in
 // does not change the success path: a truncated 200 body still fails with
 // the legacy read error even with a positive limit.
+func TestClient_RestrictRedirects_CrossOrigin(t *testing.T) {
+	tests := []struct {
+		name       string
+		restricted bool
+		wantErr    bool
+		wantHits   int32
+	}{
+		{name: "legacy default follows redirect", restricted: false, wantErr: false, wantHits: 1},
+		{name: "opt-in blocks redirect", restricted: true, wantErr: true, wantHits: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var targetHits int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&targetHits, 1)
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(ChatCompletionResponse{
+					ID:      "chatcmpl-target",
+					Object:  "chat.completion",
+					Model:   "gpt-4",
+					Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+				})
+			}))
+			defer target.Close()
+
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/chat/completions", http.StatusTemporaryRedirect)
+			}))
+			defer origin.Close()
+
+			client := NewClient(&ClientConfig{
+				APIKey:            "sk-test",
+				BaseURL:           origin.URL,
+				RestrictRedirects: tt.restricted,
+			})
+			err := callChatCompletion(client)
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "redirect outside the original origin")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantHits, atomic.LoadInt32(&targetHits))
+		})
+	}
+}
+
+func TestClient_RestrictRedirects_AllowsSameOrigin(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID:      "chatcmpl-redirected",
+			Object:  "chat.completion",
+			Model:   "gpt-4",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:            "sk-test",
+		BaseURL:           server.URL,
+		RestrictRedirects: true,
+	})
+	require.NoError(t, callChatCompletion(client))
+}
+
 func TestClient_OK_InterruptedBodyStillReturnsReadError(t *testing.T) {
 	tests := []struct {
 		name string
