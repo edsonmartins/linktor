@@ -10,6 +10,7 @@ import (
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func setupMessageTest() *MessageService {
@@ -225,4 +226,113 @@ func TestMessageService_SendReaction_SkipsDeliveryWithoutExternalID(t *testing.T
 
 	assert.NoError(t, svc.SendReaction(context.Background(), "conv1", "msg1", "👍", "user1"))
 	assert.Empty(t, producer.OutboundMessages)
+}
+
+func TestMessageService_Send_RejectsUnsupportedAttachment(t *testing.T) {
+	msgRepo := testutil.NewMockMessageRepository()
+	convRepo := testutil.NewMockConversationRepository()
+	channelRepo := testutil.NewMockChannelRepository()
+	contactRepo := testutil.NewMockContactRepository()
+	producer := testutil.NewMockProducer()
+	contactRepo.Contacts["contact1"] = &entity.Contact{ID: "contact1", TenantID: "tenant1", Phone: "5511999999999"}
+	channelRepo.Channels["channel1"] = &entity.Channel{ID: "channel1", TenantID: "tenant1", Type: entity.ChannelTypeWhatsAppOfficial}
+	convRepo.Conversations["conv1"] = &entity.Conversation{
+		ID: "conv1", TenantID: "tenant1", ContactID: "contact1", ChannelID: "channel1",
+		Status: entity.ConversationStatusOpen,
+	}
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+
+	_, err := svc.Send(context.Background(), &SendMessageInput{
+		ConversationID: "conv1",
+		SenderType:     "user",
+		SenderID:       "user1",
+		ContentType:    "image",
+		Attachments: []MessageAttachmentInput{
+			{URL: "https://cdn/foto.gif", Type: "image", Filename: "foto.gif", MimeType: "image/gif", SizeBytes: 1024},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "image/gif")
+	assert.Contains(t, err.Error(), "WhatsApp Official")
+	assert.Empty(t, msgRepo.Messages)
+	assert.Empty(t, producer.OutboundMessages)
+
+	channelRepo.Channels["channel1"].Type = entity.ChannelType("whatsapp_remote")
+	_, err = svc.Send(t.Context(), &SendMessageInput{
+		ConversationID: "conv1", SenderType: "user", SenderID: "user1", ContentType: "image",
+		Attachments: []MessageAttachmentInput{
+			{Type: "image", URL: "https://cdn/big.png", Filename: "big.png", MimeType: "image/png", SizeBytes: 65 << 20},
+		},
+	})
+	require.ErrorContains(t, err, "64 MB")
+	require.ErrorContains(t, err, "WhatsApp Bridge")
+	assert.Empty(t, msgRepo.Messages)
+	assert.Empty(t, producer.OutboundMessages)
+}
+
+func TestMessageService_Send_SetsAttachmentPositionsAndOutboundIDs(t *testing.T) {
+	msgRepo := testutil.NewMockMessageRepository()
+	convRepo := testutil.NewMockConversationRepository()
+	channelRepo := testutil.NewMockChannelRepository()
+	contactRepo := testutil.NewMockContactRepository()
+	producer := testutil.NewMockProducer()
+	contactRepo.Contacts["contact1"] = &entity.Contact{ID: "contact1", TenantID: "tenant1", Phone: "5511999999999"}
+	channelRepo.Channels["channel1"] = &entity.Channel{ID: "channel1", TenantID: "tenant1", Type: entity.ChannelTypeWhatsApp}
+	convRepo.Conversations["conv1"] = &entity.Conversation{
+		ID: "conv1", TenantID: "tenant1", ContactID: "contact1", ChannelID: "channel1",
+		Status: entity.ConversationStatusOpen,
+	}
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+
+	msg, err := svc.Send(context.Background(), &SendMessageInput{
+		ConversationID: "conv1",
+		SenderType:     "user",
+		SenderID:       "user1",
+		ContentType:    "image",
+		Content:        "duas fotos",
+		Attachments: []MessageAttachmentInput{
+			{URL: "https://cdn/1.png", Type: "image", Filename: "1.png", MimeType: "image/png", SizeBytes: 10},
+			{URL: "https://cdn/2.png", Type: "image", Filename: "2.png", MimeType: "image/png", SizeBytes: 10},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, msg.Attachments, 2)
+	assert.Equal(t, 0, msg.Attachments[0].Position)
+	assert.Equal(t, 1, msg.Attachments[1].Position)
+	require.Len(t, msgRepo.Attachments[msg.ID], 2)
+
+	require.Len(t, producer.OutboundMessages, 1)
+	out := producer.OutboundMessages[0]
+	require.Len(t, out.Attachments, 2)
+	assert.Equal(t, msg.Attachments[0].ID, out.Attachments[0].ID)
+	assert.Equal(t, msg.Attachments[1].ID, out.Attachments[1].ID)
+}
+
+func TestMessageService_SendDirect_RejectsAttachmentBeforePersisting(t *testing.T) {
+	msgRepo := testutil.NewMockMessageRepository()
+	convRepo := testutil.NewMockConversationRepository()
+	channelRepo := testutil.NewMockChannelRepository()
+	contactRepo := testutil.NewMockContactRepository()
+	producer := testutil.NewMockProducer()
+	channelRepo.Channels["channel1"] = &entity.Channel{
+		ID: "channel1", TenantID: "tenant1", Type: entity.ChannelType("whatsapp_remote"),
+		Enabled: true, ConnectionStatus: entity.ConnectionStatusConnected,
+	}
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+
+	_, err := svc.SendDirect(context.Background(), &DirectSendInput{
+		TenantID:    "tenant1",
+		ChannelID:   "channel1",
+		To:          "+5511999999999",
+		ContentType: "image",
+		Attachments: []MessageAttachmentInput{
+			{URL: "https://cdn/grande.png", Type: "image", Filename: "grande.png", MimeType: "image/png", SizeBytes: 65 << 20},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "grande.png")
+	assert.Contains(t, err.Error(), "64 MB")
+	assert.Empty(t, msgRepo.Messages)
+	assert.Empty(t, producer.OutboundMessages)
+	assert.Empty(t, contactRepo.Contacts)
 }
