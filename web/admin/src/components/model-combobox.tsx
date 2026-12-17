@@ -136,6 +136,7 @@ export function ModelCombobox({
               onChange={(e) => handleQueryChange(e.target.value)}
               onKeyDown={handleFilterKeyDown}
               role="combobox"
+              aria-label={placeholder}
               aria-expanded={open}
               aria-controls={listboxId}
               aria-autocomplete="list"
