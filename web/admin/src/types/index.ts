@@ -647,7 +647,7 @@ export interface FlowTestResult {
 
 // Bot
 export type BotType = 'customer_service' | 'sales' | 'faq' | 'custom'
-export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom'
+export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom' | 'openrouter' | 'opencode-go' | 'opencode-zen'
 export type EscalationRuleType = 'low_confidence' | 'sentiment' | 'keyword' | 'intent' | 'user_request'
 
 export type BotStatus = 'active' | 'inactive' | 'training'
