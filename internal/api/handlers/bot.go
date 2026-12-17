@@ -54,6 +54,11 @@ type CreateBotRequest struct {
 	// Custom provider (provider == "custom")
 	CustomBaseURL string `json:"custom_base_url"`
 	CustomAPIKey  string `json:"custom_api_key"`
+
+	// ProviderAPIKey is the optional per-bot credential override for the
+	// bot's provider. Not accepted for custom, which authenticates with
+	// custom_api_key.
+	ProviderAPIKey string `json:"provider_api_key"`
 }
 
 // UpdateBotRequest represents an update bot request
@@ -73,6 +78,11 @@ type UpdateBotRequest struct {
 	CustomAPIKey *string `json:"custom_api_key"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
+
+	// ProviderAPIKey: empty or "__redacted__" preserves the stored override.
+	ProviderAPIKey *string `json:"provider_api_key"`
+	// ClearProviderAPIKey explicitly removes the stored override.
+	ClearProviderAPIKey bool `json:"clear_provider_api_key"`
 }
 
 // UpdateBotConfigRequest represents an update bot config request
@@ -93,6 +103,11 @@ type UpdateBotConfigRequest struct {
 	CustomAPIKey *string `json:"custom_api_key"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
+
+	// ProviderAPIKey: empty or "__redacted__" preserves the stored override.
+	ProviderAPIKey *string `json:"provider_api_key"`
+	// ClearProviderAPIKey explicitly removes the stored override.
+	ClearProviderAPIKey bool `json:"clear_provider_api_key"`
 }
 
 // AssignChannelRequest represents a channel assignment request
@@ -197,16 +212,17 @@ func (h *BotHandler) Create(c *gin.Context) {
 	}
 
 	input := &service.CreateBotInput{
-		TenantID:      tenantID,
-		Name:          req.Name,
-		Type:          entity.BotType(req.Type),
-		Provider:      entity.AIProviderType(req.Provider),
-		Model:         req.Model,
-		SystemPrompt:  req.SystemPrompt,
-		Temperature:   req.Temperature,
-		MaxTokens:     req.MaxTokens,
-		CustomBaseURL: req.CustomBaseURL,
-		CustomAPIKey:  req.CustomAPIKey,
+		TenantID:       tenantID,
+		Name:           req.Name,
+		Type:           entity.BotType(req.Type),
+		Provider:       entity.AIProviderType(req.Provider),
+		Model:          req.Model,
+		SystemPrompt:   req.SystemPrompt,
+		Temperature:    req.Temperature,
+		MaxTokens:      req.MaxTokens,
+		CustomBaseURL:  req.CustomBaseURL,
+		CustomAPIKey:   req.CustomAPIKey,
+		ProviderAPIKey: req.ProviderAPIKey,
 	}
 
 	bot, err := h.botService.Create(c.Request.Context(), input)
@@ -294,6 +310,9 @@ func (h *BotHandler) Update(c *gin.Context) {
 		CustomBaseURL:   req.CustomBaseURL,
 		CustomAPIKey:    req.CustomAPIKey,
 		Tokenless:       req.Tokenless,
+
+		ProviderAPIKey:      req.ProviderAPIKey,
+		ClearProviderAPIKey: req.ClearProviderAPIKey,
 	}
 	if req.Provider != nil {
 		provider := entity.AIProviderType(*req.Provider)
@@ -533,6 +552,11 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	// is applied below.
 	config.CustomAPIKey = ""
 	config.ClearCustomAPIKey = false
+	// Same rule for the per-bot provider override: the decrypted stored value
+	// must never reach the write — absent/empty/redacted keeps it atomically
+	// in the repository; a new value or an explicit clear is applied below.
+	config.ProviderAPIKey = ""
+	config.ClearProviderAPIKey = false
 	// Carry the loaded URL so the service/repository can reject the write when
 	// the destination rotated before it (a tokenless clear must not hit a new
 	// endpoint). The service and repository enforce this atomically.
@@ -583,6 +607,14 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	}
 	if req.Tokenless {
 		config.ClearCustomAPIKey = true
+	}
+	// Empty or redacted value preserves the stored override (the repository
+	// keeps it atomically); only a real value replaces it.
+	if req.ProviderAPIKey != nil && *req.ProviderAPIKey != "" && *req.ProviderAPIKey != entity.RedactedSecret {
+		config.ProviderAPIKey = *req.ProviderAPIKey
+	}
+	if req.ClearProviderAPIKey {
+		config.ClearProviderAPIKey = true
 	}
 
 	if err := h.botService.UpdateConfigForTenant(c.Request.Context(), tenantID, id, config, model); err != nil {
