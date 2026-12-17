@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -306,4 +308,113 @@ func TestProvider_Embed_Error(t *testing.T) {
 	assert.Nil(t, resp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Ollama embedding failed")
+}
+
+func TestOllamaProvider_ListModels_TagsShape(t *testing.T) {
+	rr := &recordedRequests{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rr.record(r)
+		if r.URL.Path == "/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"models":[{"name":"llama3.1:8b"},{"name":""}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{BaseURL: server.URL, APIKey: "test-key"})
+	time.Sleep(100 * time.Millisecond)
+
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"llama3.1:8b"}, models)
+
+	requests := rr.snapshot()
+	require.NotEmpty(t, requests)
+	for _, req := range requests {
+		assert.Equal(t, "/tags", req.path) // base URL already carries /api; never /api/tags
+		assert.Equal(t, []string{"Bearer test-key"}, req.auth, "path %s", req.path)
+	}
+}
+
+func TestOllamaProvider_ListModels_FiltersKeyForms(t *testing.T) {
+	key := "sk-ollama/secret"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"models":[{"name":"llama3.1:8b"},{"name":"` + key + `"},{"name":"leak-` + url.PathEscape(key) + `"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{BaseURL: server.URL, APIKey: key})
+	time.Sleep(100 * time.Millisecond)
+
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"llama3.1:8b"}, models)
+}
+
+func TestOllamaProvider_ListModels_NoAuthHeaderWithoutToken(t *testing.T) {
+	rr := &recordedRequests{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rr.record(r)
+		if r.URL.Path == "/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(TagsResponse{Models: []ModelInfo{{Name: "llama3.1:8b"}}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{BaseURL: server.URL})
+	time.Sleep(100 * time.Millisecond)
+
+	models, err := p.ListModels(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"llama3.1:8b"}, models)
+
+	requests := rr.snapshot()
+	require.NotEmpty(t, requests)
+	for _, req := range requests {
+		assert.Empty(t, req.auth, "path %s must not carry an Authorization header", req.path)
+	}
+}
+
+func TestOllamaProvider_ListModels_ErrorOnUnreachable(t *testing.T) {
+	key := "sk-secret-key"
+
+	t.Run("server stopped", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(TagsResponse{})
+		}))
+		baseURL := server.URL
+		server.Close()
+
+		p := NewProvider(&ProviderConfig{BaseURL: baseURL, APIKey: key})
+		_, err := p.ListModels(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), key)
+		assert.NotContains(t, strings.ToLower(err.Error()), "rejected")
+	})
+
+	t.Run("5xx echoing the token", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":"invalid token ` + key + `"}`))
+		}))
+		defer server.Close()
+
+		p := NewProvider(&ProviderConfig{BaseURL: server.URL, APIKey: key})
+		_, err := p.ListModels(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), key)
+		assert.NotContains(t, err.Error(), "invalid token") // upstream free text withheld
+		assert.Contains(t, err.Error(), "API error (500)")
+	})
 }

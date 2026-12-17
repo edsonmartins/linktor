@@ -5,12 +5,39 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// recordedRequest is one request observed by a test server.
+type recordedRequest struct {
+	path string
+	auth []string // Authorization header values; empty when absent
+}
+
+// recordedRequests collects what a test server observed. NewClient fires a
+// background availability check, so assertions run over every recorded
+// request.
+type recordedRequests struct {
+	mu   sync.Mutex
+	list []recordedRequest
+}
+
+func (rr *recordedRequests) record(r *http.Request) {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	rr.list = append(rr.list, recordedRequest{path: r.URL.Path, auth: r.Header.Values("Authorization")})
+}
+
+func (rr *recordedRequests) snapshot() []recordedRequest {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	return append([]recordedRequest(nil), rr.list...)
+}
 
 func TestNewClient(t *testing.T) {
 	// Use a server that won't respond to avoid the background goroutine hanging
@@ -253,4 +280,74 @@ func TestClient_IsConfigured(t *testing.T) {
 
 		assert.False(t, client.IsConfigured())
 	})
+}
+
+func TestOllamaClient_AuthorizationSentWhenKeySet(t *testing.T) {
+	rr := &recordedRequests{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rr.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tags":
+			json.NewEncoder(w).Encode(TagsResponse{})
+		case "/chat":
+			json.NewEncoder(w).Encode(ChatResponse{Model: "llama3.1:8b", Done: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// Trailing whitespace is trimmed by egress.NormalizeAPIKey: the effective
+	// key is what net/http would put on the wire.
+	client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test-key \t"})
+	time.Sleep(100 * time.Millisecond)
+
+	_, err := client.Chat(context.Background(), &ChatRequest{
+		Model:    "llama3.1:8b",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+	_, err = client.ListModels(context.Background())
+	require.NoError(t, err)
+
+	requests := rr.snapshot()
+	require.NotEmpty(t, requests)
+	for _, req := range requests {
+		assert.Equal(t, []string{"Bearer test-key"}, req.auth, "path %s", req.path)
+	}
+}
+
+func TestOllamaClient_NoAuthHeaderWithoutToken(t *testing.T) {
+	rr := &recordedRequests{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rr.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tags":
+			json.NewEncoder(w).Encode(TagsResponse{})
+		case "/chat":
+			json.NewEncoder(w).Encode(ChatResponse{Model: "llama3.1:8b", Done: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{BaseURL: server.URL})
+	time.Sleep(100 * time.Millisecond)
+
+	_, err := client.Chat(context.Background(), &ChatRequest{
+		Model:    "llama3.1:8b",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+	_, err = client.ListModels(context.Background())
+	require.NoError(t, err)
+
+	requests := rr.snapshot()
+	require.NotEmpty(t, requests)
+	for _, req := range requests {
+		assert.Empty(t, req.auth, "path %s must not carry an Authorization header", req.path)
+	}
 }

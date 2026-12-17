@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 )
@@ -20,6 +21,7 @@ type Provider struct {
 
 // ProviderConfig holds configuration for the Ollama provider
 type ProviderConfig struct {
+	APIKey         string
 	BaseURL        string
 	DefaultModel   string
 	EmbeddingModel string
@@ -30,6 +32,7 @@ type ProviderConfig struct {
 // NewProvider creates a new Ollama provider
 func NewProvider(config *ProviderConfig) *Provider {
 	clientConfig := &ClientConfig{
+		APIKey:    config.APIKey,
 		BaseURL:   config.BaseURL,
 		Timeout:   config.Timeout,
 		RateLimit: config.RateLimit,
@@ -86,6 +89,28 @@ func (p *Provider) IsAvailable() bool {
 	// Refresh availability
 	p.client.RefreshAvailability()
 	return p.client.IsConfigured()
+}
+
+// ListModels lists the model names the configured credential can access via
+// the Ollama /tags endpoint (service.ModelLister). Empty names and names
+// echoing the credential in raw, JSON-escaped or URL-encoded form are
+// dropped; client failures arrive as sanitized diagnostics without the
+// credential in their text.
+func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
+	models, err := p.client.ListModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	keyForms := upstreamerr.NewKeyForms(p.client.apiKey)
+	names := make([]string, 0, len(models))
+	for _, m := range models {
+		if m.Name == "" || keyForms.Contains(m.Name) {
+			continue
+		}
+		names = append(names, m.Name)
+	}
+	return names, nil
 }
 
 // Complete generates a completion from messages
@@ -342,3 +367,6 @@ func extractJSON(s string) string {
 
 // Ensure Provider implements AIProvider interface
 var _ service.AIProvider = (*Provider)(nil)
+
+// Ensure Provider implements service.ModelLister
+var _ service.ModelLister = (*Provider)(nil)
