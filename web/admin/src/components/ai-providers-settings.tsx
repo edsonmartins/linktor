@@ -117,7 +117,6 @@ export function AIProvidersSettings() {
                         setTokens((prev) => ({ ...prev, [provider.name]: value }))
                       }
                       onValidate={() => {
-                        if (!hasText) return
                         validateMutation.mutate({ name: provider.name, apiKey: token })
                       }}
                       validating={validating}
