@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -278,6 +279,7 @@ func (m *MockConversationContextRepository) Delete(ctx context.Context, id strin
 type mockAIProvider struct {
 	name      entity.AIProviderType
 	available bool
+	err       error
 	lastReq   *CompletionRequest
 }
 
@@ -286,6 +288,9 @@ func (m *mockAIProvider) Models() []string            { return []string{"test-mo
 func (m *mockAIProvider) DefaultModel() string        { return "test-model" }
 func (m *mockAIProvider) Complete(ctx context.Context, req *CompletionRequest) (*CompletionResponse, error) {
 	m.lastReq = req
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &CompletionResponse{Content: "test response"}, nil
 }
 func (m *mockAIProvider) Embed(ctx context.Context, req *EmbeddingRequest) (*EmbeddingResponse, error) {
@@ -1638,5 +1643,137 @@ func TestProcessAIMessage_PopulatesConversationID(t *testing.T) {
 	}
 	if mock.lastReq == nil || mock.lastReq.ConversationID != "conv-uuid-1" {
 		t.Fatalf("expected ConversationID conv-uuid-1, got %+v", mock.lastReq)
+	}
+}
+
+// ============================================================================
+// Tests: TestBot (sanitized diagnostic + dedicated provider cause)
+// ============================================================================
+
+// sanitizedDiagnosticError is a stand-in for the upstream errors that expose
+// SanitizedUpstreamDiagnostic() string (see *upstreamerr.UpstreamError): TestBot
+// duck-types that method to build the public message.
+type sanitizedDiagnosticError struct{ diagnostic string }
+
+func (e *sanitizedDiagnosticError) Error() string                       { return e.diagnostic }
+func (e *sanitizedDiagnosticError) SanitizedUpstreamDiagnostic() string { return e.diagnostic }
+
+func TestBotService_TestBot_PropagatesSanitizedDiagnostic(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory()
+	factory.Register(&mockAIProvider{
+		name:      entity.AIProviderOpenAI,
+		available: true,
+		err:       &sanitizedDiagnosticError{diagnostic: "API error (402): credits exhausted"},
+	})
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if !strings.Contains(appErr.Message, "AI generation failed: API error (402): credits exhausted") {
+		t.Fatalf("expected sanitized diagnostic in message, got %q", appErr.Message)
+	}
+}
+
+func TestBotService_TestBot_GenericErrorUnchanged(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory()
+	factory.Register(&mockAIProvider{
+		name:      entity.AIProviderOpenAI,
+		available: true,
+		err:       errors.New("raw internal details"),
+	})
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Message != "AI generation failed" {
+		t.Fatalf("expected generic message, got %q", appErr.Message)
+	}
+}
+
+func TestBotService_TestBot_DedicatedProviderUnavailableMessage(t *testing.T) {
+	tests := []struct {
+		name        string
+		registered  bool
+		wantMessage string
+	}{
+		{
+			name:        "not registered",
+			wantMessage: "failed to get AI provider: AI provider not found: opencode-go",
+		},
+		{
+			name:        "registered but unavailable",
+			registered:  true,
+			wantMessage: "failed to get AI provider: AI provider not available: opencode-go",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			factory := NewAIProviderFactory()
+			if tc.registered {
+				factory.Register(&mockAIProvider{name: entity.AIProviderOpenCodeGo, available: false})
+			}
+			bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenCodeGo, "modelo-1")
+			bot.ID = "bot-1"
+			botRepo.Bots["bot-1"] = bot
+			svc := newTestBotService(botRepo, nil, factory)
+
+			_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			var appErr *apperrors.AppError
+			if !errors.As(err, &appErr) {
+				t.Fatalf("expected *apperrors.AppError, got %T", err)
+			}
+			if appErr.Message != tc.wantMessage {
+				t.Fatalf("expected %q, got %q", tc.wantMessage, appErr.Message)
+			}
+		})
+	}
+}
+
+func TestBotService_TestBot_LegacyProviderUnavailableMessageUnchanged(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := NewAIProviderFactory() // no providers registered
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot := entity.NewBot("tenant-1", "Bot", entity.BotTypeAI, entity.AIProviderOpenAI, "gpt-4")
+	bot.ID = "bot-1"
+	botRepo.Bots["bot-1"] = bot
+
+	_, err := svc.TestBot(context.Background(), "bot-1", "hi")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *apperrors.AppError, got %T", err)
+	}
+	if appErr.Message != "failed to get AI provider" {
+		t.Fatalf("expected unchanged legacy message, got %q", appErr.Message)
 	}
 }
