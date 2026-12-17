@@ -207,6 +207,28 @@ func RecordGuardFailOpen(channelType, policy, cause, mode string) {
 	GuardFailOpen.WithLabelValues(normalizeChannel(channelType), policy, cause, mode).Inc()
 }
 
+// Adaptive delivery mode label values (bounded set).
+const (
+	AdaptiveModeSingle   = "single"
+	AdaptiveModeCombined = "combined"
+	AdaptiveModeGrouped  = "grouped"
+	AdaptiveModeSplit    = "split"
+)
+
+// AdaptiveDelivery counts how the outbound planner grouped/split attachments,
+// by channel type and mode. No tenant label (INV-021).
+var AdaptiveDelivery = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: namespace,
+	Subsystem: "outbound",
+	Name:      "adaptive_delivery_total",
+	Help:      "Adaptive outbound deliveries, by channel type and mode (single|combined|grouped|split).",
+}, []string{"channel_type", "mode"})
+
+// RecordAdaptiveDelivery increments the adaptive-delivery counter.
+func RecordAdaptiveDelivery(channelType, mode string) {
+	AdaptiveDelivery.WithLabelValues(normalizeChannel(channelType), mode).Inc()
+}
+
 // RecordInbound records an inbound message outcome and its processing latency.
 func RecordInbound(channelType, result string, started time.Time) {
 	channelType = normalizeChannel(channelType)
