@@ -24,7 +24,6 @@ const (
 	fixturePlainToken   = "sk-fixture-plain-openai-token"
 	fixtureCipherToken  = "enc:v1:Zml4dHVyZWNpcGhlci10b2tlbg=="
 	fixtureEnvToken     = "sk-fixture-env-anthropic-token"
-	fixtureEnvOpenAI    = "sk-fixture-env-openai-token"
 	fixtureStoredOpenAI = "sk-fixture-stored-openai-token"
 	fixtureNewToken     = "sk-fixture-new-token"
 )
@@ -295,11 +294,14 @@ func TestAIProviderCredentialHandler_DeleteToken_IdempotentAndEnvFallback(t *tes
 	assert.Equal(t, "none", envelope.Data.Source)
 	assert.Equal(t, 1, store.deleteCalls)
 
-	// With env present, deleting the stored row falls back to source "env", and
-	// the factory rebuilds the provider (InvalidateProvider).
+	// With env present, deleting the stored row falls back to source "env". The
+	// env token equals the stored one on purpose: the post-DELETE resolution
+	// yields the same credential fingerprint as the cached instance, so the
+	// rebuild asserted below can only happen if the handler invalidated the
+	// cache — without InvalidateProvider the second Get is a cache hit.
 	spy := &builderSpy{name: entity.AIProviderOpenAI}
 	factory.RegisterBuilder(entity.AIProviderOpenAI, spy.build)
-	factory.SetEnvCredentials(map[entity.AIProviderType]string{entity.AIProviderOpenAI: fixtureEnvOpenAI})
+	factory.SetEnvCredentials(map[entity.AIProviderType]string{entity.AIProviderOpenAI: fixtureStoredOpenAI})
 	store.put(service.GlobalCredential{Provider: entity.AIProviderOpenAI, Token: fixtureStoredOpenAI, HasStored: true})
 
 	_, err := factory.Get(entity.AIProviderOpenAI)
