@@ -615,6 +615,8 @@ func main() {
 		generateAIResponseUC,
 		analyzeMessageUC,
 		escalateConversationUC,
+		botService,
+		aiEgressPolicy,
 	)
 
 	// Create knowledge handler
