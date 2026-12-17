@@ -106,6 +106,18 @@ const providerConfigs: Record<AIProvider, { label: string; models: string[] }> =
     label: 'Ollama (Local)',
     models: ['llama2', 'mistral', 'codellama'],
   },
+  openrouter: {
+    label: 'OpenRouter',
+    models: ['openai/gpt-4o-mini', 'openai/gpt-6.3-astra', 'deepseek/deepseek-v4.1-flash-1214'],
+  },
+  'opencode-go': {
+    label: 'Opencode Go',
+    models: ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'glm-5.3'],
+  },
+  'opencode-zen': {
+    label: 'Opencode Zen',
+    models: ['deepseek-v4.1-flash-free', 'claude-sonnet-4-6'],
+  },
   custom: {
     label: 'Custom',
     models: [],
