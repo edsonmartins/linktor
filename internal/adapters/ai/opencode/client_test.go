@@ -65,7 +65,7 @@ func TestClient_Chat_SendsAuthUAAndSession(t *testing.T) {
 	}
 }
 
-func TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho(t *testing.T) {
+func TestClient_Chat_NormalizesEffectiveKeyAndWithholdsEcho(t *testing.T) {
 	captured := make(chan http.Header, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		captured <- r.Header.Clone()
@@ -84,28 +84,33 @@ func TestClient_Chat_NormalizesEffectiveKeyAndRedactsEcho(t *testing.T) {
 	msg := err.Error()
 	assert.Contains(t, msg, "API error (401)")
 	assert.Contains(t, msg, "AuthError")
-	assert.Contains(t, msg, "[redacted]")
+	assert.Contains(t, msg, "message withheld: free text not redactable")
+	assert.NotContains(t, msg, "[redacted]")
+	assert.NotContains(t, msg, "invalid key")
 	assert.NotContains(t, msg, "sk-oc-secret")
 }
 
 func TestClient_Chat_ParsesErrorEnvelope(t *testing.T) {
 	tests := []struct {
-		name    string
-		status  int
-		body    string
-		wantErr []string
+		name       string
+		status     int
+		body       string
+		wantErr    []string
+		wantAbsent []string
 	}{
 		{
-			name:    "entitlement error keeps type",
-			status:  http.StatusForbidden,
-			body:    `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`,
-			wantErr: []string{"API error (403)", "EntitlementError", "OpenCode Go subscription required."},
+			name:       "entitlement error keeps type",
+			status:     http.StatusForbidden,
+			body:       `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`,
+			wantErr:    []string{"API error (403)", "EntitlementError", "message withheld: free text not redactable"},
+			wantAbsent: []string{"OpenCode Go subscription required."},
 		},
 		{
-			name:    "missing session keeps type",
-			status:  http.StatusBadRequest,
-			body:    `{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}`,
-			wantErr: []string{"API error (400)", "MissingSessionID", "Request is missing x-opencode-session and cannot be routed efficiently."},
+			name:       "missing session keeps type",
+			status:     http.StatusBadRequest,
+			body:       `{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}`,
+			wantErr:    []string{"API error (400)", "MissingSessionID", "message withheld: free text not redactable"},
+			wantAbsent: []string{"Request is missing x-opencode-session and cannot be routed efficiently."},
 		},
 	}
 	for _, tt := range tests {
@@ -126,11 +131,14 @@ func TestClient_Chat_ParsesErrorEnvelope(t *testing.T) {
 			for _, want := range tt.wantErr {
 				assert.Contains(t, got, want)
 			}
+			for _, absent := range tt.wantAbsent {
+				assert.NotContains(t, got, absent)
+			}
 		})
 	}
 }
 
-func TestClient_Chat_RedactsKeyInErrorBody(t *testing.T) {
+func TestClient_Chat_WithholdsKeyInErrorBody(t *testing.T) {
 	const key = "sk-oc-secret"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -144,7 +152,10 @@ func TestClient_Chat_RedactsKeyInErrorBody(t *testing.T) {
 	require.Error(t, err)
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
-	assert.Contains(t, diag.SanitizedUpstreamDiagnostic(), "[redacted]")
+	got := diag.SanitizedUpstreamDiagnostic()
+	assert.Equal(t, "API error (401): AuthError: message withheld: free text not redactable", got)
+	assert.NotContains(t, got, "[redacted]")
+	assert.NotContains(t, got, "was rejected")
 	assert.NotContains(t, err.Error(), key)
 }
 
@@ -332,7 +343,7 @@ func TestClient_Chat_InterruptedMidKeyOmitsPartialKey(t *testing.T) {
 	assert.NotContains(t, got, fragment)
 }
 
-func TestClient_Chat_ParsedEnvelopeRedactsDecodedKey(t *testing.T) {
+func TestClient_Chat_ParsedEnvelopeWithholdsDecodedKey(t *testing.T) {
 	const key = `sk-"esc"`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		payload, err := json.Marshal(map[string]any{
@@ -352,9 +363,90 @@ func TestClient_Chat_ParsedEnvelopeRedactsDecodedKey(t *testing.T) {
 	var diag interface{ SanitizedUpstreamDiagnostic() string }
 	require.ErrorAs(t, err, &diag)
 	got := diag.SanitizedUpstreamDiagnostic()
-	assert.Contains(t, got, "AuthError")
-	assert.Contains(t, got, "[redacted]")
+	assert.Equal(t, "API error (401): AuthError: message withheld: free text not redactable", got)
+	assert.NotContains(t, got, "[redacted]")
+	assert.NotContains(t, got, "bad key")
 	assert.NotContains(t, got, key)
+}
+
+func TestClient_Chat_EnvelopeWithholdsEncodedKeys(t *testing.T) {
+	const key = `sk-"esc"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantDiag string
+		absent   []string
+	}{
+		{
+			name:     "raw key in message",
+			status:   http.StatusUnauthorized,
+			body:     `{"type":"error","error":{"type":"AuthError","message":"bad key sk-oc-secret"}}`,
+			wantDiag: "API error (401): AuthError: message withheld: free text not redactable",
+			absent:   []string{"sk-oc-secret", "bad key"},
+		},
+		{
+			name:     "JSON-escaped key in message",
+			status:   http.StatusUnauthorized,
+			body:     `{"type":"error","error":{"type":"AuthError","message":"bad key ` + escaped + `"}}`,
+			wantDiag: "API error (401): AuthError: message withheld: free text not redactable",
+			absent:   []string{key, escaped, "bad key"},
+		},
+		{
+			name:     "unicode-escaped key in message",
+			status:   http.StatusUnauthorized,
+			body:     `{"type":"error","error":{"type":"AuthError","message":"bad key \u0073\u006b-oc-secret"}}`,
+			wantDiag: "API error (401): AuthError: message withheld: free text not redactable",
+			absent:   []string{"sk-oc-secret", `\u0073\u006b`, "bad key"},
+		},
+		{
+			name:     "percent-encoded key in message",
+			status:   http.StatusUnauthorized,
+			body:     `{"type":"error","error":{"type":"AuthError","message":"bad key %73%6b-oc-secret"}}`,
+			wantDiag: "API error (401): AuthError: message withheld: free text not redactable",
+			absent:   []string{"sk-oc-secret", "%73%6b", "bad key"},
+		},
+		{
+			name:     "unknown type with key",
+			status:   http.StatusUnauthorized,
+			body:     `{"type":"error","error":{"type":"sk-oc-secret","message":"leaked sk-oc-secret"}}`,
+			wantDiag: "API error (401): message withheld: free text not redactable",
+			absent:   []string{"sk-oc-secret", "leaked"},
+		},
+		{
+			name:     "unknown type without key",
+			status:   http.StatusInternalServerError,
+			body:     `{"type":"error","error":{"type":"CustomGatewayError","message":"internal details"}}`,
+			wantDiag: "API error (500): message withheld: free text not redactable",
+			absent:   []string{"CustomGatewayError", "internal details"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			c := newClient(srv.URL, "sk-oc-test", 0)
+			_, err := c.chat(context.Background(), newChatRequest(), "")
+
+			require.Error(t, err)
+			var diag interface{ SanitizedUpstreamDiagnostic() string }
+			require.ErrorAs(t, err, &diag)
+			got := diag.SanitizedUpstreamDiagnostic()
+			assert.Equal(t, tt.wantDiag, got)
+			for _, absent := range tt.absent {
+				assert.NotContains(t, got, absent)
+				assert.NotContains(t, err.Error(), absent)
+			}
+		})
+	}
 }
 
 func TestClient_Chat_UnrecognizedBodyDoesNotPublishUnicodeEscapes(t *testing.T) {

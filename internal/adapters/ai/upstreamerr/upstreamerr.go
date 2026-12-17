@@ -1,6 +1,6 @@
-// Package upstreamerr builds sanitized error diagnostics for dedicated AI
-// gateways (OpenRouter, Opencode Go/Zen): upstream bodies never expose the API
-// key and are truncated before reaching logs or responses.
+// Package upstreamerr builds local error diagnostics for dedicated AI gateways
+// (OpenRouter, Opencode Go/Zen): upstream free text is never published; only
+// the HTTP status and documented error types or codes leave the package.
 package upstreamerr
 
 import (
@@ -25,20 +25,79 @@ const MaxErrorBodyBytes = 8 * 1024
 
 const redactedMarker = "[redacted]"
 
-// UpstreamError is a sanitized upstream failure: the HTTP status when known
-// and the upstream body with the API key redacted and truncated.
+// withheldFreeText replaces upstream free text: redacting arbitrary upstream
+// text into a finite set of key encodings cannot be guaranteed.
+const withheldFreeText = "message withheld: free text not redactable"
+
+// knownEnvelopeTypes are the documented Opencode error types whose fixed names
+// may be published.
+var knownEnvelopeTypes = map[string]bool{
+	"AuthError":        true,
+	"EntitlementError": true,
+	"MissingSessionID": true,
+	"RateLimitError":   true,
+}
+
+// knownEnvelopeNumericCodes are the documented OpenRouter error codes whose
+// fixed numbers may be published.
+var knownEnvelopeNumericCodes = map[int]bool{
+	400: true, 401: true, 402: true, 403: true, 408: true, 429: true,
+	502: true, 503: true, 504: true,
+}
+
+// knownEnvelopeStringCodes are the documented OpenRouter string error codes
+// whose fixed names may be published.
+var knownEnvelopeStringCodes = map[string]bool{
+	"invalid_key": true,
+}
+
+// UpstreamError is a local upstream failure diagnostic: the HTTP status when
+// known and local diagnostic text (never upstream free text).
 type UpstreamError struct {
 	StatusCode int    // HTTP status of the failure; 0 when it carries none
-	Body       string // sanitized: API key redacted, truncated to MaxDiagnosticRunes runes
+	Body       string // local diagnostic text; upstream free text is withheld
 
 	cause error
 }
 
-// New builds a sanitized upstream error. apiKey is normalized with
-// egress.NormalizeAPIKey before redaction so the effective value sent in the
-// Authorization header (net/http trims trailing spaces/tabs) is always found.
+// New builds a sanitized upstream error from local diagnostic text. apiKey is
+// normalized with egress.NormalizeAPIKey before redaction so the effective
+// value sent in the Authorization header (net/http trims trailing spaces/tabs)
+// is always found. Upstream free text must go through Envelope instead.
 func New(statusCode int, body, apiKey string) *UpstreamError {
 	return &UpstreamError{StatusCode: statusCode, Body: sanitize(body, apiKey)}
+}
+
+// Envelope builds a local diagnostic for a parsed upstream error envelope: the
+// status is preserved, a documented error type or code is named, and the
+// free-text message is always withheld. Unknown types and codes never appear.
+func Envelope(statusCode int, errType string, code any) *UpstreamError {
+	body := withheldFreeText
+	if label := envelopeLabel(errType, code); label != "" {
+		body = label + ": " + withheldFreeText
+	}
+	return &UpstreamError{StatusCode: statusCode, Body: body}
+}
+
+func envelopeLabel(errType string, code any) string {
+	if knownEnvelopeTypes[errType] {
+		return errType
+	}
+	switch c := code.(type) {
+	case float64:
+		if n := int(c); float64(n) == c && knownEnvelopeNumericCodes[n] {
+			return fmt.Sprintf("error code %d", n)
+		}
+	case int:
+		if knownEnvelopeNumericCodes[c] {
+			return fmt.Sprintf("error code %d", c)
+		}
+	case string:
+		if knownEnvelopeStringCodes[c] {
+			return "error code " + c
+		}
+	}
+	return ""
 }
 
 // Transport retains the cause for errors.Is/As without rendering any URL or
@@ -47,45 +106,50 @@ func Transport(cause error) *UpstreamError {
 	return &UpstreamError{Body: "transport error", cause: cause}
 }
 
-// ReadHTTPError publishes only decoded envelope fields from a complete body.
-// A body that fills the budget is discarded: EOF was not observed within it.
-func ReadHTTPError(resp *http.Response, limit int64, apiKey string, includeType bool) *UpstreamError {
+// ReadHTTPError builds a local diagnostic from a complete decoded envelope:
+// status plus a documented type or code, never the free-text message. A body
+// that fills the budget is discarded: EOF was not observed within it.
+func ReadHTTPError(resp *http.Response, limit int64, includeType bool) *UpstreamError {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err == nil && int64(len(raw)) < limit {
 		var envelope struct {
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
+			Error *struct {
+				Type string          `json:"type"`
+				Code json.RawMessage `json:"code"`
 			} `json:"error"`
 		}
-		if json.Unmarshal(raw, &envelope) == nil && envelope.Error.Message != "" {
-			message := envelope.Error.Message
-			if includeType && envelope.Error.Type != "" {
-				message = envelope.Error.Type + ": " + message
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Error != nil {
+			var code any
+			if len(envelope.Error.Code) > 0 {
+				_ = json.Unmarshal(envelope.Error.Code, &code)
 			}
-			return New(resp.StatusCode, message, apiKey)
+			errType := ""
+			if includeType {
+				errType = envelope.Error.Type
+			}
+			return Envelope(resp.StatusCode, errType, code)
 		}
 	}
 	return &UpstreamError{StatusCode: resp.StatusCode, Body: "body unavailable: redaction not guaranteed"}
 }
 
-// Wrap passes through a sanitized error or extracts the "API error (<status>): "
-// prefix from a plain error, then sanitizes the remaining text like New.
-func Wrap(err error, apiKey string) *UpstreamError {
+// Wrap passes through a sanitized error or converts any other error into a
+// local diagnostic: the "API error (<status>): " prefix is preserved when
+// present, free text is withheld, and the cause stays reachable via Unwrap.
+func Wrap(err error) *UpstreamError {
 	if upstream, ok := err.(*UpstreamError); ok {
 		return upstream
 	}
-	text := err.Error()
 	statusCode := 0
+	text := err.Error()
 	if rest, ok := strings.CutPrefix(text, "API error ("); ok {
 		if end := strings.Index(rest, "): "); end >= 0 {
 			if code, parseErr := strconv.Atoi(rest[:end]); parseErr == nil {
 				statusCode = code
-				text = rest[end+len("): "):]
 			}
 		}
 	}
-	return &UpstreamError{StatusCode: statusCode, Body: sanitize(text, apiKey), cause: err}
+	return &UpstreamError{StatusCode: statusCode, Body: withheldFreeText, cause: err}
 }
 
 // Error returns "API error (<status>): <body>" when the error carries a status,

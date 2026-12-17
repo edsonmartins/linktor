@@ -110,8 +110,8 @@ type chatUsage struct {
 // chat posts to {baseURL}/chat/completions with Content-Type, Authorization:
 // Bearer <effective key>, User-Agent linktor/1.0, and x-opencode-session only
 // when sessionID is non-empty. Non-200 responses are read up to
-// upstreamerr.MaxErrorBodyBytes and returned as a sanitized
-// *upstreamerr.UpstreamError retaining the envelope error.type when present.
+// upstreamerr.MaxErrorBodyBytes and returned as a local *upstreamerr.UpstreamError
+// diagnostic (status plus a known envelope error.type, free text withheld).
 func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (*chatResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -135,7 +135,7 @@ func (c *client) chat(ctx context.Context, req *chatRequest, sessionID string) (
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, c.apiKey, true)
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, true)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)

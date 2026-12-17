@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -158,7 +159,10 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 
 	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
 	if err != nil {
-		return nil, fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err, p.apiKey))
+		return nil, fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err))
+	}
+	if inlineErr := p.inlineError(resp); inlineErr != nil {
+		return nil, fmt.Errorf("OpenRouter completion failed: %w", inlineErr)
 	}
 
 	if len(resp.Choices) == 0 {
@@ -186,22 +190,26 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	}, nil
 }
 
-// choiceError returns a sanitized failure when a 200 response carries an
-// in-band error inside a choice (OpenRouter reports some failures this way).
+// inlineError returns a local diagnostic when a 200 response carries a
+// top-level in-band error object; the free-text message is withheld.
+func (p *Provider) inlineError(resp *openai.ChatCompletionResponse) *upstreamerr.UpstreamError {
+	if resp.Error == nil {
+		return nil
+	}
+	return upstreamerr.Envelope(http.StatusOK, "", resp.Error.Code)
+}
+
+// choiceError returns a local diagnostic when a 200 response carries an
+// in-band error inside a choice (OpenRouter reports some failures this way);
+// the free-text message is withheld.
 func (p *Provider) choiceError(choice openai.Choice) *upstreamerr.UpstreamError {
 	if choice.FinishReason != "error" && choice.Error == nil {
 		return nil
 	}
-	message := "OpenRouter choice reported an error"
 	if choice.Error != nil {
-		switch {
-		case choice.Error.Message != "":
-			message = choice.Error.Message
-		case choice.Error.Code != nil:
-			message = fmt.Sprintf("OpenRouter choice error code %v", choice.Error.Code)
-		}
+		return upstreamerr.Envelope(0, "", choice.Error.Code)
 	}
-	return upstreamerr.New(0, message, p.apiKey)
+	return upstreamerr.New(0, "OpenRouter choice reported an error", p.apiKey)
 }
 
 // responseEchoesKey reports whether any caller-visible response value reflects
@@ -228,7 +236,7 @@ func (p *Provider) Embed(ctx context.Context, req *service.EmbeddingRequest) (*s
 
 	resp, err := p.client.CreateEmbedding(ctx, embedReq)
 	if err != nil {
-		return nil, upstreamerr.Wrap(err, p.apiKey)
+		return nil, upstreamerr.Wrap(err)
 	}
 
 	if len(resp.Data) == 0 {
@@ -277,7 +285,10 @@ Respond ONLY with the JSON object, no other text.`, string(intentsJSON))
 
 	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
 	if err != nil {
-		return nil, upstreamerr.Wrap(err, p.apiKey)
+		return nil, upstreamerr.Wrap(err)
+	}
+	if inlineErr := p.inlineError(resp); inlineErr != nil {
+		return nil, inlineErr
 	}
 
 	if len(resp.Choices) == 0 {
@@ -356,7 +367,10 @@ Respond ONLY with the JSON object, no other text.`
 
 	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
 	if err != nil {
-		return nil, upstreamerr.Wrap(err, p.apiKey)
+		return nil, upstreamerr.Wrap(err)
+	}
+	if inlineErr := p.inlineError(resp); inlineErr != nil {
+		return nil, inlineErr
 	}
 
 	if len(resp.Choices) == 0 {

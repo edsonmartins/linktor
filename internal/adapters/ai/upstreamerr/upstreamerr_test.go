@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -51,36 +53,128 @@ func TestUpstreamError_Error_IncludesStatus(t *testing.T) {
 	assert.Equal(t, e.Error(), e.SanitizedUpstreamDiagnostic())
 }
 
-func TestUpstreamError_Wrap_RedactsAndSanitizes(t *testing.T) {
-	e := Wrap(fmt.Errorf("API error (401): invalid key %s", "sk-or-secret"), "sk-or-secret")
+func TestUpstreamError_Wrap_WithholdsFreeText(t *testing.T) {
+	e := Wrap(fmt.Errorf("API error (401): invalid key %s", "sk-or-secret"))
 
 	assert.Equal(t, 401, e.StatusCode)
-	assert.Contains(t, e.Body, "invalid key [redacted]")
-	assert.NotContains(t, e.Body, "sk-or-secret")
-	assert.Equal(t, "API error (401): invalid key [redacted]", e.Error())
+	assert.Equal(t, "message withheld: free text not redactable", e.Body)
+	assert.Equal(t, "API error (401): message withheld: free text not redactable", e.Error())
+	assert.NotContains(t, e.Error(), "sk-or-secret")
+	assert.NotContains(t, e.Error(), "invalid key")
 	assert.Equal(t, e.Error(), e.SanitizedUpstreamDiagnostic())
 }
 
 func TestUpstreamError_Wrap_WithoutStatusPrefix(t *testing.T) {
-	e := Wrap(errors.New("connection reset by peer"), "sk-or-secret")
+	e := Wrap(errors.New("connection reset by peer"))
 
 	assert.Equal(t, 0, e.StatusCode)
-	assert.Equal(t, "connection reset by peer", e.Error())
-	assert.Equal(t, "connection reset by peer", e.Body)
+	assert.Equal(t, "message withheld: free text not redactable", e.Error())
+	assert.Equal(t, "message withheld: free text not redactable", e.Body)
+	assert.NotContains(t, e.Error(), "connection reset")
 }
 
-func TestUpstreamError_Wrap_Truncates(t *testing.T) {
-	e := Wrap(errors.New(strings.Repeat("x", 1000)), "")
+func TestUpstreamError_Wrap_WithholdsLongFreeText(t *testing.T) {
+	e := Wrap(errors.New(strings.Repeat("x", 1000)))
 
-	assert.Equal(t, 512, utf8.RuneCountInString(e.Body))
+	assert.Equal(t, "message withheld: free text not redactable", e.Error())
+	assert.NotContains(t, e.Error(), "xxx")
 }
 
 func TestUpstreamError_Wrap_PreservesCause(t *testing.T) {
 	cause := errors.New("connection reset by peer")
-	e := Wrap(cause, "sk-or-secret")
+	e := Wrap(cause)
 
 	assert.ErrorIs(t, e, cause)
-	assert.NotContains(t, e.Error(), "sk-or-secret")
+	assert.NotContains(t, e.Error(), "connection reset")
+}
+
+func TestUpstreamError_Wrap_WithholdsEncodedKeys(t *testing.T) {
+	key := `sk-"esc"`
+	encoded, err := json.Marshal(key)
+	require.NoError(t, err)
+	escaped := string(encoded[1 : len(encoded)-1])
+	forms := map[string]string{
+		"raw":             "API error (401): bad key " + key,
+		"JSON-escaped":    "API error (401): bad key " + escaped,
+		"unicode-escaped": `API error (401): bad key \u0073\u006b-\"esc\"`,
+		"percent-encoded": "API error (401): bad key %73%6b-%22esc%22",
+	}
+	for name, text := range forms {
+		t.Run(name, func(t *testing.T) {
+			e := Wrap(errors.New(text))
+
+			assert.Equal(t, 401, e.StatusCode)
+			assert.Equal(t, "API error (401): message withheld: free text not redactable", e.Error())
+			for _, forbidden := range []string{key, escaped, `\u0073\u006b`, "%73%6b", "bad key"} {
+				assert.NotContains(t, e.Error(), forbidden)
+			}
+		})
+	}
+}
+
+func TestUpstreamError_Envelope_KnownLabelsOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   int
+		errType  string
+		code     any
+		wantBody string
+	}{
+		{"opencode AuthError", 401, "AuthError", nil, "AuthError: message withheld: free text not redactable"},
+		{"opencode EntitlementError", 403, "EntitlementError", nil, "EntitlementError: message withheld: free text not redactable"},
+		{"opencode MissingSessionID", 400, "MissingSessionID", nil, "MissingSessionID: message withheld: free text not redactable"},
+		{"opencode RateLimitError", 429, "RateLimitError", nil, "RateLimitError: message withheld: free text not redactable"},
+		{"openrouter numeric code", 402, "", float64(402), "error code 402: message withheld: free text not redactable"},
+		{"openrouter string code", 401, "", "invalid_key", "error code invalid_key: message withheld: free text not redactable"},
+		{"unknown type", 401, "AuthError sk-secret", nil, "message withheld: free text not redactable"},
+		{"unknown numeric code", 400, "", float64(999), "message withheld: free text not redactable"},
+		{"unknown string code", 400, "", "sk-secret", "message withheld: free text not redactable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := Envelope(tt.status, tt.errType, tt.code)
+
+			assert.Equal(t, tt.status, e.StatusCode)
+			assert.Equal(t, tt.wantBody, e.Body)
+			assert.NotContains(t, e.Error(), "sk-secret")
+		})
+	}
+}
+
+func TestUpstreamError_ReadHTTPError_WithholdsEnvelopeFreeText(t *testing.T) {
+	const key = "sk-oc-secret"
+	forms := []struct {
+		name string
+		body string
+	}{
+		{"raw", `{"type":"error","error":{"type":"AuthError","message":"bad key ` + key + `"}}`},
+		{"JSON-escaped", `{"type":"error","error":{"type":"AuthError","message":"bad key sk-\"esc\""}}`},
+		{"unicode-escaped", `{"type":"error","error":{"type":"AuthError","message":"bad key \u0073\u006b-oc-secret"}}`},
+		{"percent-encoded", `{"type":"error","error":{"type":"AuthError","message":"bad key %73%6b-oc-secret"}}`},
+	}
+	for _, form := range forms {
+		t.Run(form.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(form.body))}
+
+			e := ReadHTTPError(resp, MaxErrorBodyBytes, true)
+
+			assert.Equal(t, "API error (401): AuthError: message withheld: free text not redactable", e.Error())
+			for _, forbidden := range []string{key, `sk-\"esc\"`, `\u0073\u006b`, `%73%6b`, "bad key"} {
+				assert.NotContains(t, e.Error(), forbidden)
+			}
+		})
+	}
+
+	t.Run("unknown type is not published", func(t *testing.T) {
+		body := `{"type":"error","error":{"type":"` + key + `","message":"leaked ` + key + `"}}`
+		resp := &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(body))}
+
+		e := ReadHTTPError(resp, MaxErrorBodyBytes, true)
+
+		assert.Equal(t, "API error (401): message withheld: free text not redactable", e.Error())
+		assert.NotContains(t, e.Error(), key)
+		assert.NotContains(t, e.Error(), "leaked")
+	})
 }
 
 func TestUpstreamError_New_RedactsJSONEscapedKey(t *testing.T) {

@@ -143,6 +143,9 @@ type ChatCompletionResponse struct {
 	Choices           []Choice `json:"choices"`
 	Usage             Usage    `json:"usage"`
 	SystemFingerprint string   `json:"system_fingerprint,omitempty"`
+	// Error carries a top-level in-band error some gateways (OpenRouter) report
+	// in an HTTP 200 response; ignored unless DecodeChoiceErrors is set.
+	Error *ChoiceError `json:"-"`
 }
 
 // Choice represents a completion choice
@@ -155,7 +158,8 @@ type Choice struct {
 	Error *ChoiceError `json:"-"`
 }
 
-// ChoiceError is an in-band error object inside a chat choice.
+// ChoiceError is an in-band error object inside a chat choice or at the top
+// level of an HTTP 200 response.
 type ChoiceError struct {
 	Code    interface{} `json:"code"`
 	Message string      `json:"message"`
@@ -301,10 +305,12 @@ func (c *Client) decodeCompletion(body []byte, result *ChatCompletionResponse) e
 			Choice
 			Error *ChoiceError `json:"error"`
 		} `json:"choices"`
+		Error *ChoiceError `json:"error"`
 	}{ChatCompletionResponse: result}
 	if err := json.Unmarshal(body, &wire); err != nil {
 		return err
 	}
+	result.Error = wire.Error
 	if wire.Choices != nil {
 		result.Choices = make([]Choice, len(wire.Choices))
 		for i, choice := range wire.Choices {
@@ -371,7 +377,7 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK && c.errorBodyReadLimit > 0 {
-		return nil, upstreamerr.ReadHTTPError(resp, c.errorBodyReadLimit, c.apiKey, false)
+		return nil, upstreamerr.ReadHTTPError(resp, c.errorBodyReadLimit, false)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
