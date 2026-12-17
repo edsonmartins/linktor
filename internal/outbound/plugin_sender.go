@@ -161,6 +161,36 @@ func toPluginMessage(msg *Message) *plugin.OutboundMessage {
 				MimeType: c.MimeType,
 			}}
 		}
+	case MediaGroup:
+		if len(c.Items) == 0 {
+			out.ContentType = plugin.ContentTypeText
+			break
+		}
+		first := c.Items[0]
+		out.ContentType = plugin.ContentType(first.Type)
+		out.Content = c.Caption
+		if first.URL != "" {
+			out.Metadata["media_url"] = first.URL
+		}
+		if first.Filename != "" {
+			out.Metadata["filename"] = first.Filename
+		}
+		if first.MimeType != "" {
+			out.Metadata["mime_type"] = first.MimeType
+		}
+		atts := make([]*plugin.Attachment, 0, len(c.Items))
+		for _, item := range c.Items {
+			if item.URL == "" {
+				continue
+			}
+			atts = append(atts, &plugin.Attachment{
+				Type:     string(item.Type),
+				URL:      item.URL,
+				Filename: item.Filename,
+				MimeType: item.MimeType,
+			})
+		}
+		out.Attachments = atts
 	case Interactive:
 		// Only reached for adapters without plugin.InteractiveSender: fall back to
 		// the body text so the message is not delivered empty.
