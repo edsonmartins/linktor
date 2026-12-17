@@ -264,3 +264,132 @@ func requireRequestModel(t *testing.T, r *http.Request, want string) {
 		assert.Equal(t, want, body.Model)
 	}
 }
+
+// newHeaderCaptureServer serves requests while capturing each request's
+// headers (r.Header.Clone) and answering with a minimal valid completion.
+func newHeaderCaptureServer(t *testing.T, captured chan<- http.Header) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID:      "chatcmpl-headers",
+			Object:  "chat.completion",
+			Model:   "gpt-4",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
+		})
+	}))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersApplied(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"HTTP-Referer": "https://app.example",
+			"X-Title":      "Linktor",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Equal(t, "https://app.example", h.Get("HTTP-Referer"))
+	assert.Equal(t, "Linktor", h.Get("X-Title"))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersLoseToFixedHeaders(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		OrgID:   "org-real",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"Content-Type":        "text/plain",
+			"Authorization":       "Bearer evil",
+			"OpenAI-Organization": "evil-org",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.Equal(t, "application/json", h.Get("Content-Type"))
+	assert.Equal(t, "Bearer sk-test", h.Get("Authorization"))
+	assert.Equal(t, "org-real", h.Get("OpenAI-Organization"))
+}
+
+func TestClient_CreateChatCompletion_ExtraHeadersCannotSetReservedHeaders(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{
+		APIKey:  "sk-test",
+		BaseURL: server.URL,
+		ExtraHeaders: map[string]string{
+			"Content-Type":        "text/plain",
+			"Authorization":       "Bearer evil",
+			"OpenAI-Organization": "evil-org",
+		},
+	})
+
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	})
+	require.NoError(t, err)
+
+	h := <-captured
+	assert.NotContains(t, h, "OpenAI-Organization")
+	assert.Equal(t, "application/json", h.Get("Content-Type"))
+	assert.Equal(t, "Bearer sk-test", h.Get("Authorization"))
+}
+
+func TestClient_CreateChatCompletion_NilExtraHeadersUnchanged(t *testing.T) {
+	captured := make(chan http.Header, 2)
+	server := newHeaderCaptureServer(t, captured)
+	defer server.Close()
+
+	nilClient := NewClient(&ClientConfig{
+		APIKey:       "sk-test",
+		BaseURL:      server.URL,
+		ExtraHeaders: nil,
+	})
+	baselineClient := NewClient(&ClientConfig{
+		APIKey:       "sk-test",
+		BaseURL:      server.URL,
+		ExtraHeaders: map[string]string{},
+	})
+
+	req := &ChatCompletionRequest{
+		Model:    "gpt-4",
+		Messages: []ChatMessage{{Role: "user", Content: "Hi"}},
+	}
+	_, err := nilClient.CreateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+	_, err = baselineClient.CreateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+
+	nilHeaders := <-captured
+	baselineHeaders := <-captured
+	assert.Equal(t, nilHeaders, baselineHeaders)
+	assert.Equal(t, "application/json", nilHeaders.Get("Content-Type"))
+	assert.Equal(t, "Bearer sk-test", nilHeaders.Get("Authorization"))
+	assert.NotContains(t, nilHeaders, "OpenAI-Organization")
+}
