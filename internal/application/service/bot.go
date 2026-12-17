@@ -972,7 +972,8 @@ func validateModel(model string) error {
 
 func validateProvider(provider entity.AIProviderType) error {
 	switch provider {
-	case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllama, entity.AIProviderCustom:
+	case entity.AIProviderOpenAI, entity.AIProviderAnthropic, entity.AIProviderOllama, entity.AIProviderCustom,
+		entity.AIProviderOpenRouter, entity.AIProviderOpenCodeGo, entity.AIProviderOpenCodeZen:
 		return nil
 	default:
 		return errors.New(errors.ErrCodeBadRequest, "unsupported provider: "+string(provider))
