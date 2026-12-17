@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
 )
@@ -23,13 +24,17 @@ const (
 
 // Client is an OpenAI API client
 type Client struct {
-	httpClient     *http.Client
-	baseURL        string
-	apiKey         string
-	orgID          string
-	rateLimiter    *rate.Limiter
-	customEndpoint bool
-	mu             sync.RWMutex
+	httpClient         *http.Client
+	baseURL            string
+	apiKey             string
+	orgID              string
+	rateLimiter        *rate.Limiter
+	customEndpoint     bool
+	extraHeaders       map[string]string
+	errorBodyReadLimit int64
+	restrictRedirects  bool
+	decodeChoiceErrors bool
+	mu                 sync.RWMutex
 }
 
 // ClientConfig holds configuration for the OpenAI client
@@ -42,6 +47,22 @@ type ClientConfig struct {
 	RateLimit           int // requests per minute
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
+	// ExtraHeaders are applied before the fixed headers in setHeaders; the
+	// fixed header names (Content-Type, Authorization, OpenAI-Organization)
+	// are reserved and win any collision even when their fixed value is
+	// omitted. nil is a no-op: requests stay byte-identical.
+	ExtraHeaders map[string]string
+	// ErrorBodyReadLimit, when positive, caps non-200 response body reads
+	// and exposes only sanitized messages from complete error envelopes.
+	// A non-positive value preserves legacy reads and diagnostics.
+	ErrorBodyReadLimit int64
+	// RestrictRedirects, when true, refuses redirects that leave the original
+	// origin (same scheme and host) instead of the legacy default policy. A
+	// false value preserves the legacy redirect behavior.
+	RestrictRedirects bool
+	// DecodeChoiceErrors opts into OpenRouter's in-band choice errors and
+	// bounded, sanitized handling of successful HTTP responses.
+	DecodeChoiceErrors bool
 }
 
 // NewClient creates a new OpenAI client
@@ -61,6 +82,9 @@ func NewClient(config *ClientConfig) *Client {
 	}
 
 	httpClient := &http.Client{Timeout: timeout}
+	if config.RestrictRedirects {
+		httpClient.CheckRedirect = egress.SameOriginRedirect
+	}
 	apiKey := config.APIKey
 	if config.CustomEndpoint {
 		// net/http trims trailing spaces/tabs from header values; use the same
@@ -70,12 +94,16 @@ func NewClient(config *ClientConfig) *Client {
 		apiKey = egress.NormalizeAPIKey(apiKey)
 	}
 	return &Client{
-		httpClient:     httpClient,
-		baseURL:        baseURL,
-		apiKey:         apiKey,
-		orgID:          config.OrgID,
-		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
-		customEndpoint: config.CustomEndpoint,
+		httpClient:         httpClient,
+		baseURL:            baseURL,
+		apiKey:             apiKey,
+		orgID:              config.OrgID,
+		rateLimiter:        rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
+		customEndpoint:     config.CustomEndpoint,
+		extraHeaders:       config.ExtraHeaders,
+		errorBodyReadLimit: config.ErrorBodyReadLimit,
+		restrictRedirects:  config.RestrictRedirects,
+		decodeChoiceErrors: config.DecodeChoiceErrors,
 	}
 }
 
@@ -116,6 +144,9 @@ type ChatCompletionResponse struct {
 	Choices           []Choice `json:"choices"`
 	Usage             Usage    `json:"usage"`
 	SystemFingerprint string   `json:"system_fingerprint,omitempty"`
+	// Error carries a top-level in-band error some gateways (OpenRouter) report
+	// in an HTTP 200 response; ignored unless DecodeChoiceErrors is set.
+	Error *ChoiceError `json:"-"`
 }
 
 // Choice represents a completion choice
@@ -123,6 +154,32 @@ type Choice struct {
 	Index        int         `json:"index"`
 	Message      ChatMessage `json:"message"`
 	FinishReason string      `json:"finish_reason"`
+	// Error carries an in-band error some gateways (OpenRouter) report inside
+	// a choice of an HTTP 200 response.
+	Error *ChoiceError `json:"-"`
+}
+
+// ChoiceError is an in-band error object inside a chat choice or at the top
+// level of an HTTP 200 response.
+type ChoiceError struct {
+	Code    interface{} `json:"code"`
+	Message string      `json:"message"`
+}
+
+// UnmarshalJSON accepts either an error object or a plain error string.
+func (e *ChoiceError) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		e.Message = text
+		return nil
+	}
+	type alias ChoiceError
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = ChoiceError(decoded)
+	return nil
 }
 
 // Usage represents token usage
@@ -186,20 +243,20 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, c.transportError("create request", err)
 	}
 
 	c.setHeaders(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, c.transportError("execute request", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := c.readResponseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -211,11 +268,37 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	}
 
 	var result ChatCompletionResponse
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+	if err := c.decodeCompletion(respBody, &result); err != nil {
+		return nil, c.responseDecodeError(err)
 	}
 
 	return &result, nil
+}
+
+func (c *Client) decodeCompletion(body []byte, result *ChatCompletionResponse) error {
+	if !c.decodeChoiceErrors {
+		return json.Unmarshal(body, result)
+	}
+	wire := struct {
+		*ChatCompletionResponse
+		Choices []struct {
+			Choice
+			Error *ChoiceError `json:"error"`
+		} `json:"choices"`
+		Error *ChoiceError `json:"error"`
+	}{ChatCompletionResponse: result}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return err
+	}
+	result.Error = wire.Error
+	if wire.Choices != nil {
+		result.Choices = make([]Choice, len(wire.Choices))
+		for i, choice := range wire.Choices {
+			result.Choices[i] = choice.Choice
+			result.Choices[i].Error = choice.Error
+		}
+	}
+	return nil
 }
 
 // CreateEmbedding creates an embedding
@@ -240,20 +323,20 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, c.transportError("create request", err)
 	}
 
 	c.setHeaders(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, c.transportError("execute request", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := c.readResponseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -266,10 +349,38 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 	var result EmbeddingResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, c.responseDecodeError(err)
 	}
 
 	return &result, nil
+}
+
+func (c *Client) readResponseBody(resp *http.Response) ([]byte, error) {
+	if resp.StatusCode == http.StatusOK && c.decodeChoiceErrors {
+		return upstreamerr.ReadSuccessBody(resp.Body)
+	}
+	if resp.StatusCode != http.StatusOK && c.errorBodyReadLimit > 0 {
+		return nil, upstreamerr.ReadHTTPError(resp, c.errorBodyReadLimit, false)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, c.transportError("read response", err)
+	}
+	return body, nil
+}
+
+func (c *Client) responseDecodeError(cause error) error {
+	if c.decodeChoiceErrors {
+		return upstreamerr.InvalidResponse(cause)
+	}
+	return fmt.Errorf("unmarshal response: %w", cause)
+}
+
+func (c *Client) transportError(action string, cause error) error {
+	if c.restrictRedirects {
+		return upstreamerr.Transport(cause)
+	}
+	return fmt.Errorf("%s: %w", action, cause)
 }
 
 func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
@@ -386,6 +497,15 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 
 // setHeaders sets the required headers for API requests
 func (c *Client) setHeaders(req *http.Request) {
+	// Extras go first; the fixed header names stay reserved even when the
+	// fixed value itself is omitted (e.g. OpenAI-Organization without OrgID).
+	for k, v := range c.extraHeaders {
+		switch http.CanonicalHeaderKey(k) {
+		case "Content-Type", "Authorization", "Openai-Organization":
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if !c.customEndpoint || c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)

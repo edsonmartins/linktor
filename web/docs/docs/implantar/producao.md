@@ -281,7 +281,7 @@ em [Configuração](./configuracao.md)):
 | Para ter | Acrescente ao backend |
 |---|---|
 | URLs de mídia assinadas e com validade | `MEDIA_SIGNING_SECRET` (e, se quiser, `MEDIA_URL_TTL`, `MEDIA_UNSIGNED_UNTIL`) |
-| Bots com IA | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `OLLAMA_BASE_URL` |
+| Bots com IA | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_BASE_URL`, `OPENROUTER_API_KEY` ou `OPENCODE_API_KEY` |
 | WhatsApp Embedded Signup | `WHATSAPP_EMBEDDED_SIGNUP_APP_SECRET` |
 | Versão em `/health` | `LINKTOR_VERSION` |
 | Checagem do Redis em `/ready` | `REDIS_URL` (ex.: `redis://:${REDIS_PASSWORD}@redis:6379`) |
