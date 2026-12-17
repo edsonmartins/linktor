@@ -201,6 +201,7 @@ func TestMessageNormalizer_ToOutbound(t *testing.T) {
 		Metadata:       map[string]string{"key": "val"},
 		Attachments: []*entity.MessageAttachment{
 			{
+				ID:       "att-1",
 				Type:     "image",
 				URL:      "https://example.com/img.jpg",
 				Filename: "photo.jpg",
@@ -221,6 +222,7 @@ func TestMessageNormalizer_ToOutbound(t *testing.T) {
 	assert.Equal(t, "text", outbound.ContentType)
 	assert.Equal(t, "Hello", outbound.Content)
 	require.Len(t, outbound.Attachments, 1)
+	assert.Equal(t, "att-1", outbound.Attachments[0].ID)
 	assert.Equal(t, "image", outbound.Attachments[0].Type)
 	assert.Equal(t, "https://example.com/img.jpg", outbound.Attachments[0].URL)
 }
@@ -438,6 +440,9 @@ func TestMessageNormalizer_NormalizeAttachments(t *testing.T) {
 
 		assert.Equal(t, "document", result[1].Type)
 		assert.NotNil(t, result[1].Metadata) // nil metadata initialized
+
+		assert.Equal(t, 0, result[0].Position)
+		assert.Equal(t, 1, result[1].Position)
 	})
 }
 
