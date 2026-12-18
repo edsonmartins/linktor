@@ -6,23 +6,31 @@ import (
 	"github.com/msgfy/linktor/pkg/logger"
 )
 
-// prepareBotSecretsForCreate returns a copy of cfg with a freshly encrypted
-// CustomAPIKey. Caller plaintext is encrypted unconditionally (EncryptPlaintext)
-// so a credential starting with "enc:v1:" is not mistaken for stored
-// ciphertext. A nil enc returns cfg unchanged (no-encryption deployments). The
-// input is never mutated: the caller keeps serving the in-memory bot with the
+// prepareBotSecretsForCreate returns a copy of cfg with freshly encrypted
+// CustomAPIKey and ProviderAPIKey. Caller plaintext is encrypted unconditionally
+// (EncryptPlaintext) so a credential starting with "enc:v1:" is not mistaken for
+// stored ciphertext. A nil enc returns cfg unchanged (no-encryption deployments).
+// The input is never mutated: the caller keeps serving the in-memory bot with the
 // real token, and API responses redact it in entity.Bot.MarshalJSON.
 func prepareBotSecretsForCreate(enc *crypto.Encryptor, cfg entity.BotConfig) (entity.BotConfig, error) {
 	out := cfg
 	out.ClearCustomAPIKey = false
-	if enc == nil || out.CustomAPIKey == "" {
+	if enc == nil {
 		return out, nil
 	}
-	encrypted, err := enc.EncryptPlaintext(out.CustomAPIKey)
-	if err != nil {
+	encryptField := func(value string) (string, error) {
+		if value == "" {
+			return "", nil
+		}
+		return enc.EncryptPlaintext(value)
+	}
+	var err error
+	if out.CustomAPIKey, err = encryptField(out.CustomAPIKey); err != nil {
 		return cfg, err
 	}
-	out.CustomAPIKey = encrypted
+	if out.ProviderAPIKey, err = encryptField(out.ProviderAPIKey); err != nil {
+		return cfg, err
+	}
 	return out, nil
 }
 
@@ -55,27 +63,54 @@ func prepareBotSecretsForUpdate(enc *crypto.Encryptor, cfg entity.BotConfig) (ou
 	return out, false, false, nil
 }
 
-// restoreBotSecrets decrypts persisted CustomAPIKey ciphertext in place after a
-// row scan. Values without the enc prefix are legacy plaintext and pass
-// through. A prefixed value that cannot be decrypted (wrong key/corrupt) is
-// cleared, flagged as unavailable and logged instead of aborting a listing
-// scan; the token must be re-entered by the admin and unauthenticated use is
-// blocked until then.
+// prepareProviderAPIKeyForUpdate returns the value to persist for
+// provider_api_key plus the SQL write mode: clear (explicit removal),
+// preserve (leave the stored ciphertext untouched; incoming empty or
+// redacted) or replace (freshly encrypted plaintext). Unlike custom_api_key
+// there is no destination guard: provider_api_key is not bound to a URL.
+func prepareProviderAPIKeyForUpdate(enc *crypto.Encryptor, cfg entity.BotConfig) (saved string, preserve, clear bool, err error) {
+	if cfg.ClearProviderAPIKey {
+		return "", false, true, nil
+	}
+	if cfg.ProviderAPIKey == "" || cfg.ProviderAPIKey == entity.RedactedSecret {
+		return "", true, false, nil
+	}
+	if enc == nil {
+		return cfg.ProviderAPIKey, false, false, nil
+	}
+	saved, err = enc.EncryptPlaintext(cfg.ProviderAPIKey)
+	if err != nil {
+		return cfg.ProviderAPIKey, false, false, err
+	}
+	return saved, false, false, nil
+}
+
+// restoreBotSecrets decrypts persisted CustomAPIKey and ProviderAPIKey
+// ciphertext in place after a row scan. Values without the enc prefix are
+// legacy plaintext and pass through. A prefixed value that cannot be decrypted
+// (wrong key/corrupt) is cleared, flagged as unavailable and logged instead of
+// aborting a listing scan; the token must be re-entered by the admin and
+// unauthenticated use is blocked until then.
 func restoreBotSecrets(enc *crypto.Encryptor, cfg *entity.BotConfig) error {
 	cfg.CustomAPIKeyUnavailable = false
-	if enc == nil || cfg.CustomAPIKey == "" {
+	cfg.ProviderAPIKeyUnavailable = false
+	if enc == nil {
 		return nil
 	}
-	if !crypto.IsEncrypted(cfg.CustomAPIKey) {
-		return nil
+	decryptField := func(field *string, unavailable *bool, name string) {
+		if !crypto.IsEncrypted(*field) {
+			return
+		}
+		decrypted, err := enc.Decrypt(*field)
+		if err != nil {
+			logger.Warn("bot " + name + " could not be decrypted; marking credential unavailable")
+			*field = ""
+			*unavailable = true
+			return
+		}
+		*field = decrypted
 	}
-	decrypted, err := enc.Decrypt(cfg.CustomAPIKey)
-	if err != nil {
-		logger.Warn("bot custom_api_key could not be decrypted; marking credential unavailable")
-		cfg.CustomAPIKey = ""
-		cfg.CustomAPIKeyUnavailable = true
-		return nil
-	}
-	cfg.CustomAPIKey = decrypted
+	decryptField(&cfg.CustomAPIKey, &cfg.CustomAPIKeyUnavailable, "custom_api_key")
+	decryptField(&cfg.ProviderAPIKey, &cfg.ProviderAPIKeyUnavailable, "provider_api_key")
 	return nil
 }

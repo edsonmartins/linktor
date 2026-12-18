@@ -29,6 +29,10 @@ type CreateBotInput struct {
 	// Custom provider (provider "custom")
 	CustomBaseURL string // OpenAI-compatible base URL
 	CustomAPIKey  string // optional bearer token
+	// ProviderAPIKey is the optional per-bot credential override for the
+	// bot's provider. Not accepted for custom, which authenticates with
+	// CustomAPIKey.
+	ProviderAPIKey string
 }
 
 // UpdateBotInput represents input for updating a bot
@@ -48,6 +52,14 @@ type UpdateBotInput struct {
 	// Tokenless explicitly configures the custom endpoint without a token,
 	// removing any stored token. Mutually exclusive with a new CustomAPIKey.
 	Tokenless bool
+	// ProviderAPIKey: empty or entity.RedactedSecret preserves the stored
+	// override; any other value replaces it. Mutually exclusive with
+	// ClearProviderAPIKey. Not accepted when the resulting provider is custom.
+	ProviderAPIKey *string
+	// ClearProviderAPIKey explicitly removes the stored override. A provider
+	// switch without a new token clears it implicitly (the override is never
+	// inherited across providers).
+	ClearProviderAPIKey bool
 }
 
 // BotServiceImpl implements BotService interface
@@ -96,6 +108,17 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	if err := ValidateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
 		return nil, err
 	}
+	// provider_api_key overrides the deployment credential of non-custom
+	// providers; custom endpoints authenticate with custom_api_key instead.
+	if input.Provider == entity.AIProviderCustom && input.ProviderAPIKey != "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "provider_api_key is not accepted for the custom provider; use custom_api_key")
+	}
+	if err := ValidateProviderAPIKeyInput(input.ProviderAPIKey); err != nil {
+		return nil, err
+	}
+	if err := s.requireProviderCredential(ctx, input.Provider, input.ProviderAPIKey); err != nil {
+		return nil, err
+	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
 	bot.ID = uuid.New().String()
 
@@ -113,6 +136,9 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	// Custom (OpenAI-compatible) provider config
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
+	// Per-bot credential override (encrypted by the repository, redacted by
+	// Bot.MarshalJSON).
+	bot.Config.ProviderAPIKey = input.ProviderAPIKey
 
 	if err := normalizeCustomConfig(bot, input.CustomBaseURL != ""); err != nil {
 		return nil, err
@@ -196,6 +222,27 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		}
 	}
 
+	// Provider override: validated like the create input. A provider switch
+	// never inherits the stored override (decision 5).
+	newProviderKey := ""
+	if input.ProviderAPIKey != nil {
+		if err := ValidateProviderAPIKeyInput(*input.ProviderAPIKey); err != nil {
+			return nil, err
+		}
+		if *input.ProviderAPIKey != "" && *input.ProviderAPIKey != entity.RedactedSecret {
+			newProviderKey = *input.ProviderAPIKey
+		}
+	}
+	if input.ClearProviderAPIKey && newProviderKey != "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "provider_api_key and clear_provider_api_key are mutually exclusive")
+	}
+	if bot.Provider == entity.AIProviderCustom && (newProviderKey != "" || input.ClearProviderAPIKey) {
+		return nil, errors.New(errors.ErrCodeBadRequest, "provider_api_key is not accepted for the custom provider; use custom_api_key")
+	}
+	providerSwitched := input.Provider != nil && *input.Provider != loaded.Provider
+	oldProviderKey := loaded.Config.ProviderAPIKey
+	applyProviderAPIKey(&bot, oldProviderKey, newProviderKey, input.ClearProviderAPIKey || providerSwitched)
+
 	// Legacy bots may carry an empty model; only a model supplied or changed by
 	// the request (including conversion to custom) is validated.
 	if input.Model != nil || (bot.Provider == entity.AIProviderCustom && loaded.Provider != entity.AIProviderCustom) {
@@ -210,6 +257,15 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		return nil, err
 	}
 	if err := validateCustomBotConfig(&bot); err != nil {
+		return nil, err
+	}
+	// Decision 6: the write is blocked when the resulting provider requires a
+	// credential and none is effective. The preserved override counts.
+	effectiveKey := bot.Config.ProviderAPIKey
+	if effectiveKey == entity.RedactedSecret {
+		effectiveKey = oldProviderKey
+	}
+	if err := s.requireProviderCredential(ctx, bot.Provider, effectiveKey); err != nil {
 		return nil, err
 	}
 
@@ -655,11 +711,30 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	}
 	tokenless := config.ClearCustomAPIKey
 	config.ClearCustomAPIKey = false
+	// Provider override: same rules as Update; the config never changes the
+	// provider, so no switch-clear applies here.
+	if err := ValidateProviderAPIKeyInput(config.ProviderAPIKey); err != nil {
+		return err
+	}
+	newProviderKey := ""
+	if config.ProviderAPIKey != "" && config.ProviderAPIKey != entity.RedactedSecret {
+		newProviderKey = config.ProviderAPIKey
+	}
+	if config.ClearProviderAPIKey && newProviderKey != "" {
+		return errors.New(errors.ErrCodeBadRequest, "provider_api_key and clear_provider_api_key are mutually exclusive")
+	}
+	if bot.Provider == entity.AIProviderCustom && (newProviderKey != "" || config.ClearProviderAPIKey) {
+		return errors.New(errors.ErrCodeBadRequest, "provider_api_key is not accepted for the custom provider; use custom_api_key")
+	}
+	clearProviderKey := config.ClearProviderAPIKey
+	config.ClearProviderAPIKey = false
+	oldProviderKey := loaded.Config.ProviderAPIKey
 	// The URL counts as changed in this edit only when the incoming config
 	// carries a different value than the stored one.
 	urlChanged := config.CustomBaseURL != bot.Config.CustomBaseURL
 
 	bot.Config = config
+	applyProviderAPIKey(&bot, oldProviderKey, newProviderKey, clearProviderKey)
 	// A legacy bot may carry an empty model; validate only an explicit change.
 	if model != nil {
 		bot.Model = *model
@@ -680,6 +755,15 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	if err := validateCustomBotConfig(&bot); err != nil {
 		return err
 	}
+	// Decision 6: same policy check as Update — the preserved override counts
+	// as an effective credential.
+	effectiveKey := bot.Config.ProviderAPIKey
+	if effectiveKey == entity.RedactedSecret {
+		effectiveKey = oldProviderKey
+	}
+	if err := s.requireProviderCredential(ctx, bot.Provider, effectiveKey); err != nil {
+		return err
+	}
 	bot.UpdatedAt = time.Now()
 	return s.botRepo.Update(ctx, &bot)
 }
@@ -688,6 +772,12 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*BotResponse, error) {
 	bot, err := s.botRepo.FindByID(ctx, botID)
 	if err != nil {
+		return nil, err
+	}
+
+	// Decision 6: a required provider without an effective credential is
+	// blocked with 400 before the provider is called.
+	if err := s.requireProviderCredential(ctx, bot.Provider, bot.Config.ProviderAPIKey); err != nil {
 		return nil, err
 	}
 
@@ -908,6 +998,44 @@ func ValidateCustomAPIKeyInput(raw string) error {
 	return nil
 }
 
+// ValidateProviderAPIKeyInput is the per-bot override mirror of
+// ValidateCustomAPIKeyInput: a non-empty key that egress.NormalizeAPIKey
+// turns into an empty credential is rejected, as is any key shorter than
+// minCustomAPIKeyLength. An empty value means "no override" and is accepted.
+func ValidateProviderAPIKeyInput(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	normalized := egress.NormalizeAPIKey(raw)
+	if normalized == "" {
+		return errors.New(errors.ErrCodeBadRequest, "provider_api_key must not be blank")
+	}
+	if len(normalized) < minCustomAPIKeyLength {
+		return errors.New(errors.ErrCodeBadRequest, "provider_api_key must be at least 8 characters")
+	}
+	return nil
+}
+
+// requireProviderCredential enforces the provider's credential policy before
+// a write or a bot test: required providers block (400) without an effective
+// credential — the candidate override, a stored global credential or the env
+// snapshot; optional providers (ollama, custom) never block. Only the
+// credential-policy sentinels map to 400; credential-store failures and
+// unknown providers propagate unwrapped (internal class).
+func (s *BotServiceImpl) requireProviderCredential(ctx context.Context, provider entity.AIProviderType, botToken string) error {
+	meta, ok := LookupProviderMeta(provider)
+	if !ok || meta.CredentialPolicy != CredentialPolicyRequired {
+		return nil
+	}
+	if _, _, err := s.aiFactory.ResolveCredential(ctx, provider, botToken); err != nil {
+		if stderrors.Is(err, ErrProviderCredentialRequired) || stderrors.Is(err, ErrProviderCredentialUnavailable) {
+			return errors.New(errors.ErrCodeBadRequest, err.Error())
+		}
+		return err
+	}
+	return nil
+}
+
 func normalizedBaseURLOrEmpty(raw string) string {
 	normalized, err := egress.NormalizeBaseURL(raw)
 	if err != nil {
@@ -979,6 +1107,36 @@ func applyCustomToken(bot *entity.Bot, oldRawURL, oldToken, newKey string, token
 		}
 	}
 	return nil
+}
+
+// applyProviderAPIKey writes the per-bot provider override following the
+// custom-token pattern: a fresh key replaces the stored one; clear (explicit
+// flag, or a provider switch which never inherits the old override) removes
+// it through the write-only flag; otherwise the stored value is preserved —
+// redacted in memory when readable, kept as-is (including the unavailable
+// marker) when the stored credential is empty. The repository decides
+// atomically between preserve, clear and replace from these fields.
+func applyProviderAPIKey(bot *entity.Bot, oldKey, newKey string, clear bool) {
+	switch {
+	case newKey != "":
+		bot.Config.ProviderAPIKey = newKey
+		bot.Config.ClearProviderAPIKey = false
+		bot.Config.ProviderAPIKeyUnavailable = false
+	case clear:
+		bot.Config.ProviderAPIKey = ""
+		bot.Config.ClearProviderAPIKey = true
+		bot.Config.ProviderAPIKeyUnavailable = false
+	default:
+		bot.Config.ClearProviderAPIKey = false
+		if oldKey == "" {
+			// Keep ProviderAPIKeyUnavailable: an undecryptable override stays
+			// blocked until replaced.
+			bot.Config.ProviderAPIKey = ""
+		} else {
+			bot.Config.ProviderAPIKey = entity.RedactedSecret
+			bot.Config.ProviderAPIKeyUnavailable = false
+		}
+	}
 }
 
 func validateModel(model string) error {

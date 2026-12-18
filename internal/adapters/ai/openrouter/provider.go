@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
 	"github.com/msgfy/linktor/internal/adapters/ai/openai"
@@ -23,14 +24,18 @@ import (
 const (
 	defaultBaseURL       = "https://openrouter.ai/api/v1"
 	defaultModelFallback = "openai/gpt-4o-mini"
+	defaultTimeout       = 60 * time.Second
 )
 
 // Provider implements the AIProvider interface for OpenRouter.
 type Provider struct {
-	client       *openai.Client
-	catalog      *modelcatalog.Catalog
-	defaultModel string
-	apiKey       string
+	client             *openai.Client
+	catalog            *modelcatalog.Catalog
+	defaultModel       string
+	apiKey             string
+	baseURL            string            // effective base URL (test override in tests)
+	keyClient          *http.Client      // GET /key credential validation
+	attributionHeaders map[string]string // HTTP-Referer/X-Title; nil when unset
 }
 
 // ProviderConfig holds configuration for the OpenRouter provider.
@@ -89,11 +94,19 @@ func NewProvider(config *ProviderConfig) *Provider {
 		logger.Warn("openrouter: model catalog refresh failed; starting with an empty catalog: " + err.Error())
 	}
 
+	timeout := config.Timeout
+	if timeout == 0 {
+		timeout = defaultTimeout
+	}
+
 	return &Provider{
-		client:       client,
-		catalog:      catalog,
-		defaultModel: defaultModel,
-		apiKey:       apiKey,
+		client:             client,
+		catalog:            catalog,
+		defaultModel:       defaultModel,
+		apiKey:             apiKey,
+		baseURL:            baseURL,
+		keyClient:          &http.Client{Timeout: timeout, CheckRedirect: egress.SameOriginRedirect},
+		attributionHeaders: extraHeaders,
 	}
 }
 
@@ -105,6 +118,48 @@ func (p *Provider) Name() entity.AIProviderType {
 // Models returns the models exposed by the gateway catalog.
 func (p *Provider) Models() []string {
 	return p.catalog.ModelsWithoutKey(p.apiKey)
+}
+
+// ListModels lists the model ids the credential can access via the OpenRouter
+// API (service.ModelLister). The credential is validated first: GET /key with
+// Bearer and the configured attribution headers; a non-2xx response rejects the
+// token. The public /models catalog is then fetched through a fresh
+// modelcatalog; ids echoing the credential (raw, JSON-escaped or URL-encoded)
+// and ids longer than entity.MaxBotModelLength are dropped. Failures are
+// returned as sanitized errors so the credential never appears in error text
+// or logs.
+func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/key", nil)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+	for name, value := range p.attributionHeaders {
+		httpReq.Header.Set(name, value)
+	}
+
+	resp, err := p.keyClient.Do(httpReq)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, false)
+	}
+
+	catalog := modelcatalog.NewCatalog(p.baseURL+"/models", "")
+	if err := catalog.Refresh(ctx); err != nil {
+		return nil, err
+	}
+
+	models := catalog.ModelsWithoutKey(p.apiKey)
+	kept := make([]string, 0, len(models))
+	for _, id := range models {
+		if utf8.RuneCountInString(id) <= entity.MaxBotModelLength {
+			kept = append(kept, id)
+		}
+	}
+	return kept, nil
 }
 
 // DefaultModel returns the default model.
@@ -415,3 +470,6 @@ Respond ONLY with the JSON object, no other text.`
 
 // Ensure Provider implements the AIProvider interface.
 var _ service.AIProvider = (*Provider)(nil)
+
+// Ensure Provider implements service.ModelLister
+var _ service.ModelLister = (*Provider)(nil)
