@@ -735,53 +735,51 @@ export default function BotDetailPage() {
                 <CardDescription>{t('configureModel')}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <Label>{t('aiProvider')}</Label>
-                    <Select
-                      value={activeProvider}
-                      onValueChange={(value: AIProvider) => {
-                        setSelectedProvider(value)
-                        // Switching provider clears the typed token, the listed
-                        // models and the selection; the previous provider's
-                        // stored token is not inherited (the backend clears it
-                        // on save).
-                        setToken('')
-                        setClearProviderToken(false)
-                        clearDiscovery()
-                        setHasChanges(true)
-                      }}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {providers.map((provider) => (
-                          <SelectItem key={provider.name} value={provider.name}>
-                            {provider.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-2">
-                    <Label>{t('model')}</Label>
-                    <ModelCombobox
-                      models={modelOptions}
-                      value={activeModel}
-                      onChange={(model) => {
-                        setSelectedModel(model)
-                        setHasChanges(true)
-                      }}
-                      placeholder={tBots('modelPlaceholder')}
-                      emptyText={tBots('noModelsFound')}
-                      clearLabel={tBots('clearModel')}
-                      loading={modelsLoading}
-                    />
-                  </div>
+                <div className="space-y-2">
+                  <Label>{t('aiProvider')}</Label>
+                  <Select
+                    value={activeProvider}
+                    onValueChange={(value: AIProvider) => {
+                      setSelectedProvider(value)
+                      // Switching provider clears the typed token, the listed
+                      // models and the selection; the previous provider's
+                      // stored token is not inherited (the backend clears it
+                      // on save).
+                      setToken('')
+                      setClearProviderToken(false)
+                      clearDiscovery()
+                      setHasChanges(true)
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {providers.map((provider) => (
+                        <SelectItem key={provider.name} value={provider.name}>
+                          {provider.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
 
-                <div className="space-y-4 rounded-lg border p-4">
+                <div className="space-y-4">
+                  {activeProvider === 'custom' && (
+                    <div className="space-y-2">
+                      <Label>{t('customBaseUrl')}</Label>
+                      <Input
+                        type="url"
+                        placeholder="https://api.exemplo.com/v1"
+                        value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
+                        onChange={(e) => {
+                          clearDiscovery()
+                          setConfig({ ...config, custom_base_url: e.target.value })
+                          setHasChanges(true)
+                        }}
+                      />
+                    </div>
+                  )}
                   <ProviderTokenField
                     label={tBots('providerToken')}
                     optionalLabel={tBots('providerTokenOptional')}
@@ -808,34 +806,35 @@ export default function BotDetailPage() {
                     clearSavedTokenLabel={tBots('clearBotToken')}
                   />
                   {activeProvider === 'custom' && (
-                    <>
-                      <div className="space-y-2">
-                        <Label>{t('customBaseUrl')}</Label>
-                        <Input
-                          type="url"
-                          placeholder="https://api.exemplo.com/v1"
-                          value={config.custom_base_url ?? bot.config?.custom_base_url ?? ''}
-                          onChange={(e) => {
-                            clearDiscovery()
-                            setConfig({ ...config, custom_base_url: e.target.value })
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between rounded-lg border p-3">
-                        <Label>{t('customTokenless')}</Label>
-                        <Switch
-                          checked={customTokenless}
-                          onCheckedChange={(checked) => {
-                            setCustomTokenless(checked)
-                            if (checked) setToken('')
-                            clearDiscovery()
-                            setHasChanges(true)
-                          }}
-                        />
-                      </div>
-                    </>
+                    <div className="flex items-center justify-between rounded-lg border p-3">
+                      <Label>{t('customTokenless')}</Label>
+                      <Switch
+                        checked={customTokenless}
+                        onCheckedChange={(checked) => {
+                          setCustomTokenless(checked)
+                          if (checked) setToken('')
+                          clearDiscovery()
+                          setHasChanges(true)
+                        }}
+                      />
+                    </div>
                   )}
+                </div>
+
+                <div className="space-y-2">
+                  <Label>{t('model')}</Label>
+                  <ModelCombobox
+                    models={modelOptions}
+                    value={activeModel}
+                    onChange={(model) => {
+                      setSelectedModel(model)
+                      setHasChanges(true)
+                    }}
+                    placeholder={tBots('modelPlaceholder')}
+                    emptyText={tBots('noModelsFound')}
+                    clearLabel={tBots('clearModel')}
+                    loading={modelsLoading}
+                  />
                 </div>
 
                 <div className="space-y-2">

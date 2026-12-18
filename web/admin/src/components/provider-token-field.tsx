@@ -60,19 +60,6 @@ export function ProviderTokenField({
         {optional && optionalLabel && (
           <Badge variant="outline">{optionalLabel}</Badge>
         )}
-        {savedTokenLabel && (
-          <span className="text-xs text-muted-foreground">{savedTokenLabel}</span>
-        )}
-        {onClearSavedToken && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onClearSavedToken}
-          >
-            {clearSavedTokenLabel}
-          </Button>
-        )}
       </div>
       <div className="flex gap-2">
         <Input
@@ -93,7 +80,24 @@ export function ProviderTokenField({
           {validating ? t('validating') : t('validate')}
         </Button>
       </div>
-      {statusText && <p className="text-xs text-muted-foreground">{statusText}</p>}
+      {(statusText || savedTokenLabel || onClearSavedToken) && (
+        <div className="flex items-center gap-2">
+          {statusText && <p className="text-xs text-muted-foreground">{statusText}</p>}
+          {savedTokenLabel && (
+            <span className="text-xs text-muted-foreground">{savedTokenLabel}</span>
+          )}
+          {onClearSavedToken && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onClearSavedToken}
+            >
+              {clearSavedTokenLabel}
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   )
 }
