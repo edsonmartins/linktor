@@ -22,7 +22,7 @@ func TestBotRepository_FindByTenant_StatusFilter(t *testing.T) {
 		t.Fatalf("migrate: %v", err)
 	}
 
-	repo := NewBotRepository(db)
+	repo := NewBotRepository(db, nil)
 	tenantID := seedTenant(t, ctx, db)
 	otherTenantID := seedTenant(t, ctx, db)
 

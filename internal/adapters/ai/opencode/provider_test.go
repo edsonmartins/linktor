@@ -555,6 +555,127 @@ func TestOpencodeProvider_CatalogFailureKeepsProviderUsable(t *testing.T) {
 	assert.True(t, p.IsAvailable())
 }
 
+func TestOpencodeProvider_ListModels_RequestShape(t *testing.T) {
+	type capturedRequest struct {
+		method  string
+		path    string
+		headers http.Header
+	}
+	tests := []struct {
+		name  string
+		build func(baseURL string) *Provider
+	}{
+		{name: "Go", build: goProvider},
+		{name: "Zen", build: zenProvider},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captured := make(chan capturedRequest, 4)
+			srv := newOpencodeServer(t, func(w http.ResponseWriter, r *http.Request) {
+				captured <- capturedRequest{r.Method, r.URL.Path, r.Header.Clone()}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-v4.1-flash"}]}`))
+			}, failHandler)
+
+			p := tt.build(srv.URL)
+			// Drain the construction-time catalog fetch (public, no credential).
+			construction := <-captured
+			assert.Empty(t, construction.headers.Values("Authorization"))
+
+			models, err := p.ListModels(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, []string{"deepseek-v4.1-flash"}, models)
+
+			list := <-captured
+			assert.Equal(t, http.MethodGet, list.method)
+			assert.Equal(t, "/models", list.path)
+			assert.Equal(t, "Bearer sk-oc-test", list.headers.Get("Authorization"))
+			assert.Equal(t, "linktor/1.0", list.headers.Get("User-Agent"))
+		})
+	}
+}
+
+func TestOpencodeProvider_ListModels_ParsesAndFilters(t *testing.T) {
+	const key = `sk-oc"key/`
+	jsonKey, err := json.Marshal(key)
+	require.NoError(t, err)
+	jsonForm := string(jsonKey[1 : len(jsonKey)-1])
+	urlForm := url.PathEscape(key)
+
+	type modelEntry struct {
+		ID string `json:"id"`
+	}
+	body, err := json.Marshal(struct {
+		Data []modelEntry `json:"data"`
+	}{Data: []modelEntry{
+		{ID: "keep-me"},
+		{ID: "echo-" + key},
+		{ID: "echo-" + jsonForm},
+		{ID: "echo-" + urlForm},
+		{ID: ""},
+		{ID: strings.Repeat("x", entity.MaxBotModelLength+1)},
+	}})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		build func(baseURL string) *Provider
+	}{
+		{name: "Go", build: func(baseURL string) *Provider {
+			return NewGoProvider(&ProviderConfig{APIKey: key, baseURL: baseURL})
+		}},
+		{name: "Zen", build: func(baseURL string) *Provider {
+			return NewZenProvider(&ProviderConfig{APIKey: key, baseURL: baseURL})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}, failHandler)
+
+			p := tt.build(srv.URL)
+			models, err := p.ListModels(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, []string{"keep-me"}, models)
+		})
+	}
+}
+
+func TestOpencodeProvider_ListModels_RejectsNon200(t *testing.T) {
+	const apiKey = "sk-oc-secret"
+	tests := []struct {
+		name  string
+		build func(baseURL string) *Provider
+	}{
+		{name: "Go", build: func(baseURL string) *Provider {
+			return NewGoProvider(&ProviderConfig{APIKey: apiKey, baseURL: baseURL})
+		}},
+		{name: "Zen", build: func(baseURL string) *Provider {
+			return NewZenProvider(&ProviderConfig{APIKey: apiKey, baseURL: baseURL})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newOpencodeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key sk-oc-secret leaked gtw-secret-detail"}}`))
+			}, failHandler)
+
+			p := tt.build(srv.URL)
+			models, err := p.ListModels(context.Background())
+			assert.Nil(t, models)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), apiKey)
+			assert.NotContains(t, err.Error(), "gtw-secret-detail")
+			var diag interface{ SanitizedUpstreamDiagnostic() string }
+			require.ErrorAs(t, err, &diag)
+			assert.Equal(t, "API error (401): AuthError: message withheld: free text not redactable", diag.SanitizedUpstreamDiagnostic())
+		})
+	}
+}
+
 func TestNewProvider_CatalogFailureLogOmitsURLAndCause(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	baseURL := srv.URL + "/private-gateway-path"

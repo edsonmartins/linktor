@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
@@ -101,6 +104,58 @@ func (p *Provider) Name() entity.AIProviderType {
 // Models returns the models exposed by the gateway catalog.
 func (p *Provider) Models() []string {
 	return p.catalog.ModelsWithoutKey(p.apiKey)
+}
+
+// ListModels lists the model ids the credential can access via the Opencode
+// gateway (service.ModelLister). The gateway requires Authorization on every
+// request, so modelcatalog (which never sends credentials) is not reused: the
+// catalog is fetched directly with GET {baseURL}/models carrying Bearer and
+// User-Agent linktor/1.0. Empty ids, ids longer than entity.MaxBotModelLength
+// and ids echoing the credential (raw, JSON-escaped or URL-encoded) are
+// dropped; non-200, transport and invalid-JSON failures are returned as
+// sanitized upstream errors so the credential never appears in error text or
+// logs.
+func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, p.client.baseURL+"/models", nil)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+	httpReq.Header.Set("User-Agent", userAgent)
+
+	resp, err := p.client.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, true)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, egress.MaxResponseBytes))
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
+	}
+
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, upstreamerr.InvalidResponse(err)
+	}
+
+	keyForms := upstreamerr.NewKeyForms(p.apiKey)
+	models := make([]string, 0, len(payload.Data))
+	for _, entry := range payload.Data {
+		if entry.ID == "" || utf8.RuneCountInString(entry.ID) > entity.MaxBotModelLength || keyForms.Contains(entry.ID) {
+			continue
+		}
+		models = append(models, entry.ID)
+	}
+	return models, nil
 }
 
 // DefaultModel returns the default model.
@@ -366,3 +421,6 @@ Respond ONLY with the JSON object, no other text.`
 
 // Ensure Provider implements the AIProvider interface.
 var _ service.AIProvider = (*Provider)(nil)
+
+// Ensure Provider implements service.ModelLister
+var _ service.ModelLister = (*Provider)(nil)

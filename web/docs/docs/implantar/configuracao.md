@@ -235,6 +235,19 @@ Todos opcionais. Sem nenhum, os recursos de IA dos bots ficam indisponíveis.
 | `ANTHROPIC_DEFAULT_MODEL` | Modelo padrão. |
 | `OLLAMA_BASE_URL` | Endereço de um servidor Ollama. O provedor é sempre registrado; fica disponível quando o endereço responde. |
 | `OLLAMA_DEFAULT_MODEL` | Modelo padrão. |
+| `OPENROUTER_API_KEY` | Registra o provedor OpenRouter. |
+| `OPENCODE_API_KEY` | Registra os provedores Opencode Go e Opencode Zen (a mesma chave vale para os dois). |
+
+As chaves de API acima são **bootstrap/fallback**: lidas uma vez no boot — mudar exige
+reiniciar o backend. Os tokens globais também são gerenciados pela UI do painel
+(**Configurações → Provedores de IA**; exige papel admin/owner) e ficam cifrados
+(AES-256-GCM) na tabela `ai_provider_credentials`, criada pela migration `00021`,
+aplicada automaticamente na inicialização (`RunMigrations`) — mudança pela UI vale na
+hora. A precedência efetiva é **token do bot > credencial global da UI > env**
+(operações sem bot: global da UI > env); cada bot tem sua própria credencial
+(`provider_api_key`) e trocar de provedor não herda o token antigo. `Ollama` e
+`Custom` têm token opcional; `Custom` só por bot (sem credencial global). A env não
+pode ser "desconectada" pela UI: remover o token na UI volta a usar a env.
 
 ## Observabilidade
 

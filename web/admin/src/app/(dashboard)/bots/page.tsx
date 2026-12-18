@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslations } from 'next-intl'
 import {
@@ -24,6 +24,8 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ProviderTokenField } from '@/components/provider-token-field'
+import { ModelCombobox } from '@/components/model-combobox'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -61,7 +63,15 @@ import { useToast } from '@/hooks/use-toast'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
-import type { Bot, BotType, AIProvider, CreateBotInput, PaginatedResponse } from '@/types'
+import type {
+  Bot,
+  BotType,
+  AIProvider,
+  CreateBotInput,
+  PaginatedResponse,
+  AIProviderInfo,
+  AIProviderValidateResponse,
+} from '@/types'
 import { useRouter } from 'next/navigation'
 
 /**
@@ -89,44 +99,6 @@ const botTypeIcons: Record<BotType, { icon: React.ReactNode; color: string; bgCo
     bgColor: 'bg-amber-500/10',
   },
 }
-
-/**
- * AI Provider configurations
- */
-const providerConfigs: Record<AIProvider, { label: string; models: string[] }> = {
-  openai: {
-    label: 'OpenAI',
-    models: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-  },
-  anthropic: {
-    label: 'Anthropic',
-    models: ['claude-3-opus', 'claude-3-sonnet', 'claude-3-haiku'],
-  },
-  ollama: {
-    label: 'Ollama (Local)',
-    models: ['llama2', 'mistral', 'codellama'],
-  },
-  openrouter: {
-    label: 'OpenRouter',
-    models: ['openai/gpt-4o-mini', 'openai/gpt-6.3-astra', 'deepseek/deepseek-v4.1-flash-1214'],
-  },
-  'opencode-go': {
-    label: 'Opencode Go',
-    models: ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'glm-5.3'],
-  },
-  'opencode-zen': {
-    label: 'Opencode Zen',
-    models: ['deepseek-v4.1-flash-free', 'claude-sonnet-4-6'],
-  },
-  custom: {
-    label: 'Custom',
-    models: [],
-  },
-}
-
-// Providers whose model list is served dynamically by the backend; the static
-// list above is only their fallback.
-const DYNAMIC_MODEL_PROVIDERS: AIProvider[] = ['openrouter', 'opencode-go', 'opencode-zen']
 
 /**
  * Status Badge
@@ -157,6 +129,7 @@ function BotCard({
   onActivate,
   onDeactivate,
   onDelete,
+  providerLabel,
   t,
   tCommon,
 }: {
@@ -164,6 +137,7 @@ function BotCard({
   onActivate: () => void
   onDeactivate: () => void
   onDelete: () => void
+  providerLabel?: string
   t: (key: string) => string
   tCommon: (key: string) => string
 }) {
@@ -187,7 +161,7 @@ function BotCard({
             <div>
               <CardTitle className="text-base">{bot.name}</CardTitle>
               <CardDescription className="text-xs">
-                {providerConfigs[bot.provider]?.label} / {bot.model}
+                {providerLabel ?? bot.provider} / {bot.model}
               </CardDescription>
             </div>
           </div>
@@ -248,104 +222,110 @@ function CreateBotDialog({
   open,
   onOpenChange,
   onSuccess,
+  providers,
   t,
   tCommon,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   onSuccess: () => void
+  providers: AIProviderInfo[]
   t: (key: string) => string
   tCommon: (key: string) => string
 }) {
+  const tSettingsAi = useTranslations('settings.aiProviders')
   const [formData, setFormData] = useState<CreateBotInput>({
     name: '',
     type: 'customer_service',
     provider: 'openai',
-    model: 'gpt-4',
+    model: '',
   })
 
   const queryClient = useQueryClient()
 
   const { toast } = useToast()
-  const [customModels, setCustomModels] = useState<string[]>([])
+  // Write-only per-bot token: never prefilled; empty means "no override"
+  // (non-custom) or "endpoint without authentication" (custom).
+  const [token, setToken] = useState('')
+  // Models listed by the validate endpoint for the current provider.
+  const [models, setModels] = useState<string[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
+  const [validating, setValidating] = useState(false)
+  // Guards stale responses: any change to the inputs discovery depends on
+  // bumps the id, dropping late answers bound to a previous credential or
+  // endpoint.
   const modelsRequestRef = useRef(0)
 
-  // Models discovered by the custom endpoint or the dynamic provider catalog.
+  const selectedProvider = providers.find((provider) => provider.name === formData.provider)
+
   // Any change to the inputs used by discovery invalidates the listed models
-  // and any in-flight response bound to the previous destination/credential.
-  const invalidateCustomModels = () => {
+  // and the selection, and drops any in-flight response.
+  const clearDiscovery = () => {
     modelsRequestRef.current += 1
-    setCustomModels([])
+    setModels([])
     setModelsLoading(false)
+    setValidating(false)
+    setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
   }
 
-  // Dynamic provider catalog: on error or empty list the static fallback stays
-  // in place (customModels remains []); the selection is never changed here.
-  const fetchDynamicModels = async (provider: AIProvider) => {
+  // Silent auto-load when the dialog opens or the provider changes: the
+  // effective global/env credential lists the models. Failure (or a missing
+  // required credential) leaves the combobox empty without a toast — the
+  // user retries with [Validar].
+  useEffect(() => {
+    if (!open) return
     const requestId = ++modelsRequestRef.current
+    setModels([])
+    setModelsLoading(true)
+    api
+      .post<AIProviderValidateResponse>(`/ai/providers/${formData.provider}/validate`, {})
+      .then((data) => {
+        if (requestId !== modelsRequestRef.current) return
+        setModels(data.models ?? [])
+      })
+      .catch(() => {
+        if (requestId !== modelsRequestRef.current) return
+        setModels([])
+      })
+      .finally(() => {
+        if (requestId === modelsRequestRef.current) setModelsLoading(false)
+      })
+  }, [open, formData.provider])
+
+  // [Validar] sends the typed token (custom trims like today) or, when the
+  // field is empty, the effective global/env credential; a custom validate
+  // also carries the endpoint URL.
+  const handleValidate = async () => {
+    const provider = formData.provider
+    const isCustom = provider === 'custom'
+    const typedToken = token.trim()
+    const body: { api_key?: string; base_url?: string } = {}
+    if (typedToken) body.api_key = typedToken
+    if (isCustom) body.base_url = (formData.custom_base_url ?? '').trim()
+    const requestId = ++modelsRequestRef.current
+    setValidating(true)
     setModelsLoading(true)
     try {
-      const data = await api.get<{ models: string[] }>(`/ai/providers/${provider}/models`)
+      const data = await api.post<AIProviderValidateResponse>(
+        `/ai/providers/${provider}/validate`,
+        body,
+      )
       if (requestId !== modelsRequestRef.current) return
-      const models = data.models ?? []
-      if (models.length === 0) return // static fallback stays in place
-      setCustomModels(models)
+      const list = data.models ?? []
+      setModels(list)
+      // Keep the selection only while it still belongs to the listed models.
+      setFormData((prev) => (list.includes(prev.model) ? prev : { ...prev, model: '' }))
+      toast({ title: t('tokenAccepted') })
     } catch {
-      // keep the static fallback
-    } finally {
-      if (requestId === modelsRequestRef.current) setModelsLoading(false)
-    }
-  }
-
-  // Only absolute http(s) endpoints with an explicit host are accepted, as the
-  // backend normalizes the URL: the browser parser infers a host from
-  // `https:///example.com`, which the backend rejects for missing host.
-  const isCustomUrl = (value: string) => {
-    const raw = value.trim()
-    // The host must start right after :// and end at /, ? or #.
-    if (!/^https?:\/\/[^\/?#\s]+($|[\/?#])/i.test(raw)) return false
-    try {
-      return new URL(raw).hostname !== ''
-    } catch {
-      return false
-    }
-  }
-
-  // shortcut: generic error toast, no validation i18n key yet; switch to specific keys when the locale adds them.
-  const showValidationError = () =>
-    toast({ title: tCommon('error'), description: tCommon('error'), variant: 'error' })
-
-  // Ver modelos: lista os modelos do endpoint digitado com o token digitado.
-  // A resposta atrasada de uma consulta anterior é descartada pelo request id.
-  const handleViewModels = async () => {
-    const baseUrl = (formData.custom_base_url ?? '').trim()
-    if (!isCustomUrl(baseUrl)) {
-      showValidationError()
-      return
-    }
-    const apiKey = formData.custom_api_key ?? ''
-    const requestId = ++modelsRequestRef.current
-    setModelsLoading(true)
-    try {
-      const data = await api.post<{ models: { id: string }[] }>('/ai/custom-models', {
-        base_url: baseUrl,
-        api_key: apiKey,
-      })
       if (requestId !== modelsRequestRef.current) return
-      const ids = (data.models ?? []).map((m) => m.id)
-      setCustomModels(ids)
-      // Keep the selection only while it still belongs to the discovered list.
-      setFormData((prev) => (ids.includes(prev.model) ? prev : { ...prev, model: ids[0] ?? '' }))
-    } catch (err) {
-      if (requestId !== modelsRequestRef.current) return
-      toast({
-        title: tCommon('error'),
-        description: err instanceof Error ? err.message : String(err),
-        variant: 'error',
-      })
+      setModels([])
+      setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
+      toast({ title: t('tokenRejected'), variant: 'error' })
     } finally {
-      if (requestId === modelsRequestRef.current) setModelsLoading(false)
+      if (requestId === modelsRequestRef.current) {
+        setValidating(false)
+        setModelsLoading(false)
+      }
     }
   }
 
@@ -355,60 +335,59 @@ function CreateBotDialog({
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.all })
       onOpenChange(false)
       modelsRequestRef.current += 1
-      setCustomModels([])
+      setModels([])
       setModelsLoading(false)
+      setValidating(false)
+      setToken('')
       setFormData({
         name: '',
         type: 'customer_service',
         provider: 'openai',
-        model: 'gpt-4',
-        custom_base_url: '',
-        custom_api_key: '',
+        model: '',
       })
       onSuccess()
     },
   })
 
-  // Custom credentials only travel with the custom provider; the hidden
-  // fields stay out of the payload for the built-in providers.
+  // The typed token travels as the per-bot override only for non-custom
+  // providers; custom keeps its existing endpoint/token fields — an empty
+  // token means the endpoint runs without authentication (create has no
+  // stored token to clear, so tokenless never applies here).
   const buildCreatePayload = (): CreateBotInput => {
+    const typedToken = token.trim()
     const payload: CreateBotInput = {
       name: formData.name,
       type: formData.type,
       provider: formData.provider,
       model: formData.model,
     }
-    if (formData.provider !== 'custom') return payload
-    return {
-      ...payload,
-      custom_base_url: (formData.custom_base_url ?? '').trim(),
-      custom_api_key: formData.custom_api_key ?? '',
+    if (formData.provider === 'custom') {
+      return {
+        ...payload,
+        custom_base_url: (formData.custom_base_url ?? '').trim(),
+        custom_api_key: typedToken,
+      }
     }
+    if (typedToken) payload.provider_api_key = typedToken
+    return payload
   }
 
-  const isDynamicProvider = DYNAMIC_MODEL_PROVIDERS.includes(formData.provider)
-  const availableModels =
-    isDynamicProvider && customModels.length
-      ? customModels
-      : (providerConfigs[formData.provider]?.models ?? [])
-  const invalidDynamicModel =
-    isDynamicProvider && !modelsLoading && !availableModels.includes(formData.model)
+  // Save stays blocked while the model is empty or outside the listed models
+  // (an empty list is not applicable) and for "required" providers without an
+  // effective credential — a typed token counts; the backend is the authority.
+  const missingCredential =
+    selectedProvider?.credential_policy === 'required' &&
+    !selectedProvider?.configured &&
+    !token.trim()
+  const canSubmit =
+    !!formData.name &&
+    !!formData.model &&
+    (models.length === 0 || models.includes(formData.model)) &&
+    !missingCredential
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (isDynamicProvider && (modelsLoading || invalidDynamicModel)) return
-    if (formData.provider === 'custom') {
-      const model = formData.model
-      // trim() only detects blank; the ID is compared and sent verbatim.
-      if (
-        !isCustomUrl((formData.custom_base_url ?? '').trim()) ||
-        !model.trim() ||
-        !customModels.includes(model)
-      ) {
-        showValidationError()
-        return
-      }
-    }
+    if (!canSubmit) return
     createMutation.mutate(buildCreatePayload())
   }
 
@@ -469,59 +448,53 @@ function CreateBotDialog({
                 <Select
                   value={formData.provider}
                   onValueChange={(value: AIProvider) => {
-                    const newModels = providerConfigs[value]?.models || []
-                    invalidateCustomModels()
-                    setFormData({
-                      ...formData,
-                      provider: value,
-                      model: newModels[0] || '',
-                    })
-                    if (DYNAMIC_MODEL_PROVIDERS.includes(value)) {
-                      void fetchDynamicModels(value)
-                    }
+                    clearDiscovery()
+                    setToken('')
+                    setFormData((prev) => ({ ...prev, provider: value }))
                   }}
                 >
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {Object.entries(providerConfigs).map(([key, config]) => (
-                      <SelectItem key={key} value={key}>
-                        {config.label}
+                    {providers.map((provider) => (
+                      <SelectItem key={provider.name} value={provider.name}>
+                        {provider.label}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </div>
 
-              {formData.provider !== 'custom' && (
-                <div className="grid gap-2">
-                  <Label htmlFor="model">{t('model')}</Label>
-                  <Select
-                    value={formData.model}
-                    onValueChange={(value) => setFormData({ ...formData, model: value })}
-                  >
-                    <SelectTrigger aria-invalid={invalidDynamicModel}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {availableModels.map((model) => (
-                        <SelectItem key={model} value={model}>
-                          {model}
-                        </SelectItem>
-                      ))}
-                      {invalidDynamicModel && formData.model && (
-                        <SelectItem key={formData.model} value={formData.model} disabled>
-                          {formData.model}
-                        </SelectItem>
-                      )}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
+              <div className="grid gap-2">
+                <Label htmlFor="model">{t('model')}</Label>
+                <ModelCombobox
+                  models={models}
+                  value={formData.model}
+                  onChange={(model) => setFormData((prev) => ({ ...prev, model }))}
+                  placeholder={t('modelPlaceholder')}
+                  emptyText={t('noModelsFound')}
+                  clearLabel={t('clearModel')}
+                  loading={modelsLoading}
+                />
+              </div>
             </div>
-            {formData.provider === 'custom' && (
-              <div className="grid gap-4 rounded-lg border p-4">
+
+            <div className="grid gap-4 rounded-lg border p-4">
+              <ProviderTokenField
+                label={t('providerToken')}
+                optionalLabel={t('providerTokenOptional')}
+                value={token}
+                onValueChange={(value) => {
+                  setToken(value)
+                  clearDiscovery()
+                }}
+                onValidate={() => void handleValidate()}
+                validating={validating}
+                optional={selectedProvider?.credential_policy === 'optional'}
+                placeholder={tSettingsAi('tokenPlaceholderSet')}
+              />
+              {formData.provider === 'custom' && (
                 <div className="grid gap-2">
                   <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
                   <Input
@@ -530,54 +503,14 @@ function CreateBotDialog({
                     placeholder="https://api.exemplo.com/v1"
                     value={formData.custom_base_url ?? ''}
                     onChange={(e) => {
-                      invalidateCustomModels()
-                      setFormData((prev) => ({ ...prev, custom_base_url: e.target.value, model: '' }))
+                      clearDiscovery()
+                      setFormData((prev) => ({ ...prev, custom_base_url: e.target.value }))
                     }}
                     required
                   />
                 </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-api-key">{t('customApiKey')}</Label>
-                  <Input
-                    id="custom-api-key"
-                    type="password"
-                    value={formData.custom_api_key ?? ''}
-                    onChange={(e) => {
-                      invalidateCustomModels()
-                      setFormData((prev) => ({ ...prev, custom_api_key: e.target.value, model: '' }))
-                    }}
-                  />
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-model">{t('model')}</Label>
-                  <div className="flex gap-2">
-                    <Select
-                      value={formData.model}
-                      onValueChange={(value) => setFormData({ ...formData, model: value })}
-                    >
-                      <SelectTrigger className="flex-1">
-                        <SelectValue placeholder={t('customNoModels')} />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {customModels.map((model) => (
-                          <SelectItem key={model} value={model}>
-                            {model}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={handleViewModels}
-                      disabled={modelsLoading || !formData.custom_base_url}
-                    >
-                      {t('customViewModels')}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           <DialogFooter>
@@ -586,11 +519,7 @@ function CreateBotDialog({
             </Button>
             <Button
               type="submit"
-              disabled={
-                createMutation.isPending ||
-                !formData.name ||
-                (isDynamicProvider && (modelsLoading || invalidDynamicModel))
-              }
+              disabled={createMutation.isPending || !canSubmit}
             >
               {createMutation.isPending ? t('creating') : t('createBot')}
             </Button>
@@ -621,6 +550,14 @@ export default function BotsPage() {
   })
 
   const bots = data?.data ?? []
+
+  // Provider registry (labels, credential policy) drives the bot cards and
+  // the create form; nothing static in this page.
+  const { data: providersData } = useQuery({
+    queryKey: queryKeys.ai.providers(),
+    queryFn: () => api.get<{ providers: AIProviderInfo[] }>('/ai/providers'),
+  })
+  const providers = providersData?.providers ?? []
 
   // Activate mutation
   const activateMutation = useMutation({
@@ -733,6 +670,7 @@ export default function BotsPage() {
                 onActivate={() => activateMutation.mutate(bot.id)}
                 onDeactivate={() => deactivateMutation.mutate(bot.id)}
                 onDelete={() => setBotToDelete(bot)}
+                providerLabel={providers.find((provider) => provider.name === bot.provider)?.label}
                 t={t}
                 tCommon={tCommon}
               />
@@ -791,6 +729,7 @@ export default function BotsPage() {
         open={createDialogOpen}
         onOpenChange={setCreateDialogOpen}
         onSuccess={() => {}}
+        providers={providers}
         t={t}
         tCommon={tCommon}
       />
