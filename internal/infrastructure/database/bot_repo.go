@@ -197,6 +197,15 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to encrypt bot secrets")
 	}
 
+	savedProviderKey, preserveProviderKey, clearProviderKey, err := prepareProviderAPIKeyForUpdate(r.enc, bot.Config)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to encrypt bot secrets")
+	}
+	// $5 carries the provider_api_key value to persist: the fresh ciphertext on
+	// replace, empty on preserve/clear, where the outer CASE restores or removes
+	// the stored value atomically in SQL.
+	configToSave.ProviderAPIKey = savedProviderKey
+
 	config, err := json.Marshal(configToSave)
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to marshal config")
@@ -209,13 +218,33 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			provider = $3,
 			model = $4,
 			config = CASE
-				WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
-				WHEN $7::boolean THEN CASE
-					WHEN COALESCE(b.config, '{}'::jsonb) ? 'custom_api_key'
-					THEN ($5::jsonb - 'custom_api_key') || jsonb_build_object('custom_api_key', COALESCE(b.config, '{}'::jsonb) -> 'custom_api_key')
-					ELSE ($5::jsonb - 'custom_api_key')
-				END
-				ELSE $5::jsonb
+				WHEN $15::boolean THEN (CASE
+					WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
+					WHEN $7::boolean THEN CASE
+						WHEN COALESCE(b.config, '{}'::jsonb) ? 'custom_api_key'
+						THEN ($5::jsonb - 'custom_api_key') || jsonb_build_object('custom_api_key', COALESCE(b.config, '{}'::jsonb) -> 'custom_api_key')
+						ELSE ($5::jsonb - 'custom_api_key')
+					END
+					ELSE $5::jsonb
+				END) - 'provider_api_key'
+				WHEN $14::boolean AND (COALESCE(b.config, '{}'::jsonb) ? 'provider_api_key') THEN (CASE
+					WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
+					WHEN $7::boolean THEN CASE
+						WHEN COALESCE(b.config, '{}'::jsonb) ? 'custom_api_key'
+						THEN ($5::jsonb - 'custom_api_key') || jsonb_build_object('custom_api_key', COALESCE(b.config, '{}'::jsonb) -> 'custom_api_key')
+						ELSE ($5::jsonb - 'custom_api_key')
+					END
+					ELSE $5::jsonb
+				END) || jsonb_build_object('provider_api_key', COALESCE(b.config, '{}'::jsonb) -> 'provider_api_key')
+				ELSE (CASE
+					WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
+					WHEN $7::boolean THEN CASE
+						WHEN COALESCE(b.config, '{}'::jsonb) ? 'custom_api_key'
+						THEN ($5::jsonb - 'custom_api_key') || jsonb_build_object('custom_api_key', COALESCE(b.config, '{}'::jsonb) -> 'custom_api_key')
+						ELSE ($5::jsonb - 'custom_api_key')
+					END
+					ELSE $5::jsonb
+				END)
 			END,
 			status = $8,
 			channels = $9,
@@ -245,6 +274,14 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// any difference (including a cosmetic one) counts as a destination change
 	// and a concurrent rotation matches nothing, surfacing the conflict below.
 	// $5 still carries the URL the caller wants to store.
+	//
+	// $14 preserves and $15 clears the stored provider_api_key, mirroring the
+	// custom pair's SQL modes but with no destination guard: provider credentials
+	// are not bound to a URL, so these two parameters transform the computed
+	// config only and never join the WHERE clause above. On preserve/clear $5
+	// carries an empty provider_api_key and SQL restores it (preserve, when a key
+	// is stored) or removes it (clear) atomically; on replace $5 carries the fresh
+	// ciphertext, so the computed config already holds the new value.
 	expectedURL := bot.Config.CustomBaseURL
 	if bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != "" {
 		expectedURL = bot.Config.OriginalCustomBaseURL
@@ -264,6 +301,8 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		bot.ID,
 		bot.TenantID,
 		expectedURL,
+		preserveProviderKey,
+		clearProviderKey,
 	)
 
 	if err != nil {

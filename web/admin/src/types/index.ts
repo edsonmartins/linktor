@@ -656,6 +656,27 @@ export type BotType = 'customer_service' | 'sales' | 'faq' | 'custom'
 export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom' | 'openrouter' | 'opencode-go' | 'opencode-zen'
 export type EscalationRuleType = 'low_confidence' | 'sentiment' | 'keyword' | 'intent' | 'user_request'
 
+export type AICredentialPolicy = 'required' | 'optional' | 'none'
+export type AICredentialSource = 'ui' | 'env' | 'none'
+
+// AI provider catalog entry. GET /ai/providers returns every field; the
+// settings list (GET /settings/ai-providers) omits available, models and
+// default_model, so those are optional here.
+export interface AIProviderInfo {
+  name: AIProvider
+  label: string
+  available?: boolean
+  default_model?: string
+  models?: string[]
+  credential_policy: AICredentialPolicy
+  global_credential: boolean
+  configured: boolean
+  source: AICredentialSource
+  has_stored_token: boolean
+}
+
+export interface AIProviderValidateResponse { provider: AIProvider; models: string[] }
+
 export type BotStatus = 'active' | 'inactive' | 'training'
 
 export interface Bot {
@@ -691,6 +712,9 @@ export interface BotConfig {
   // ("__redacted__") ou ausente; em edição, branco preserva o token salvo.
   custom_base_url?: string
   custom_api_key?: string
+  // Credencial própria do bot para o provedor do bot. Volta da API redigida
+  // ("__redacted__"); ao gravar, vazio ou redigido preserva o valor salvo.
+  provider_api_key?: string
 }
 
 export interface WorkingHours {
@@ -731,6 +755,7 @@ export interface CreateBotInput {
   model: string
   custom_base_url?: string
   custom_api_key?: string
+  provider_api_key?: string
   config?: Partial<BotConfig>
 }
 
@@ -741,6 +766,10 @@ export interface UpdateBotInput {
   model?: string
   custom_base_url?: string
   custom_api_key?: string
+  // Empty or redacted preserves the stored override; clear_provider_api_key
+  // removes it.
+  provider_api_key?: string
+  clear_provider_api_key?: boolean
   tokenless?: boolean
 }
 

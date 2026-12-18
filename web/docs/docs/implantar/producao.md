@@ -287,6 +287,14 @@ em [Configuração](./configuracao.md)):
 | Checagem do Redis em `/ready` | `REDIS_URL` (ex.: `redis://:${REDIS_PASSWORD}@redis:6379`) |
 | Restringir os tipos de canal | `LINKTOR_ENABLED_CHANNEL_TYPES` |
 
+As chaves de IA acima são bootstrap/fallback lidas uma vez no boot (mudar exige reiniciar o
+backend). Os tokens globais também podem ser definidos pela UI do painel (**Configurações →
+Provedores de IA**; exige papel admin/owner) e ficam cifrados (AES-256-GCM) na tabela
+`ai_provider_credentials` — a migration `00021` é aplicada automaticamente por
+`RunMigrations` na inicialização. Precedência efetiva: **token do bot > credencial global da
+UI > env**; remover o token na UI não "desconecta" a env — volta a usá-la. Detalhes em
+[Configuração](./configuracao.md).
+
 Depois de editar, aplique com `docker compose -f docker-compose.prod.yml --env-file ../.env up -d`.
 
 ## Expor os webhooks
