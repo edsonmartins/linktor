@@ -442,58 +442,30 @@ function CreateBotDialog({
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              <div className="grid gap-2">
-                <Label htmlFor="provider">{t('aiProvider')}</Label>
-                <Select
-                  value={formData.provider}
-                  onValueChange={(value: AIProvider) => {
-                    clearDiscovery()
-                    setToken('')
-                    setFormData((prev) => ({ ...prev, provider: value }))
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {providers.map((provider) => (
-                      <SelectItem key={provider.name} value={provider.name}>
-                        {provider.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="grid gap-2">
-                <Label htmlFor="model">{t('model')}</Label>
-                <ModelCombobox
-                  models={models}
-                  value={formData.model}
-                  onChange={(model) => setFormData((prev) => ({ ...prev, model }))}
-                  placeholder={t('modelPlaceholder')}
-                  emptyText={t('noModelsFound')}
-                  clearLabel={t('clearModel')}
-                  loading={modelsLoading}
-                />
-              </div>
+            <div className="grid gap-2">
+              <Label htmlFor="provider">{t('aiProvider')}</Label>
+              <Select
+                value={formData.provider}
+                onValueChange={(value: AIProvider) => {
+                  clearDiscovery()
+                  setToken('')
+                  setFormData((prev) => ({ ...prev, provider: value }))
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {providers.map((provider) => (
+                    <SelectItem key={provider.name} value={provider.name}>
+                      {provider.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
-            <div className="grid gap-4 rounded-lg border p-4">
-              <ProviderTokenField
-                label={t('providerToken')}
-                optionalLabel={t('providerTokenOptional')}
-                value={token}
-                onValueChange={(value) => {
-                  setToken(value)
-                  clearDiscovery()
-                }}
-                onValidate={() => void handleValidate()}
-                validating={validating}
-                optional={selectedProvider?.credential_policy === 'optional'}
-                placeholder={tSettingsAi('tokenPlaceholderSet')}
-              />
+            <div className="grid gap-4">
               {formData.provider === 'custom' && (
                 <div className="grid gap-2">
                   <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
@@ -510,6 +482,32 @@ function CreateBotDialog({
                   />
                 </div>
               )}
+              <ProviderTokenField
+                label={t('providerToken')}
+                optionalLabel={t('providerTokenOptional')}
+                value={token}
+                onValueChange={(value) => {
+                  setToken(value)
+                  clearDiscovery()
+                }}
+                onValidate={() => void handleValidate()}
+                validating={validating}
+                optional={selectedProvider?.credential_policy === 'optional'}
+                placeholder={tSettingsAi('tokenPlaceholderSet')}
+              />
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="model">{t('model')}</Label>
+              <ModelCombobox
+                models={models}
+                value={formData.model}
+                onChange={(model) => setFormData((prev) => ({ ...prev, model }))}
+                placeholder={t('modelPlaceholder')}
+                emptyText={t('noModelsFound')}
+                clearLabel={t('clearModel')}
+                loading={modelsLoading}
+              />
             </div>
           </div>
 
