@@ -33,7 +33,7 @@ func newGooseProvider(t *testing.T, db *PostgresDB) *goose.Provider {
 	return provider
 }
 
-func TestMigration00021_BackfillsPositionDeterministically(t *testing.T) {
+func TestMigration00022_BackfillsPositionDeterministically(t *testing.T) {
 	ctx := context.Background()
 	db, err := NewPostgresDB(testDBConfig(t))
 	if err != nil {
@@ -78,7 +78,7 @@ func TestMigration00021_BackfillsPositionDeterministically(t *testing.T) {
 	}
 
 	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("apply 00021: %v", err)
+		t.Fatalf("apply migrations: %v", err)
 	}
 
 	// Legados são lidos pelo repositório (size_bytes NULL vira 0; ordem por
