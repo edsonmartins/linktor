@@ -238,6 +238,12 @@ func main() {
 	logger.Info("Initializing AI services...")
 	aiFactory := service.GetAIProviderFactory()
 
+	// Deployment-level provider credentials stored through the admin UI
+	// (encrypted at rest) sit above the boot env snapshot in the factory
+	// resolution order (bot token > UI > env).
+	aiCredRepo := database.NewAIProviderCredentialRepository(db, encryptor)
+	aiFactory.SetCredentialStore(aiCredRepo)
+
 	// Outbound egress policy shared by custom discovery and per-bot inference.
 	// Local/private endpoints stay blocked unless the deployment explicitly
 	// opts in via the env var LINKTOR_AI_ALLOW_LOCAL_ENDPOINTS=true. This is the
@@ -252,47 +258,31 @@ func main() {
 		return buildCustomAIProvider(bot, aiAllowLocalEndpoints)
 	})
 
-	// Register OpenAI provider if configured
-	openAIKey := os.Getenv("OPENAI_API_KEY")
-	if openAIKey != "" {
-		openAIProvider := openai.NewProvider(&openai.ProviderConfig{
-			APIKey:       openAIKey,
-			OrgID:        os.Getenv("OPENAI_ORG_ID"),
-			DefaultModel: os.Getenv("OPENAI_DEFAULT_MODEL"),
-		})
-		aiFactory.Register(openAIProvider)
-		logger.Info("OpenAI provider registered")
-	} else {
-		logger.Warn("OpenAI API key not configured - AI features limited")
-	}
-
-	// Register Anthropic provider if configured
-	anthropicKey := os.Getenv("ANTHROPIC_API_KEY")
-	if anthropicKey != "" {
-		anthropicProvider := anthropic.NewProvider(&anthropic.ProviderConfig{
-			APIKey:       anthropicKey,
-			DefaultModel: os.Getenv("ANTHROPIC_DEFAULT_MODEL"),
-		})
-		aiFactory.Register(anthropicProvider)
-		logger.Info("Anthropic provider registered")
-	}
-
-	// Register Ollama provider (always available locally)
-	ollamaURL := os.Getenv("OLLAMA_BASE_URL")
-	ollamaProvider := ollama.NewProvider(&ollama.ProviderConfig{
-		BaseURL:      ollamaURL,
-		DefaultModel: os.Getenv("OLLAMA_DEFAULT_MODEL"),
+	// Boot env snapshot: credentials (secrets) and non-secret provider
+	// configuration. Providers are built on demand through the builders
+	// registered by registerAIProviderBuilders, so a missing credential only
+	// blocks that provider at resolution time instead of at boot.
+	aiFactory.SetEnvCredentials(map[entity.AIProviderType]string{
+		entity.AIProviderOpenAI:      os.Getenv("OPENAI_API_KEY"),
+		entity.AIProviderAnthropic:   os.Getenv("ANTHROPIC_API_KEY"),
+		entity.AIProviderOpenRouter:  os.Getenv("OPENROUTER_API_KEY"),
+		entity.AIProviderOpenCodeGo:  os.Getenv("OPENCODE_API_KEY"),
+		entity.AIProviderOpenCodeZen: os.Getenv("OPENCODE_API_KEY"),
 	})
-	aiFactory.Register(ollamaProvider)
-	if ollamaProvider.IsAvailable() {
-		logger.Info("Ollama provider registered and available")
-	} else {
-		logger.Info("Ollama provider registered but not available")
-	}
-
-	// Register dedicated global-credential providers (openrouter, opencode-go,
-	// opencode-zen) when their API keys are configured.
-	registerDedicatedAIProviders(aiFactory)
+	aiFactory.SetProviderEnvConfig(service.ProviderEnvConfig{
+		OpenAIOrgID:             os.Getenv("OPENAI_ORG_ID"),
+		OpenAIDefaultModel:      os.Getenv("OPENAI_DEFAULT_MODEL"),
+		AnthropicDefaultModel:   os.Getenv("ANTHROPIC_DEFAULT_MODEL"),
+		OllamaBaseURL:           os.Getenv("OLLAMA_BASE_URL"),
+		OllamaDefaultModel:      os.Getenv("OLLAMA_DEFAULT_MODEL"),
+		OpenRouterDefaultModel:  os.Getenv("OPENROUTER_DEFAULT_MODEL"),
+		OpenRouterSiteURL:       os.Getenv("OPENROUTER_SITE_URL"),
+		OpenRouterAppTitle:      os.Getenv("OPENROUTER_APP_TITLE"),
+		OpenCodeGoDefaultModel:  os.Getenv("OPENCODE_GO_DEFAULT_MODEL"),
+		OpenCodeZenDefaultModel: os.Getenv("OPENCODE_ZEN_DEFAULT_MODEL"),
+		AllowLocalEndpoints:     aiAllowLocalEndpoints,
+	})
+	registerAIProviderBuilders(aiFactory)
 
 	// Initialize conversation context service
 	contextService := service.NewConversationContextService(contextRepo, nil)
@@ -621,6 +611,8 @@ func main() {
 		generateAIResponseUC,
 		analyzeMessageUC,
 		escalateConversationUC,
+		botService,
+		aiEgressPolicy,
 	)
 
 	// Create knowledge handler
@@ -746,6 +738,7 @@ func main() {
 	cannedHandler := handlers.NewCannedResponseHandler(cannedService, auditService)
 	roleHandler := handlers.NewRoleHandler(roleService, auditService)
 	settingsHandler := handlers.NewSettingsHandler(settingsService, assignmentService, auditService)
+	aiProviderCredentialHandler := handlers.NewAIProviderCredentialHandler(aiFactory, aiCredRepo, auditService)
 	campaignHandler := handlers.NewCampaignHandler(campaignService, auditService)
 	permission := middleware.NewPermissionMiddleware(roleService)
 	auditMw := middleware.NewAuditMiddleware(auditService)
@@ -1561,6 +1554,7 @@ func main() {
 				ai.POST("/custom-models", botHandler.CustomModels)
 				ai.GET("/providers/:provider/models", aiHandler.GetModels)
 				ai.POST("/complete", aiHandler.Complete)
+				ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
 				ai.POST("/classify-intent", aiHandler.ClassifyIntent)
 				ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
 				ai.POST("/generate-response", aiHandler.GenerateResponse)
@@ -1791,6 +1785,9 @@ func main() {
 			{
 				settings.GET("", settingsHandler.Get)
 				settings.PUT("", authMiddleware.RequireRole("admin", "owner"), settingsHandler.Update)
+				settings.GET("/ai-providers", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.List)
+				settings.PUT("/ai-providers/:provider/token", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.SetToken)
+				settings.DELETE("/ai-providers/:provider/token", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.DeleteToken)
 			}
 			// Auto-assign a conversation to an available agent now
 			protected.POST("/conversations/:id/auto-assign", settingsHandler.AutoAssign)
@@ -2356,33 +2353,50 @@ func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AI
 	})
 }
 
-// registerDedicatedAIProviders registers the OpenRouter and Opencode Go/Zen
-// providers from env. OPENCODE_API_KEY registers both Opencode variants (the
-// same key serves Go and Zen). Missing or effectively empty keys (trailing
-// spaces/tabs trimmed) only warn (OpenAI pattern).
-func registerDedicatedAIProviders(aiFactory *service.AIProviderFactory) {
-	if key := egress.NormalizeAPIKey(os.Getenv("OPENROUTER_API_KEY")); key != "" {
-		aiFactory.Register(openrouter.NewProvider(&openrouter.ProviderConfig{
-			APIKey:       key,
-			DefaultModel: os.Getenv("OPENROUTER_DEFAULT_MODEL"),
-			SiteURL:      os.Getenv("OPENROUTER_SITE_URL"),
-			AppTitle:     os.Getenv("OPENROUTER_APP_TITLE"),
-		}))
-		logger.Info("OpenRouter provider registered")
-	} else {
-		logger.Warn("OpenRouter API key not configured - provider unavailable")
-	}
-	if key := egress.NormalizeAPIKey(os.Getenv("OPENCODE_API_KEY")); key != "" {
-		aiFactory.Register(opencode.NewGoProvider(&opencode.ProviderConfig{
-			APIKey:       key,
-			DefaultModel: os.Getenv("OPENCODE_GO_DEFAULT_MODEL"),
-		}))
-		aiFactory.Register(opencode.NewZenProvider(&opencode.ProviderConfig{
-			APIKey:       key,
-			DefaultModel: os.Getenv("OPENCODE_ZEN_DEFAULT_MODEL"),
-		}))
-		logger.Info("Opencode Go and Zen providers registered")
-	} else {
-		logger.Warn("OpenCode API key not configured - Opencode providers unavailable")
-	}
+// registerAIProviderBuilders registers one on-demand builder per global AI
+// provider. Each builder receives the effective credential (deployment store,
+// then boot env snapshot — the factory resolves the policy before building) and
+// the non-secret env snapshot; providers without a credential resolve on demand
+// and are blocked by the credential policy inside the factory, not at boot.
+func registerAIProviderBuilders(aiFactory *service.AIProviderFactory) {
+	aiFactory.RegisterBuilder(entity.AIProviderOpenAI, func(in service.ProviderBuildInput) service.AIProvider {
+		return openai.NewProvider(&openai.ProviderConfig{
+			APIKey:       in.Credential,
+			OrgID:        in.Env.OpenAIOrgID,
+			DefaultModel: in.Env.OpenAIDefaultModel,
+		})
+	})
+	aiFactory.RegisterBuilder(entity.AIProviderAnthropic, func(in service.ProviderBuildInput) service.AIProvider {
+		return anthropic.NewProvider(&anthropic.ProviderConfig{
+			APIKey:       in.Credential,
+			DefaultModel: in.Env.AnthropicDefaultModel,
+		})
+	})
+	aiFactory.RegisterBuilder(entity.AIProviderOllama, func(in service.ProviderBuildInput) service.AIProvider {
+		return ollama.NewProvider(&ollama.ProviderConfig{
+			APIKey:       in.Credential,
+			BaseURL:      in.Env.OllamaBaseURL,
+			DefaultModel: in.Env.OllamaDefaultModel,
+		})
+	})
+	aiFactory.RegisterBuilder(entity.AIProviderOpenRouter, func(in service.ProviderBuildInput) service.AIProvider {
+		return openrouter.NewProvider(&openrouter.ProviderConfig{
+			APIKey:       in.Credential,
+			DefaultModel: in.Env.OpenRouterDefaultModel,
+			SiteURL:      in.Env.OpenRouterSiteURL,
+			AppTitle:     in.Env.OpenRouterAppTitle,
+		})
+	})
+	aiFactory.RegisterBuilder(entity.AIProviderOpenCodeGo, func(in service.ProviderBuildInput) service.AIProvider {
+		return opencode.NewGoProvider(&opencode.ProviderConfig{
+			APIKey:       in.Credential,
+			DefaultModel: in.Env.OpenCodeGoDefaultModel,
+		})
+	})
+	aiFactory.RegisterBuilder(entity.AIProviderOpenCodeZen, func(in service.ProviderBuildInput) service.AIProvider {
+		return opencode.NewZenProvider(&opencode.ProviderConfig{
+			APIKey:       in.Credential,
+			DefaultModel: in.Env.OpenCodeZenDefaultModel,
+		})
+	})
 }

@@ -121,6 +121,20 @@ type BotConfig struct {
 	// snapshot loaded by the caller. It distinguishes "no snapshot supplied"
 	// (false) from "previous custom_base_url was empty" (true, empty value).
 	OriginalCustomBaseURLSet bool `json:"-"`
+	// ProviderAPIKey is a per-bot credential override for the bot's provider,
+	// encrypted at rest by BotRepository (when an encryptor is configured)
+	// and redacted from API responses by Bot.MarshalJSON.
+	ProviderAPIKey string `json:"provider_api_key,omitempty"`
+	// ClearProviderAPIKey is a write-only instruction for BotRepository.Update:
+	// when true the stored provider_api_key is removed instead of preserved.
+	// It is never serialized.
+	ClearProviderAPIKey bool `json:"-"`
+	// ProviderAPIKeyUnavailable is a transient marker set when a persisted
+	// ciphertext cannot be decrypted. It distinguishes an unavailable stored
+	// credential from a deliberately tokenless provider so inference refuses
+	// to send unauthenticated requests until the key is replaced. Never
+	// serialized.
+	ProviderAPIKeyUnavailable bool `json:"-"`
 }
 
 // Bot represents an AI chatbot configuration
@@ -138,14 +152,18 @@ type Bot struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 }
 
-// MarshalJSON redacts Config.CustomAPIKey from any serialized Bot so the token
-// never leaks through API responses. It operates on a copy: the in-memory
-// struct keeps the real value, so inference (AIProviderFactory.GetForBot) and
-// persistence (BotRepository marshals Config itself) are unaffected.
+// MarshalJSON redacts Config.CustomAPIKey and Config.ProviderAPIKey from any
+// serialized Bot so the tokens never leak through API responses. It operates
+// on a copy: the in-memory struct keeps the real value, so inference
+// (AIProviderFactory.GetForBot) and persistence (BotRepository marshals
+// Config itself) are unaffected.
 func (b Bot) MarshalJSON() ([]byte, error) {
 	type botAlias Bot
 	if b.Config.CustomAPIKey != "" {
 		b.Config.CustomAPIKey = RedactedSecret
+	}
+	if b.Config.ProviderAPIKey != "" {
+		b.Config.ProviderAPIKey = RedactedSecret
 	}
 	return json.Marshal(botAlias(b))
 }

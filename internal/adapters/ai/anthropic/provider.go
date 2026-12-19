@@ -4,12 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
 )
+
+// maxModelPages caps the /models pagination loop so a server that keeps
+// reporting more pages cannot drive an unbounded request loop.
+const maxModelPages = 50
 
 // Provider implements the AIProvider interface for Anthropic Claude
 type Provider struct {
@@ -64,6 +74,69 @@ func (p *Provider) DefaultModel() string {
 // IsAvailable checks if the provider is properly configured
 func (p *Provider) IsAvailable() bool {
 	return p.client.IsConfigured()
+}
+
+// ListModels lists the model ids the provider credential can access via the
+// Anthropic /models endpoint, following has_more/last_id pagination with the
+// after cursor up to maxModelPages (service.ModelLister). Empty ids, ids
+// longer than entity.MaxBotModelLength and ids echoing the credential in raw,
+// JSON-escaped or URL-encoded form are dropped; non-2xx, transport and
+// invalid-JSON failures are returned as sanitized upstream errors so the
+// credential never appears in error text or logs.
+func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
+	keyForms := upstreamerr.NewKeyForms(p.client.apiKey)
+	var models []string
+	after := ""
+	for page := 0; page < maxModelPages; page++ {
+		modelsURL := p.client.baseURL + "/models"
+		if after != "" {
+			modelsURL += "?after=" + url.QueryEscape(after)
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+		if err != nil {
+			return nil, upstreamerr.Transport(err)
+		}
+		p.client.setHeaders(httpReq)
+
+		resp, err := p.client.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, upstreamerr.Transport(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			httpErr := upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, false)
+			resp.Body.Close()
+			return nil, httpErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, egress.MaxResponseBytes))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, upstreamerr.Transport(readErr)
+		}
+
+		var payload struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, upstreamerr.InvalidResponse(err)
+		}
+
+		for _, entry := range payload.Data {
+			if entry.ID == "" || utf8.RuneCountInString(entry.ID) > entity.MaxBotModelLength || keyForms.Contains(entry.ID) {
+				continue
+			}
+			models = append(models, entry.ID)
+		}
+
+		if !payload.HasMore {
+			return models, nil
+		}
+		after = payload.LastID
+	}
+	return models, nil
 }
 
 // Complete generates a completion from messages
@@ -312,3 +385,6 @@ func extractJSON(s string) string {
 
 // Ensure Provider implements AIProvider interface
 var _ service.AIProvider = (*Provider)(nil)
+
+// Ensure Provider implements service.ModelLister
+var _ service.ModelLister = (*Provider)(nil)
