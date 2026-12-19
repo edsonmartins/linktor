@@ -88,6 +88,7 @@ migrations rodam na inicialização. Use uma imagem com `pgvector`.
 | `LINKTOR_REDIS_PORT` | `redis.port` | `6379` | Não | |
 | `LINKTOR_REDIS_PASSWORD` | `redis.password` | vazio | Se o Redis exigir | |
 | `LINKTOR_REDIS_DB` | `redis.db` | `0` | Não | |
+| `LINKTOR_RATE_LIMIT_REQUESTS_PER_MINUTE` | `rate_limit.requests_per_minute` | `100` | Não | Chamadas por minuto da API autenticada, **por tenant**: todas as chaves de API e todos os usuários do painel do tenant dividem a mesma conta. Passou disso, a API responde `429` com `Retry-After`. Login e webhooks têm limite próprio, que não muda com esta variável. |
 | `REDIS_URL` | — | vazio | Não | Cliente Redis **adicional**, no formato `redis://:senha@host:porta/db`. Liga o cache do VRE e dos papéis e inclui o Redis na checagem de `GET /ready`. Não substitui as variáveis acima. |
 
 ## NATS

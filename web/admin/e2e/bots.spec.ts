@@ -52,7 +52,7 @@ async function mockBots(page: Page) {
   )
 
   for (const endpoint of ['conversations', 'contacts', 'flows']) {
-    await page.route(`**/api/v1/${endpoint}**`, (route) =>
+    await page.route(`**/api/v1/${endpoint}`, (route) =>
       fulfillJson(route, { success: true, data: [] }),
     )
   }

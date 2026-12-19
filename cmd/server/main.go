@@ -316,6 +316,9 @@ func main() {
 	var vreService *service.VREService
 	var redisClient *redis.Client
 	var rateLimiter *middleware.RateLimiter
+	// apiRateLimiter caps the authenticated API per tenant
+	// (LINKTOR_RATE_LIMIT_REQUESTS_PER_MINUTE); login and webhooks keep rateLimiter.
+	var apiRateLimiter *middleware.RateLimiter
 
 	// Connect to Redis if configured (for VRE caching)
 	redisURL := os.Getenv("REDIS_URL")
@@ -343,7 +346,10 @@ func main() {
 	} else {
 		defer rateRedis.Close()
 		rateLimiter = middleware.NewRateLimiter(rateRedis, nil)
-		logger.Info("Redis connected for HTTP rate limiting")
+		apiRateLimiter = middleware.NewRateLimiter(rateRedis,
+			middleware.RateLimiterConfigPerMinute(cfg.RateLimit.RequestsPerMinute))
+		logger.Info(fmt.Sprintf("Redis connected for HTTP rate limiting (API: %d requests/min per tenant)",
+			middleware.RateLimiterConfigPerMinute(cfg.RateLimit.RequestsPerMinute).RequestsPerWindow))
 	}
 
 	// Create VRE service
@@ -1316,8 +1322,8 @@ func main() {
 		// Protected routes
 		protected := api.Group("")
 		protected.Use(authMiddleware.Authenticate())
-		if rateLimiter != nil {
-			protected.Use(rateLimiter.Limit())
+		if apiRateLimiter != nil {
+			protected.Use(apiRateLimiter.Limit())
 		}
 		{
 			// User info
