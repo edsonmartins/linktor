@@ -324,7 +324,6 @@ export default function BotDetailPage() {
     !selectedProviderInfo?.configured &&
     !token.trim() &&
     !hasOwnToken
-  const canSaveModel = validModel && !missingCredential
 
   // Silent auto-load when the bot opens or the provider changes: the
   // effective credential (the bot's stored override for this provider, then
@@ -366,6 +365,12 @@ export default function BotDetailPage() {
 
   const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
   const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  // An invalid custom URL blocks saving: handleSave only sends a normalized
+  // URL, so the edit would otherwise be dropped while the save looks done.
+  const customUrlValid =
+    activeProvider !== 'custom' ||
+    normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrlRaw) !== ''
+  const canSaveModel = validModel && !missingCredential && customUrlValid
 
   // Initialize state when bot loads
   useState(() => {

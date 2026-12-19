@@ -364,6 +364,29 @@ test.describe('Bots — custom provider', () => {
       )
     })
 
+    test('invalid URLs block saving instead of being dropped', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await mockProviders(page, discovery, bot.config.custom_base_url)
+      await openBotDetail(page, discovery, bot)
+
+      // Positive control: the pending change alone enables saving.
+      await page.locator('input[type="number"]').first().fill('2048')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      for (const bad of ['ftp://api.exemplo.com/v1', 'https://api.exemplo.com/v1?trace=1', '']) {
+        await detailUrlInput(page).fill(bad)
+        await expect(saveChangesButton(page)).toBeDisabled()
+      }
+
+      await detailUrlInput(page).fill('https://api.exemplo.com/v1')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      expect(caps.botPuts).toHaveLength(0)
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
     test('converts an openai bot to custom', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
