@@ -23,6 +23,11 @@ type CompletionRequest struct {
 	SystemPrompt string         `json:"system_prompt,omitempty"`
 	Tools        []*entity.Tool `json:"tools,omitempty"`       // Available tools for the AI
 	ToolChoice   string         `json:"tool_choice,omitempty"` // auto, none, required, or specific tool name
+
+	// ConversationID is the stable id of the conversation driving this
+	// completion (empty for conversation-less calls: bot test, intent/sentiment
+	// analysis). Gateways that route by session (Opencode Go) consume it.
+	ConversationID string `json:"conversation_id,omitempty"`
 }
 
 // CompletionResponse represents a response from AI completion

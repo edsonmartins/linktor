@@ -66,6 +66,48 @@ func TestProvider_Complete_CustomEndpointWithAndWithoutToken(t *testing.T) {
 	assert.Empty(t, gotAuth)
 }
 
+func TestProvider_Complete_IgnoresChoiceErrorWithoutOptIn(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		custom bool
+	}{{"legacy OpenAI", false}, {"custom", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"error":false}]}`))
+			}))
+			defer srv.Close()
+
+			p := NewProvider(&ProviderConfig{
+				APIKey: "sk-test", BaseURL: srv.URL, CustomEndpoint: tt.custom, AllowLocalEndpoints: true,
+			})
+			resp, err := p.Complete(context.Background(), &service.CompletionRequest{Model: "test"})
+			require.NoError(t, err)
+			assert.Equal(t, "ok", resp.Content)
+		})
+	}
+}
+
+func TestProvider_Complete_IgnoresTopLevelErrorWithoutOptIn(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		custom bool
+	}{{"legacy OpenAI", false}, {"custom", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"error":{"code":402,"message":"boom"},"choices":[{"message":{"content":"ok"}}]}`))
+			}))
+			defer srv.Close()
+
+			p := NewProvider(&ProviderConfig{
+				APIKey: "sk-test", BaseURL: srv.URL, CustomEndpoint: tt.custom, AllowLocalEndpoints: true,
+			})
+			resp, err := p.Complete(context.Background(), &service.CompletionRequest{Model: "test"})
+			require.NoError(t, err)
+			assert.Equal(t, "ok", resp.Content)
+		})
+	}
+}
+
 func TestProvider_Complete_UpstreamErrorNeverReflectsToken(t *testing.T) {
 	const secret = "sk-upstream-secret"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

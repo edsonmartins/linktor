@@ -4,6 +4,10 @@
 
 Applies to writing **code and plans only**. Specs from the `brainstorming` skill are NOT reviewed by a subagent: the skill's own self-review plus the user review gate is the gate for a spec.
 
+## Code graph index
+
+Before every `git commit`, the main agent MUST update the codebase index by running `code-review-graph update` at the repository root. If the tool reports that the graph was built on a different branch, run `code-review-graph build` instead.
+
 ## Development workflow
 
 The full cycle — spec → plan → code → pull request — MUST happen on its own branch, created from the latest `main` (one branch per spec; never work directly on `main`). Use the `using-git-worktrees` skill when isolation from the current workspace is needed.
