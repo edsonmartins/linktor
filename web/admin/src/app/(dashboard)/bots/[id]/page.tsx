@@ -22,6 +22,7 @@ import {
   Radio,
 } from 'lucide-react'
 import { Header } from '@/components/layout/header'
+import { CustomApiStyleField } from '@/components/custom-api-style-field'
 import { ProviderTokenField } from '@/components/provider-token-field'
 import { ModelCombobox } from '@/components/model-combobox'
 import { Button } from '@/components/ui/button'
@@ -53,7 +54,7 @@ import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/hooks/use-toast'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
 import type {
   Bot,
@@ -61,6 +62,7 @@ import type {
   BotTestInput,
   BotTestResult,
   Channel,
+  CustomAPIStyle,
   KnowledgeBase,
   PaginatedResponse,
   EscalationRule,
@@ -70,6 +72,21 @@ import type {
   AIProviderValidateResponse,
   UpdateBotInput,
 } from '@/types'
+
+// Save payload also carries the raw loaded endpoint settings the probe was
+// bound to, so the backend rejects a concurrent URL/style change with 409.
+type SaveBotInput = UpdateBotInput & {
+  original_custom_base_url?: string
+  original_custom_api_style?: string
+}
+
+// Raw stored custom endpoint settings captured when a probe succeeds; Save
+// compares against and binds to this baseline instead of a later refetch.
+type EndpointSnapshot = {
+  baseUrlRaw: string
+  apiStyleRaw: string
+  apiKeyRevision: number
+}
 
 // Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
 // valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
@@ -228,8 +245,13 @@ export default function BotDetailPage() {
   const { toast } = useToast()
   const [selectedProvider, setSelectedProvider] = useState<AIProvider | null>(null)
   // Write-only token: never prefilled with a saved token (the API only ever
-  // returns it redacted); empty means "keep the stored credential".
-  const [token, setToken] = useState('')
+  // returns it redacted); empty means "keep the stored credential". Bound to
+  // the provider it was typed for, so a refetch cannot send it to another one.
+  const [tokenDraft, setTokenDraft] = useState<{
+    provider: AIProvider
+    destination: string
+    value: string
+  } | null>(null)
   const [customTokenless, setCustomTokenless] = useState(false)
   // Pending "remove bot token": the update sends clear_provider_api_key
   // (non-custom) instead of a new key; custom clears via tokenless.
@@ -242,6 +264,12 @@ export default function BotDetailPage() {
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const modelsRequestRef = useRef(0)
 
+  // Local state for editing
+  const [config, setConfig] = useState<Partial<BotConfig>>({})
+  const [pendingStyleValidation, setPendingStyleValidation] = useState(false)
+  const [validatedProbeKey, setValidatedProbeKey] = useState<string | null>(null)
+  const [probeSnapshots, setProbeSnapshots] = useState<EndpointSnapshot | null>(null)
+
   // Any change to the inputs discovery depends on invalidates the listed
   // models and the selection, and drops any in-flight response.
   const clearDiscovery = () => {
@@ -250,6 +278,8 @@ export default function BotDetailPage() {
     setModelsLoading(false)
     setValidating(false)
     setSelectedModel(null)
+    setValidatedProbeKey(null)
+    setProbeSnapshots(null)
   }
 
   // Fetch bot
@@ -288,6 +318,59 @@ export default function BotDetailPage() {
   // token), so a switched-away model must not stay selected.
   const savedModel = bot && activeProvider === bot.provider ? bot.model : ''
   const activeModel = selectedModel ?? savedModel
+  const savedCustomApiStyle: CustomAPIStyle =
+    bot?.config?.custom_api_style === 'responses' ? 'responses' : 'chat_completions'
+  const savedCustomApiStyleRaw = bot?.config?.custom_api_style ?? ''
+  const hasSavedCustomApiStyle = Boolean(bot?.config?.custom_api_style)
+  // Non-secret counter of the stored credential, loaded with the bot. Echoed
+  // on save (Task 45) and bound into the probe key below so a cross-session
+  // token replacement cannot ride an old probe success.
+  const savedCustomApiKeyRevision = bot?.config?.custom_api_key_revision ?? 0
+  const activeCustomApiStyle: CustomAPIStyle = config.custom_api_style ?? savedCustomApiStyle
+  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
+  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  // The probe's captured snapshots stay the Save baseline; a background
+  // refetch must not rebase the write onto another session's endpoint.
+  const saveBaseline: EndpointSnapshot = probeSnapshots ?? {
+    baseUrlRaw: savedCustomBaseUrlRaw,
+    apiStyleRaw: savedCustomApiStyleRaw,
+    apiKeyRevision: savedCustomApiKeyRevision,
+  }
+  const currentCustomBaseUrlRaw = (config.custom_base_url ?? savedCustomBaseUrlRaw).trim()
+  const currentCustomBaseUrl = normalizeBaseUrl(currentCustomBaseUrlRaw)
+  const customDestination = currentCustomBaseUrl || currentCustomBaseUrlRaw
+  const tokenDestination = activeProvider === 'custom' ? customDestination : ''
+  // Guard the refetch render itself, then discard the draft so switching back cannot revive it.
+  const token = tokenDraft?.provider === activeProvider && tokenDraft.destination === tokenDestination
+    ? tokenDraft.value
+    : ''
+  const setToken = (value: string) =>
+    setTokenDraft(value ? { provider: activeProvider, destination: tokenDestination, value } : null)
+  useEffect(() => {
+    setTokenDraft(null)
+  }, [activeProvider, tokenDestination])
+  // The backend PUT treats the reserved redaction marker as "keep the stored
+  // token"; never probe or save it as a literal credential.
+  const customToken = token.trim() === '__redacted__' ? '' : token.trim()
+  // An unprobed draft may keep the persisted model and credential, but not
+  // silently move them to a different destination. In keep-stored mode the
+  // key also carries the loaded credential revision; a typed token or
+  // tokenless is its own credential and needs no revision binding.
+  const savedProbeKey = JSON.stringify([
+    savedCustomBaseUrl || savedCustomBaseUrlRaw.trim(), '', false, savedCustomApiStyle,
+    savedCustomApiKeyRevision,
+  ])
+  const currentProbeKey = JSON.stringify([
+    customDestination,
+    customToken,
+    customTokenless,
+    activeCustomApiStyle,
+    customToken === '' && !customTokenless ? savedCustomApiKeyRevision : 0,
+  ])
+  const styleNeedsValidation =
+    activeProvider === 'custom' &&
+    (pendingStyleValidation || currentProbeKey !== savedProbeKey) &&
+    validatedProbeKey !== currentProbeKey
   // The saved model stays selectable even when the listing fails: it is
   // offered as an option while it is the model saved for this provider.
   const modelOptions =
@@ -333,18 +416,36 @@ export default function BotDetailPage() {
   const loadedBotId = bot?.id
   useEffect(() => {
     if (!loadedBotId) return
+    // No automatic [Validar] when converting or reconverting to custom: the
+    // user must click [Validar] explicitly for the displayed style.
+    if (activeProvider === 'custom' && selectedProvider === 'custom') {
+      modelsRequestRef.current += 1
+      setModels([])
+      setModelsLoading(false)
+      return
+    }
     const requestId = ++modelsRequestRef.current
-    const body: Record<string, string | boolean> = { bot_id: botId }
+    let discovery: Promise<string[]>
     if (activeProvider === 'custom') {
-      body.base_url = (bot?.config?.custom_base_url ?? '').trim()
+      // Discovery only (GET /models): opening the page must not run the
+      // inference probe; [Validar] reserves probes for explicit validation.
+      discovery = api
+        .post<{ models: { id: string }[] }>('/ai/custom-models', {
+          bot_id: botId,
+          base_url: (bot?.config?.custom_base_url ?? '').trim(),
+        })
+        .then((data) => (data.models ?? []).map((model) => model.id))
+    } else {
+      discovery = api
+        .post<AIProviderValidateResponse>(`/ai/providers/${activeProvider}/validate`, { bot_id: botId })
+        .then((data) => data.models ?? [])
     }
     setModels([])
     setModelsLoading(true)
-    api
-      .post<AIProviderValidateResponse>(`/ai/providers/${activeProvider}/validate`, body)
-      .then((data) => {
+    discovery
+      .then((list) => {
         if (requestId !== modelsRequestRef.current) return
-        setModels(data.models ?? [])
+        setModels(list)
       })
       .catch(() => {
         if (requestId !== modelsRequestRef.current) return
@@ -357,20 +458,16 @@ export default function BotDetailPage() {
     // URL, tokenless) invalidate the list instead of re-fetching it.
   }, [loadedBotId, activeProvider])
 
-  // Local state for editing
-  const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [selectedChannels, setSelectedChannels] = useState<string[]>([])
   const [draftRules, setEscalationRules] = useState<EscalationRule[] | null>(null)
   const escalationRules = draftRules ?? bot?.config?.escalation_rules ?? []
 
-  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
-  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
   // An invalid custom URL blocks saving: handleSave only sends a normalized
   // URL, so the edit would otherwise be dropped while the save looks done.
-  const customUrlValid =
-    activeProvider !== 'custom' ||
-    normalizeBaseUrl(config.custom_base_url ?? savedCustomBaseUrlRaw) !== ''
+  const customUrlValid = activeProvider !== 'custom' || currentCustomBaseUrl !== ''
   const canSaveModel = validModel && !missingCredential && customUrlValid
+  // Validation gating blocks saving only; Test Bot tests the persisted bot.
+  const canSave = canSaveModel && !styleNeedsValidation
 
   // Initialize state when bot loads
   useState(() => {
@@ -388,10 +485,17 @@ export default function BotDetailPage() {
     setToken('')
     setClearProviderToken(false)
     setCustomTokenless(false)
+    setPendingStyleValidation(false)
+    setValidatedProbeKey(null)
+    setProbeSnapshots(null)
   }
 
   const updateConfigMutation = useMutation({
-    mutationFn: async (data: { config: Partial<BotConfig>; bot: UpdateBotInput }) => {
+    // The global single-retry default would resend the same stale revision
+    // echo after a 409 and fail identically; a conflict is not transient.
+    retry: (failureCount, error) =>
+      failureCount < 1 && !(error instanceof ApiError && error.status === 409),
+    mutationFn: async (data: { config: Partial<BotConfig>; bot: SaveBotInput }) => {
       const savedBot = Object.keys(data.bot).length
         ? await api.put<Bot>(`/bots/${botId}`, data.bot)
         : null
@@ -486,25 +590,43 @@ export default function BotDetailPage() {
   })
 
   const handleSave = () => {
-    if (!bot || !canSaveModel) return
-    const { custom_base_url, ...generalConfig } = config
-    const botPayload: UpdateBotInput = {}
+    if (!bot || !canSave) return
+    const { custom_base_url, custom_api_style, ...generalConfig } = config
+    const botPayload: SaveBotInput = {}
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
-      // Mesma URL validada/normalizada da descoberta; o backend rejeita a forma bruta.
+      // Endpoint fields are sent only for a genuinely new endpoint edit
+      // against the probe/loaded baseline; the canonical URL form is required
+      // (host case and default port preserved; the backend rejects the raw
+      // form). A partial-save retry rebased on the first PUT therefore stays
+      // revision-only.
+      const baselineUrl = normalizeBaseUrl(saveBaseline.baseUrlRaw)
+      const baselineStyle: CustomAPIStyle =
+        saveBaseline.apiStyleRaw === 'responses' ? 'responses' : 'chat_completions'
       const baseUrl = normalizeBaseUrl(custom_base_url ?? '')
-      // Compare against the saved URL normalized like the backend (host case
-      // and default port preserved): a trailing-slash edit is the same
-      // destination and isn't resent; any real change is sent in the
-      // canonical form without lowering the host or dropping the port.
-      if (baseUrl && baseUrl !== savedCustomBaseUrl) {
-        botPayload.custom_base_url = baseUrl
+      const urlEdited = Boolean(baseUrl && baseUrl !== baselineUrl)
+      const styleEdited = bot.provider !== 'custom' || activeCustomApiStyle !== baselineStyle
+      if (urlEdited) botPayload.custom_base_url = baseUrl
+      if (styleEdited) botPayload.custom_api_style = activeCustomApiStyle
+      // Bind the write to the raw snapshots the probe was bound to whenever
+      // Save relies on a successful probe — including the preserve-token path
+      // where the draft matches its settings — so a concurrent URL/style
+      // change is rejected with 409 instead of pairing the write with unprobed
+      // settings.
+      if (urlEdited || styleEdited || customToken || customTokenless || probeSnapshots) {
+        botPayload.original_custom_base_url = saveBaseline.baseUrlRaw
+        botPayload.original_custom_api_style = saveBaseline.apiStyleRaw
       }
       if (customTokenless) {
         botPayload.tokenless = true
-      } else if (token.trim()) {
-        botPayload.custom_api_key = token.trim()
+      } else if (customToken) {
+        botPayload.custom_api_key = customToken
+      } else {
+        // Preserve mode: echo the loaded credential revision so the backend
+        // 409s if another session replaced the token since this page's read
+        // (the old probe success never tested the new credential).
+        botPayload.custom_api_key_revision = saveBaseline.apiKeyRevision
       }
     } else if (clearProviderToken) {
       // Pending clear wins over a stale typed token: the two are mutually
@@ -530,13 +652,14 @@ export default function BotDetailPage() {
   // and keeps the selection while it is still listed; failure clears both.
   const handleValidate = async () => {
     if (!bot) return
-    const typedToken = token.trim()
+    const typedToken = activeProvider === 'custom' ? customToken : token.trim()
     const body: Record<string, string | boolean> = {}
     if (activeProvider === 'custom') {
-      body.base_url = (config.custom_base_url ?? bot.config?.custom_base_url ?? '').trim()
+      body.base_url = currentCustomBaseUrlRaw
+      body.api_style = activeCustomApiStyle
+      body.bot_id = botId
       if (typedToken) body.api_key = typedToken
       else if (customTokenless) body.tokenless = true
-      else body.bot_id = botId
     } else if (typedToken) {
       body.api_key = typedToken
     } else {
@@ -556,11 +679,22 @@ export default function BotDetailPage() {
       // A picked model not served by the current list is dropped; the
       // untouched state (null) keeps the bot's saved model selected.
       setSelectedModel((prev) => (prev !== null && !list.includes(prev) ? null : prev))
+      if (activeProvider === 'custom') {
+        setPendingStyleValidation(true)
+        setValidatedProbeKey(currentProbeKey)
+        setProbeSnapshots({
+          baseUrlRaw: savedCustomBaseUrlRaw,
+          apiStyleRaw: savedCustomApiStyleRaw,
+          apiKeyRevision: savedCustomApiKeyRevision,
+        })
+      }
       toast({ title: tBots('tokenAccepted') })
     } catch {
       if (requestId !== modelsRequestRef.current) return
       setModels([])
       setSelectedModel(null)
+      setValidatedProbeKey(null)
+      setProbeSnapshots(null)
       toast({ title: tBots('tokenRejected'), variant: 'error' })
     } finally {
       if (requestId === modelsRequestRef.current) {
@@ -676,7 +810,7 @@ export default function BotDetailPage() {
                 {tBots('activate')}
               </Button>
             )}
-            <Button onClick={handleSave} disabled={!hasChanges || !canSaveModel || updateConfigMutation.isPending}>
+            <Button onClick={handleSave} disabled={!hasChanges || !canSave || updateConfigMutation.isPending}>
               <Save className="h-4 w-4 mr-2" />
               {updateConfigMutation.isPending ? t('saving') : t('saveChanges')}
             </Button>
@@ -745,6 +879,20 @@ export default function BotDetailPage() {
                   <Select
                     value={activeProvider}
                     onValueChange={(value: AIProvider) => {
+                      if (value === 'custom' || activeProvider === 'custom') {
+                        setPendingStyleValidation(true)
+                        setValidatedProbeKey(null)
+                      }
+                      if (value === 'custom') {
+                        // Returning to custom restores the saved style instead of
+                        // keeping an abandoned unsaved draft.
+                        setConfig((prev) => {
+                          if (prev.custom_api_style === undefined) return prev
+                          const next = { ...prev }
+                          delete next.custom_api_style
+                          return next
+                        })
+                      }
                       setSelectedProvider(value)
                       // Switching provider clears the typed token, the listed
                       // models and the selection; the previous provider's
@@ -768,6 +916,20 @@ export default function BotDetailPage() {
                     </SelectContent>
                   </Select>
                 </div>
+
+                {activeProvider === 'custom' && (
+                  <CustomApiStyleField
+                    value={activeCustomApiStyle}
+                    legacyNote={!hasSavedCustomApiStyle}
+                    onChange={(style) => {
+                      clearDiscovery()
+                      setConfig({ ...config, custom_api_style: style })
+                      setPendingStyleValidation(true)
+                      setValidatedProbeKey(null)
+                      setHasChanges(true)
+                    }}
+                  />
+                )}
 
                 <div className="space-y-4">
                   {activeProvider === 'custom' && (

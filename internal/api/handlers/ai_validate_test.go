@@ -292,12 +292,25 @@ func TestValidateProviderModels_MutuallyExclusive(t *testing.T) {
 
 func TestValidate_CustomSameDestinationRule(t *testing.T) {
 	var hits atomic.Int32
-	var gotAuth string
+	var mu sync.Mutex
+	var getAuth, probeAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			mu.Lock()
+			getAuth = r.Header.Get("Authorization")
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			mu.Lock()
+			probeAuth = r.Header.Get("Authorization")
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer srv.Close()
 
@@ -307,17 +320,22 @@ func TestValidate_CustomSameDestinationRule(t *testing.T) {
 		Config: entity.BotConfig{CustomBaseURL: srv.URL + "/v1", CustomAPIKey: "sk-stored-custom-key"},
 	}
 
-	// Same destination after normalization uses the stored token.
+	// Same destination after normalization uses the stored token for BOTH the
+	// model listing (GET /v1/models) and the probe (POST /v1/chat/completions,
+	// the legacy style of a bot saved without api_style).
 	w := callValidate(t, h, "custom", ValidateProviderModelsRequest{BaseURL: srv.URL + "/v1/", BotID: "bot-1"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, "Bearer sk-stored-custom-key", gotAuth)
-	require.Equal(t, int32(1), hits.Load())
+	mu.Lock()
+	assert.Equal(t, "Bearer sk-stored-custom-key", getAuth)
+	assert.Equal(t, "Bearer sk-stored-custom-key", probeAuth)
+	mu.Unlock()
+	require.Equal(t, int32(2), hits.Load(), "GET /models + probe")
 
 	// A different destination without api_key/tokenless is rejected with no call.
 	w = callValidate(t, h, "custom", ValidateProviderModelsRequest{BaseURL: srv.URL + "/v2", BotID: "bot-1"})
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "base_url differs from the bot's configured endpoint")
-	assert.Equal(t, int32(1), hits.Load(), "rejected destination must not trigger an upstream call")
+	assert.Equal(t, int32(2), hits.Load(), "rejected destination must not trigger an upstream call")
 }
 
 func TestValidate_UnknownProvider400(t *testing.T) {

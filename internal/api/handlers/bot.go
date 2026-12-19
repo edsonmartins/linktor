@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
+	"github.com/msgfy/linktor/internal/adapters/ai/openai"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -54,6 +58,9 @@ type CreateBotRequest struct {
 	// Custom provider (provider == "custom")
 	CustomBaseURL string `json:"custom_base_url"`
 	CustomAPIKey  string `json:"custom_api_key"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); empty = legacy chat_completions.
+	CustomAPIStyle string `json:"custom_api_style"`
 
 	// ProviderAPIKey is the optional per-bot credential override for the
 	// bot's provider. Not accepted for custom, which authenticates with
@@ -76,6 +83,18 @@ type UpdateBotRequest struct {
 	CustomBaseURL *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); nil keeps the stored value.
+	CustomAPIStyle *string `json:"custom_api_style"`
+	// OriginalCustomBaseURL and OriginalCustomAPIStyle carry the raw loaded
+	// endpoint settings the caller's probe was bound to. When present, a
+	// concurrent stored URL/style change rejects the write with a conflict;
+	// omitted, the guard stays off.
+	OriginalCustomBaseURL  *string `json:"original_custom_base_url"`
+	OriginalCustomAPIStyle *string `json:"original_custom_api_style"`
+	// CustomAPIKeyRevision echoes the revision of the stored credential loaded
+	// with the bot; when set, a mismatch rejects the write with a conflict.
+	CustomAPIKeyRevision *int `json:"custom_api_key_revision"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
 
@@ -99,6 +118,9 @@ type UpdateBotConfigRequest struct {
 	KnowledgeBaseID     *string                 `json:"knowledge_base_id"`
 	Model               *string                 `json:"model"`
 	CustomBaseURL       *string                 `json:"custom_base_url"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); nil keeps the stored value.
+	CustomAPIStyle *string `json:"custom_api_style"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
@@ -222,6 +244,7 @@ func (h *BotHandler) Create(c *gin.Context) {
 		MaxTokens:      req.MaxTokens,
 		CustomBaseURL:  req.CustomBaseURL,
 		CustomAPIKey:   req.CustomAPIKey,
+		CustomAPIStyle: req.CustomAPIStyle,
 		ProviderAPIKey: req.ProviderAPIKey,
 	}
 
@@ -300,16 +323,20 @@ func (h *BotHandler) Update(c *gin.Context) {
 	}
 
 	input := &service.UpdateBotInput{
-		Name:            req.Name,
-		Model:           req.Model,
-		SystemPrompt:    req.SystemPrompt,
-		Temperature:     req.Temperature,
-		MaxTokens:       req.MaxTokens,
-		WelcomeMessage:  req.WelcomeMessage,
-		FallbackMessage: req.FallbackMessage,
-		CustomBaseURL:   req.CustomBaseURL,
-		CustomAPIKey:    req.CustomAPIKey,
-		Tokenless:       req.Tokenless,
+		Name:                   req.Name,
+		Model:                  req.Model,
+		SystemPrompt:           req.SystemPrompt,
+		Temperature:            req.Temperature,
+		MaxTokens:              req.MaxTokens,
+		WelcomeMessage:         req.WelcomeMessage,
+		FallbackMessage:        req.FallbackMessage,
+		CustomBaseURL:          req.CustomBaseURL,
+		CustomAPIKey:           req.CustomAPIKey,
+		CustomAPIStyle:         req.CustomAPIStyle,
+		CustomAPIKeyRevision:   req.CustomAPIKeyRevision,
+		OriginalCustomBaseURL:  req.OriginalCustomBaseURL,
+		OriginalCustomAPIStyle: req.OriginalCustomAPIStyle,
+		Tokenless:              req.Tokenless,
 
 		ProviderAPIKey:      req.ProviderAPIKey,
 		ClearProviderAPIKey: req.ClearProviderAPIKey,
@@ -563,6 +590,13 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	// The Set flag distinguishes a loaded empty URL from an absent snapshot.
 	config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
 	config.OriginalCustomBaseURLSet = true
+	// Same snapshot rules for the request style and the provider: a rotation
+	// committed after this handler's read must conflict instead of being
+	// overwritten. The service compares them against freshly loaded values.
+	config.OriginalCustomAPIStyle = bot.Config.CustomAPIStyle
+	config.OriginalCustomAPIStyleSet = true
+	config.OriginalProvider = string(bot.Provider)
+	config.OriginalProviderSet = true
 	var model *string
 	if req.SystemPrompt != nil {
 		config.SystemPrompt = *req.SystemPrompt
@@ -600,6 +634,12 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	if req.CustomBaseURL != nil {
 		config.CustomBaseURL = *req.CustomBaseURL
 	}
+	// An explicit style replaces the stored one; omission keeps the dormant
+	// stored style (CustomAPIStyleSet flags presence for the service).
+	if req.CustomAPIStyle != nil {
+		config.CustomAPIStyle = *req.CustomAPIStyle
+	}
+	config.CustomAPIStyleSet = req.CustomAPIStyle != nil
 	// Empty or redacted token preserves the stored one (repo preserves
 	// atomically); only a real value replaces it.
 	if req.CustomAPIKey != nil && *req.CustomAPIKey != "" && *req.CustomAPIKey != entity.RedactedSecret {
@@ -777,57 +817,136 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 	RespondSuccess(c, gin.H{"models": models})
 }
 
-// resolveCustomDiscoveryToken resolves the effective credential for custom
-// model discovery, shared by POST /ai/custom-models and the custom branch of
-// POST /ai/providers/:provider/validate: it normalizes baseURL, gates
+// resolveCustomDiscoveryToken keeps the 3-value contract used by
+// POST /ai/custom-models, delegating to resolveCustomDiscoveryWithBot.
+// Validation does not use this path: POST /ai/providers/:provider/validate
+// uses resolveCustomValidation, which always loads the authorized bot_id.
+func resolveCustomDiscoveryToken(c *gin.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, err error) {
+	normalizedURL, token, _, err = resolveCustomDiscoveryWithBot(c, botService, tenantID, baseURL, apiKey, botID, tokenless)
+	return normalizedURL, token, err
+}
+
+// resolveCustomDiscoveryWithBot resolves the effective credential for custom
+// model discovery (POST /ai/custom-models only): it normalizes baseURL, gates
 // API-key callers on bots:read when bot_id is used, validates an explicitly
 // supplied api_key with the same contract as save, and applies the
-// same-destination/tokenless rule for a bot's stored custom token. Stored
-// legacy tokens resolved via bot_id are intentionally not revalidated.
-func resolveCustomDiscoveryToken(c *gin.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, err error) {
+// same-destination/tokenless rule for a bot's stored custom token. An explicit
+// api_key wins without loading the bot (bot is nil); otherwise the referenced
+// bot is loaded once (tenant-scoped) and returned. Stored legacy tokens
+// resolved via bot_id are intentionally not revalidated. Validation
+// (POST /ai/providers/:provider/validate) uses resolveCustomValidation below.
+func resolveCustomDiscoveryWithBot(c *gin.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, bot *entity.Bot, err error) {
 	normalizedURL, err = egress.NormalizeBaseURL(baseURL)
 	if err != nil {
-		return "", "", errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error())
+		return "", "", nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error())
 	}
 
 	// Using a bot's stored credential requires bot authorization, not only the
 	// /ai group's ai:use scope. Human/JWT callers are not gated by scopes.
 	if botID != "" {
 		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
-			return "", "", errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead)
+			return "", "", nil, errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead)
 		}
 	}
 
 	// An explicitly supplied key must satisfy the same contract as save.
 	if apiKey != "" {
 		if err := service.ValidateCustomAPIKeyInput(apiKey); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 	}
 
-	switch {
-	case apiKey != "" && tokenless:
-		return "", "", errors.New(errors.ErrCodeValidation, "api_key and tokenless are mutually exclusive")
-	case apiKey != "":
-		return normalizedURL, apiKey, nil
-	case botID != "":
-		bot, err := botService.GetByTenantAndID(c.Request.Context(), tenantID, botID)
-		if err != nil {
-			return "", "", err
+	if apiKey != "" && tokenless {
+		return "", "", nil, errors.New(errors.ErrCodeValidation, "api_key and tokenless are mutually exclusive")
+	}
+
+	// An explicit api_key takes precedence over the bot lookup: POST
+	// /ai/custom-models stays unchanged (no bot read) when a key is supplied.
+	if apiKey != "" {
+		return normalizedURL, apiKey, nil, nil
+	}
+	if botID == "" {
+		return normalizedURL, "", nil, nil
+	}
+
+	// No explicit key: load the referenced bot once (tenant-scoped) and apply
+	// the stored-token destination/tokenless rules from this authorized record.
+	loaded, loadErr := botService.GetByTenantAndID(c.Request.Context(), tenantID, botID)
+	if loadErr != nil {
+		return "", "", nil, loadErr
+	}
+	bot = loaded
+	storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
+	sameDestination := normalizeErr == nil && storedURL == normalizedURL
+	if !sameDestination && !tokenless {
+		return "", "", nil, errors.New(errors.ErrCodeValidation, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless")
+	}
+	if sameDestination && !tokenless {
+		if bot.Config.CustomAPIKeyUnavailable {
+			return "", "", nil, errors.New(errors.ErrCodeValidation, "stored custom_api_key is unavailable; provide a new api_key or set tokenless")
 		}
-		storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
-		sameDestination := normalizeErr == nil && storedURL == normalizedURL
-		if !sameDestination && !tokenless {
-			return "", "", errors.New(errors.ErrCodeValidation, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless")
-		}
-		if sameDestination && !tokenless {
-			if bot.Config.CustomAPIKeyUnavailable {
-				return "", "", errors.New(errors.ErrCodeValidation, "stored custom_api_key is unavailable; provide a new api_key or set tokenless")
-			}
-			return normalizedURL, bot.Config.CustomAPIKey, nil
+		return normalizedURL, bot.Config.CustomAPIKey, bot, nil
+	}
+	return normalizedURL, "", bot, nil
+}
+
+// resolveCustomValidation is the credential/bot resolution used by
+// POST /ai/providers/:provider/validate (custom). Unlike
+// resolveCustomDiscoveryWithBot (used by /ai/custom-models, which never loads
+// the bot when an explicit api_key is supplied), it ALWAYS loads the authorized
+// bot_id (tenant-scoped, after the bots:read gate) so validation can read the
+// saved model for the empty-/models probe fallback and the stored style, while
+// the credential choice stays independent: explicit api_key wins, tokenless
+// sends no token, otherwise the stored-token destination rules apply.
+// The database lookup uses ctx (the caller's validation deadline); c is
+// only used to read the API-key scopes.
+func resolveCustomValidation(ctx context.Context, c *gin.Context, botService *service.BotServiceImpl, tenantID, baseURL, apiKey, botID string, tokenless bool) (normalizedURL, token string, bot *entity.Bot, err error) {
+	normalizedURL, err = egress.NormalizeBaseURL(baseURL)
+	if err != nil {
+		return "", "", nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url: "+err.Error())
+	}
+	if botID != "" {
+		if scopes, isAPIKey := middleware.GrantedScopes(c); isAPIKey && !middleware.HasScope(scopes, middleware.ScopeBotsRead) {
+			return "", "", nil, errors.New(errors.ErrCodeForbidden, "API key is missing the required scope: "+middleware.ScopeBotsRead)
 		}
 	}
-	return normalizedURL, "", nil
+	if apiKey != "" {
+		// The PUT semantics treat the redaction marker as "keep the stored
+		// token"; it must never pass as a literal probe credential.
+		if egress.NormalizeAPIKey(apiKey) == entity.RedactedSecret {
+			return "", "", nil, errors.New(errors.ErrCodeBadRequest, "custom_api_key must not be the reserved redaction marker")
+		}
+		if err := service.ValidateCustomAPIKeyInput(apiKey); err != nil {
+			return "", "", nil, err
+		}
+	}
+	if apiKey != "" && tokenless {
+		return "", "", nil, errors.New(errors.ErrCodeValidation, "api_key and tokenless are mutually exclusive")
+	}
+	if botID != "" {
+		loaded, loadErr := botService.GetByTenantAndID(ctx, tenantID, botID)
+		if loadErr != nil {
+			return "", "", nil, loadErr
+		}
+		bot = loaded
+	}
+	switch {
+	case apiKey != "":
+		return normalizedURL, apiKey, bot, nil
+	case tokenless:
+		return normalizedURL, "", bot, nil
+	case bot == nil:
+		return normalizedURL, "", nil, nil
+	}
+	storedURL, normalizeErr := egress.NormalizeBaseURL(bot.Config.CustomBaseURL)
+	sameDestination := normalizeErr == nil && storedURL == normalizedURL
+	if !sameDestination {
+		return "", "", nil, errors.New(errors.ErrCodeValidation, "base_url differs from the bot's configured endpoint: provide api_key or set tokenless")
+	}
+	if bot.Config.CustomAPIKeyUnavailable {
+		return "", "", nil, errors.New(errors.ErrCodeValidation, "stored custom_api_key is unavailable; provide a new api_key or set tokenless")
+	}
+	return normalizedURL, bot.Config.CustomAPIKey, bot, nil
 }
 
 // fetchCustomModels calls GET {baseURL}/models on an OpenAI-compatible
@@ -896,6 +1015,123 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 		models = append(models, m)
 	}
 	return models, nil
+}
+
+// probeCustomEndpoint sends a minimal request to the chosen custom endpoint
+// using the selected model, so [Validar] fails on unsupported formats and
+// errors even under HTTP 200. Chat Completions uses max_tokens: 1;
+// the OpenAI Responses API rejects
+// max_output_tokens below 16, so the Responses probe uses
+// custombody.ResponsesMinOutputTokens and shares body validation with inference.
+// The Chat probe uses the inference message type and adds probe-only checks.
+func probeCustomEndpoint(ctx context.Context, policy egress.Policy, baseURL, apiKey, style, model string) error {
+	normalizedKey := egress.NormalizeAPIKey(apiKey)
+	if apiKey != "" && normalizedKey == "" {
+		return errors.New(errors.ErrCodeBadRequest, "api_key must not be blank")
+	}
+	apiKey = normalizedKey
+
+	path := "/chat/completions"
+	var payload any
+	if style == entity.CustomAPIStyleResponses {
+		path = "/responses"
+		payload = map[string]any{
+			"model":             model,
+			"input":             []map[string]string{{"role": "user", "content": "ping"}},
+			"max_output_tokens": custombody.ResponsesMinOutputTokens,
+			"store":             false,
+		}
+	} else {
+		payload = map[string]any{
+			"model":      model,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+			"max_tokens": 1,
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid probe request")
+	}
+	endpoint, err := egress.BuildEndpoint(baseURL, path)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+
+	// The parent context may carry the validation-wide deadline; this only
+	// caps a single probe request when called directly.
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	client := egress.NewHTTPClient(policy, 10*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "failed to reach the custom endpoint")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "failed to read the custom endpoint response")
+	}
+	if err := custombody.ScanJSON(respBody, apiKey); err != nil {
+		return probeValidationError(err)
+	}
+	if style == entity.CustomAPIStyleResponses {
+		var result custombody.ResponsesResponse
+		if err := json.Unmarshal(respBody, &result); err != nil {
+			return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+		}
+		if err := custombody.ValidateResponses(&result, apiKey); err != nil {
+			return probeValidationError(err)
+		}
+		return nil
+	}
+	var result struct {
+		Error   *json.RawMessage `json:"error"`
+		Choices []struct {
+			Error   *json.RawMessage    `json:"error"`
+			Message *openai.ChatMessage `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	if result.Error != nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	if len(result.Choices) == 0 {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	for _, choice := range result.Choices {
+		if choice.Error != nil {
+			return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+		}
+	}
+	if result.Choices[0].Message == nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	return nil
+}
+
+// probeValidationError maps shared custombody validation failures to the
+// probe's sanitized 502 messages (failed/in-band error is "unexpected";
+// invalid body or credential leak is "invalid" and never echoes the token).
+func probeValidationError(err error) error {
+	if stderrors.Is(err, custombody.ErrResponseFailed) {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
 }
 
 // RespondPaginated responds with paginated data

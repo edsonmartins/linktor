@@ -1,7 +1,11 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	stderrors "errors"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/api/middleware"
@@ -16,6 +20,18 @@ import (
 // request. The endpoint uses the server's global provider API keys, so an
 // unbounded max_tokens is a cost/abuse vector.
 const maxCompletionTokens = 4096
+
+// customValidationTimeout bounds the bot lookup, GET /models, and probe
+// below the server's 15s WriteTimeout, leaving time to serialize a response.
+// Tests override it to exercise the timeout path.
+var customValidationTimeout = 12 * time.Second
+
+// validationCtxExpired mirrors validationCtx.Err() at the response gate. The
+// wall-clock window between a fully-read valid probe and the post-read checks
+// is CPU-only, so a black-box test cannot land the deadline there; tests
+// override it (same pattern as customValidationTimeout) to prove that a late
+// cancellation after a valid probe still yields a sanitized 502.
+var validationCtxExpired = func(ctx context.Context) error { return ctx.Err() }
 
 // allowedProviders is the allowlist of AI providers callable via /ai/complete.
 // Anything outside this set is rejected so a caller cannot pivot to an
@@ -406,14 +422,22 @@ type ValidateProviderModelsRequest struct {
 	APIKey    string `json:"api_key"`
 	BotID     string `json:"bot_id"`
 	Tokenless bool   `json:"tokenless"`
+	// Keep explicit JSON null distinct from an omitted field (nil).
+	APIStyle json.RawMessage `json:"api_style,omitempty"`
 }
 
 // ValidateProviderModels lists the models a provider exposes with the
 // effective credential: typed api_key > the bot's stored override (same
 // provider only) > global UI credential > env. The typed key is validated
-// like a save but never persisted by this endpoint. Custom discovery keeps
-// the /ai/custom-models rules (same-destination token, tokenless, and the
-// bots:read gate for API-key callers inside the shared helper).
+// like a save but never persisted by this endpoint. The custom branch uses
+// resolveCustomValidation: it always loads the authorized bot_id (even with a
+// typed api_key or tokenless) for the stored style and empty-list model
+// fallback, isolates the credential choice (same-destination token, tokenless,
+// bots:read gate for API-key callers), and shares one validation-wide deadline
+// across the bot lookup, GET /models, and the API style probe. The deadline is
+// below the server WriteTimeout; timeout or cancellation returns 502.
+// POST /ai/custom-models keeps resolveCustomDiscoveryWithBot,
+// where an explicit api_key wins without loading the bot.
 func (h *AIHandler) ValidateProviderModels(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
 	if tenantID == "" {
@@ -448,25 +472,76 @@ func (h *AIHandler) ValidateProviderModels(c *gin.Context) {
 		RespondValidationError(c, "base_url is only supported by the custom provider", nil)
 		return
 	}
+	if req.APIStyle != nil && !isCustom {
+		RespondValidationError(c, "api_style is only supported by the custom provider", nil)
+		return
+	}
+	var requestedStyle string
+	if req.APIStyle != nil {
+		// JSON null leaves the zero string, which is not a valid style.
+		if err := json.Unmarshal(req.APIStyle, &requestedStyle); err != nil ||
+			(requestedStyle != entity.CustomAPIStyleChatCompletions && requestedStyle != entity.CustomAPIStyleResponses) {
+			RespondValidationError(c, "invalid api_style: must be chat_completions or responses", nil)
+			return
+		}
+	}
 
 	ctx := c.Request.Context()
 
 	if isCustom {
-		// The bots:read gate for API-key callers lives inside the shared
-		// helper, single source for both custom endpoints.
-		normalizedURL, apiKey, err := resolveCustomDiscoveryToken(c, h.botService, tenantID, req.BaseURL, req.APIKey, req.BotID, req.Tokenless)
-		if err != nil {
+		// Bound the authorized bot lookup, GET /models, and probe together
+		// below the server's 15s WriteTimeout so we can still return a 502.
+		validationCtx, cancel := context.WithTimeout(ctx, customValidationTimeout)
+		defer cancel()
+		respondValidationError := func(err error) bool {
+			if ctxErr := validationCtxExpired(validationCtx); ctxErr != nil || stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, context.Canceled) {
+				err = errors.New(errors.ErrCodeBadGateway, "custom validation timed out or was canceled")
+			}
+			if err == nil {
+				return false
+			}
 			RespondError(c, err)
+			return true
+		}
+		// resolveCustomValidation enforces the bots:read gate, loads the
+		// authorized bot even with an explicit api_key/tokenless (model/style
+		// fallback) while keeping the credential choice independent.
+		normalizedURL, apiKey, bot, err := resolveCustomValidation(validationCtx, c, h.botService, tenantID, req.BaseURL, req.APIKey, req.BotID, req.Tokenless)
+		if respondValidationError(err) {
 			return
 		}
-		customModels, err := fetchCustomModels(ctx, h.egressPolicy, normalizedURL, apiKey)
-		if err != nil {
-			RespondError(c, err)
+		apiStyle := entity.CustomAPIStyleChatCompletions
+		if req.APIStyle != nil {
+			apiStyle = requestedStyle
+		} else if bot != nil && bot.Provider == entity.AIProviderCustom {
+			apiStyle = bot.Config.EffectiveCustomAPIStyle()
+		}
+		customModels, err := fetchCustomModels(validationCtx, h.egressPolicy, normalizedURL, apiKey)
+		if respondValidationError(err) {
+			return
+		}
+		// Empty model list: probe with the authorized custom bot's saved model
+		// when available; without any model to probe the style cannot be
+		// validated, so fail with 502 without calling the probe.
+		probeModel := ""
+		if len(customModels) > 0 {
+			probeModel = customModels[0].ID
+		} else if bot != nil && bot.Provider == entity.AIProviderCustom && strings.TrimSpace(bot.Model) != "" {
+			probeModel = bot.Model
+		} else {
+			respondValidationError(errors.New(errors.ErrCodeBadGateway, "no model available to validate the custom endpoint"))
+			return
+		}
+		err = probeCustomEndpoint(validationCtx, h.egressPolicy, normalizedURL, apiKey, apiStyle, probeModel)
+		if respondValidationError(err) {
 			return
 		}
 		models := make([]string, 0, len(customModels))
 		for _, m := range customModels {
 			models = append(models, m.ID)
+		}
+		if respondValidationError(nil) {
+			return
 		}
 		RespondSuccess(c, gin.H{"provider": string(provider), "models": models})
 		return

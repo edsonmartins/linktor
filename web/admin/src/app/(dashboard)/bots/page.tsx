@@ -26,6 +26,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProviderTokenField } from '@/components/provider-token-field'
 import { ModelCombobox } from '@/components/model-combobox'
+import { CustomApiStyleField } from '@/components/custom-api-style-field'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -68,6 +69,7 @@ import type {
   BotType,
   AIProvider,
   CreateBotInput,
+  CustomAPIStyle,
   PaginatedResponse,
   AIProviderInfo,
   AIProviderValidateResponse,
@@ -294,14 +296,17 @@ function CreateBotDialog({
 
   // [Validar] sends the typed token (custom trims like today) or, when the
   // field is empty, the effective global/env credential; a custom validate
-  // also carries the endpoint URL.
+  // also carries the endpoint URL and the selected API style.
   const handleValidate = async () => {
     const provider = formData.provider
     const isCustom = provider === 'custom'
     const typedToken = token.trim()
-    const body: { api_key?: string; base_url?: string } = {}
+    const body: { api_key?: string; base_url?: string; api_style?: CustomAPIStyle } = {}
     if (typedToken) body.api_key = typedToken
-    if (isCustom) body.base_url = (formData.custom_base_url ?? '').trim()
+    if (isCustom) {
+      body.base_url = (formData.custom_base_url ?? '').trim()
+      body.api_style = formData.custom_api_style ?? 'responses'
+    }
     const requestId = ++modelsRequestRef.current
     setValidating(true)
     setModelsLoading(true)
@@ -366,6 +371,7 @@ function CreateBotDialog({
         ...payload,
         custom_base_url: (formData.custom_base_url ?? '').trim(),
         custom_api_key: typedToken,
+        custom_api_style: formData.custom_api_style ?? 'responses',
       }
     }
     if (typedToken) payload.provider_api_key = typedToken
@@ -449,7 +455,11 @@ function CreateBotDialog({
                 onValueChange={(value: AIProvider) => {
                   clearDiscovery()
                   setToken('')
-                  setFormData((prev) => ({ ...prev, provider: value }))
+                  setFormData((prev) => ({
+                    ...prev,
+                    provider: value,
+                    ...(value === 'custom' ? { custom_api_style: 'responses' as CustomAPIStyle } : {}),
+                  }))
                 }}
               >
                 <SelectTrigger>
@@ -464,6 +474,16 @@ function CreateBotDialog({
                 </SelectContent>
               </Select>
             </div>
+
+            {formData.provider === 'custom' && (
+              <CustomApiStyleField
+                value={formData.custom_api_style ?? 'responses'}
+                onChange={(style) => {
+                  clearDiscovery()
+                  setFormData((prev) => ({ ...prev, custom_api_style: style }))
+                }}
+              />
+            )}
 
             <div className="grid gap-4">
               {formData.provider === 'custom' && (

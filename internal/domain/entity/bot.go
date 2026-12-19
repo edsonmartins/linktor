@@ -103,6 +103,41 @@ type BotConfig struct {
 	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
 	CustomBaseURL string `json:"custom_base_url,omitempty"`
 	CustomAPIKey  string `json:"custom_api_key,omitempty"`
+	// CustomAPIStyle selects the custom endpoint API: "chat_completions" or
+	// "responses". Empty means the legacy default chat_completions.
+	CustomAPIStyle string `json:"custom_api_style,omitempty"`
+	// OriginalCustomAPIStyle carries the previously stored custom_api_style
+	// into BotRepository.Update so the UPDATE can reject a stale edit
+	// atomically (same guard pattern as OriginalCustomBaseURL). The Set flag
+	// distinguishes "snapshot supplied, stored style was empty" from "no
+	// snapshot". Never serialized.
+	OriginalCustomAPIStyle    string `json:"-"`
+	OriginalCustomAPIStyleSet bool   `json:"-"`
+	// OriginalProvider carries the previously stored provider into
+	// BotRepository.Update so the UPDATE can reject a stale edit atomically
+	// (e.g. a stale PUT /config restoring the old provider after a concurrent
+	// conversion while URL and style stayed dormant). The Set flag
+	// distinguishes "snapshot supplied" from "no snapshot". Never serialized.
+	OriginalProvider    string `json:"-"`
+	OriginalProviderSet bool   `json:"-"`
+	// CustomAPIStyleSet marks that an UpdateConfig request carried the
+	// custom_api_style key (even with the same stored value or empty), so the
+	// custom-only guard can reject explicit presence on non-custom bots.
+	// Never serialized.
+	CustomAPIStyleSet bool `json:"-"`
+	// OriginalCustomAPIKeyRevision carries the previously stored
+	// custom_api_key_revision into BotRepository.Update so the UPDATE can
+	// reject a save that assumes a credential another session already
+	// replaced (the probe tested the old token, never the new one). The Set
+	// flag distinguishes "snapshot supplied" from "no snapshot". Never
+	// serialized.
+	OriginalCustomAPIKeyRevision    int  `json:"-"`
+	OriginalCustomAPIKeyRevisionSet bool `json:"-"`
+	// CustomAPIKeyRevision is a non-secret counter advanced by the SQL UPDATE
+	// whenever the stored custom credential changes. The admin echoes it back
+	// on save so a cross-session token replacement cannot ride an old probe
+	// success (the backend 409s instead). Never holds key material.
+	CustomAPIKeyRevision int `json:"custom_api_key_revision,omitempty"`
 	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
@@ -135,6 +170,31 @@ type BotConfig struct {
 	// to send unauthenticated requests until the key is replaced. Never
 	// serialized.
 	ProviderAPIKeyUnavailable bool `json:"-"`
+}
+
+// Custom API styles for the custom provider (BotConfig.CustomAPIStyle).
+const (
+	CustomAPIStyleChatCompletions = "chat_completions"
+	CustomAPIStyleResponses       = "responses"
+)
+
+// ValidCustomAPIStyle reports whether style is empty (legacy default) or one
+// of the supported custom API styles.
+func ValidCustomAPIStyle(style string) bool {
+	switch style {
+	case "", CustomAPIStyleChatCompletions, CustomAPIStyleResponses:
+		return true
+	}
+	return false
+}
+
+// EffectiveCustomAPIStyle resolves the custom API style for runtime use:
+// "responses" when configured, otherwise the legacy default chat_completions.
+func (c BotConfig) EffectiveCustomAPIStyle() string {
+	if c.CustomAPIStyle == CustomAPIStyleResponses {
+		return CustomAPIStyleResponses
+	}
+	return CustomAPIStyleChatCompletions
 }
 
 // Bot represents an AI chatbot configuration
