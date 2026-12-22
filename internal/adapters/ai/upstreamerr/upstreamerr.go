@@ -314,10 +314,10 @@ func unescapeValidURLBytes(text string, query bool) string {
 	return decoded.String()
 }
 
-// sanitize redacts the effective API key from text (raw, JSON-escaped and
-// URL-encoded forms), drops a key fragment cut at the end of a truncated body,
-// and truncates the result to MaxDiagnosticRunes runes.
-func sanitize(text, apiKey string) string {
+// Redact replaces the effective API key in text (raw, JSON-escaped and
+// URL-encoded forms) with the redacted marker and drops a key fragment cut at
+// the end, without truncating the text.
+func Redact(text, apiKey string) string {
 	if key := egress.NormalizeAPIKey(apiKey); key != "" {
 		forms := keyForms(key)
 		for _, form := range forms {
@@ -325,6 +325,13 @@ func sanitize(text, apiKey string) string {
 		}
 		text = trimTruncatedKeySuffix(text, forms)
 	}
+	return text
+}
+
+// sanitize redacts the effective API key from text and truncates the result to
+// MaxDiagnosticRunes runes.
+func sanitize(text, apiKey string) string {
+	text = Redact(text, apiKey)
 	if utf8.RuneCountInString(text) > MaxDiagnosticRunes {
 		text = string([]rune(text)[:MaxDiagnosticRunes])
 	}
