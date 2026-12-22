@@ -1340,9 +1340,6 @@
       "testBotDesc": "Send a test message to see how the bot responds",
       "typeMessage": "Type a message...",
       "response": "Response",
-      "confidence": "Confidence",
-      "intent": "Intent",
-      "shouldEscalate": "Escalate?",
       "items": "items",
       "escalationTypes": {
         "low_confidence": "Low Confidence",

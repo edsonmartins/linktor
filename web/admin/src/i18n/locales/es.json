@@ -1340,9 +1340,6 @@
       "testBotDesc": "Envíe un mensaje de prueba para ver cómo responde el bot",
       "typeMessage": "Escriba un mensaje...",
       "response": "Respuesta",
-      "confidence": "Confianza",
-      "intent": "Intención",
-      "shouldEscalate": "¿Escalar?",
       "items": "elementos",
       "escalationTypes": {
         "low_confidence": "Baja Confianza",

@@ -840,13 +840,7 @@ export interface BotTestInput {
 }
 
 export interface BotTestResult {
-  response: string
-  confidence: number
-  intent?: string
-  entities?: Record<string, string>
-  knowledge_used?: KnowledgeItem[]
-  should_escalate: boolean
-  escalation_reason?: string
+  content: string
 }
 
 // Analytics
