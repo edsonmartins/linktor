@@ -120,7 +120,9 @@ func codeToStatus(code ErrorCode) int {
 		return http.StatusUnauthorized
 	case ErrCodeForbidden:
 		return http.StatusForbidden
-	case ErrCodeConflict:
+	// Canal sem sessão: nada foi enviado. Como 500, o integrador lia "pode ter
+	// saído" e não sabia se repetia.
+	case ErrCodeConflict, ErrCodeChannelDisconnected:
 		return http.StatusConflict
 	case ErrCodeRateLimited:
 		return http.StatusTooManyRequests

@@ -790,3 +790,31 @@ func TestMessageCursor_Rejects(t *testing.T) {
 		})
 	}
 }
+
+// Com o aparelho caído a resposta é imediata e nada é gravado: antes a rota
+// devolvia 201 e a mensagem morria na fila, ainda como "pending".
+func TestMessageSend_DisconnectedWhatsApp_Returns409(t *testing.T) {
+	handler, msgRepo, convRepo, channelRepo, contactRepo, _ := setupMessageHandler()
+	seedConversationSendDeps(convRepo, channelRepo, contactRepo)
+	channelRepo.Channels["channel-1"].ConnectionStatus = entity.ConnectionStatusDisconnected
+
+	w := postConversationMessage(handler, SendMessageRequest{ContentType: "text", Content: "oi"})
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	resp := parseMessageResponse(t, w)
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, "CHANNEL_DISCONNECTED", resp.Error.Code)
+	assert.Empty(t, msgRepo.Messages)
+}
+
+// Só o WhatsApp por aparelho depende de sessão viva para enviar.
+func TestMessageSend_DisconnectedEmail_StillAccepted(t *testing.T) {
+	handler, _, convRepo, channelRepo, contactRepo, _ := setupMessageHandler()
+	seedConversationSendDeps(convRepo, channelRepo, contactRepo)
+	channelRepo.Channels["channel-1"].Type = entity.ChannelTypeEmail
+	channelRepo.Channels["channel-1"].ConnectionStatus = entity.ConnectionStatusDisconnected
+
+	w := postConversationMessage(handler, SendMessageRequest{ContentType: "text", Content: "oi"})
+
+	assert.Equal(t, http.StatusCreated, w.Code)
+}

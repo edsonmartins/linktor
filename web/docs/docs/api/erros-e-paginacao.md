@@ -73,14 +73,14 @@ como a mensagem.
 | `NOT_IMPLEMENTED` | 501 | Operação não disponível nesta versão ou neste canal | Não |
 | `BAD_GATEWAY` | 502 | O provedor externo (Meta, Telegram…) falhou ou recusou | Sim, com espera |
 | `INTERNAL_ERROR` | 500 | Falha inesperada no servidor | Sim, com espera |
-| `CHANNEL_DISCONNECTED` | 500 | Canal desabilitado ou desconectado | Não — reconecte o canal |
+| `CHANNEL_DISCONNECTED` | 409 | Canal desabilitado ou desconectado | Não — reconecte o canal |
 | `CHANNEL_ERROR` | 500 | O adaptador do canal devolveu erro | Depende da mensagem |
 | `TIMEOUT` | 500 | Operação demorou demais (ex.: QR code não gerado a tempo) | Sim |
 
-:::warning Três códigos respondem 500 sem serem falha do servidor
-`CHANNEL_DISCONNECTED`, `CHANNEL_ERROR` e `TIMEOUT` não têm status HTTP próprio nesta versão e saem
-como `500`. Decida pelo `code`, não pelo status: repetir um `CHANNEL_DISCONNECTED` às cegas só consome
-o limite de requisições.
+:::warning Decida pelo `code`, não pelo status
+`CHANNEL_ERROR` e `TIMEOUT` não têm status HTTP próprio nesta versão e saem como `500`.
+`CHANNEL_DISCONNECTED` sai como `409`, o mesmo de `CONFLICT`, mas repeti-lo às cegas só consome o limite
+de requisições: reconecte o canal antes.
 :::
 
 Outros status que aparecem:
@@ -407,7 +407,7 @@ O que repetir:
 | `409` com `idempotency_key` em processamento | Espere 1 a 2 segundos e repita a mesma chamada |
 | `502`, `503`, `500` com `INTERNAL_ERROR` ou `TIMEOUT` | Repita com espera crescente |
 | `401` com `TOKEN_INVALID` (sessão de usuário) | Renove em `/auth/refresh` e repita uma vez |
-| `400`, `403`, `404`, `401` de chave de API, `500` com `CHANNEL_DISCONNECTED` | **Não repita** |
+| `400`, `403`, `404`, `401` de chave de API, `409` com `CHANNEL_DISCONNECTED` | **Não repita** |
 
 Como repetir:
 

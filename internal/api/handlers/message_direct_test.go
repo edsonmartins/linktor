@@ -145,7 +145,7 @@ func TestDirectSend_DisconnectedChannel_IsRejected(t *testing.T) {
 		"text":       "oi",
 	})
 
-	assert.NotEqual(t, http.StatusAccepted, w.Code)
+	assert.Equal(t, http.StatusConflict, w.Code)
 	require.NotNil(t, resp.Error)
 	assert.Equal(t, "CHANNEL_DISCONNECTED", resp.Error.Code)
 	assert.Empty(t, d.producer.OutboundMessages)

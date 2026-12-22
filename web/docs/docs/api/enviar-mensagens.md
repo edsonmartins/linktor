@@ -476,7 +476,7 @@ a chave é gravada na mensagem e ignorada na entrega. `quoted_text` só é usado
 |---|---|---|
 | `400` | `VALIDATION_ERROR` | `channel_id` ou `to` ausente; `text` vazio sem anexo; `content_type` não aceito; mídia sem `attachments`; anexo sem `url`; chave reservada em `metadata`; `idempotency_key` longa demais |
 | `400` | `VALIDATION_ERROR` | Canal de sandbox e destinatário fora da lista de permitidos, ou número que não é E.164 |
-| `500` | `CHANNEL_DISCONNECTED` | Canal desabilitado (`channel is not enabled`) ou desconectado (`channel is not connected`) — veja o aviso abaixo |
+| `409` | `CHANNEL_DISCONNECTED` | Canal desabilitado (`channel is not enabled`) ou desconectado (`channel is not connected`) — veja o aviso abaixo |
 | `401` | `UNAUTHORIZED` | Chave ausente ou inválida |
 | `403` | `FORBIDDEN` | Chave sem o scope `messages:send` |
 | `404` | `CHANNEL_NOT_FOUND` | Canal inexistente ou de outro tenant |
@@ -484,9 +484,9 @@ a chave é gravada na mensagem e ignorada na entrega. `quoted_text` só é usado
 | `500` | `INTERNAL_ERROR` | Falha ao gravar ou ao enfileirar — pode repetir com a mesma `idempotency_key` |
 
 :::warning
-`CHANNEL_DISCONNECTED` responde com HTTP `500` nesta versão: o código de erro não tem um status HTTP
-próprio mapeado no servidor. Identifique o caso pelo campo `error.code`, não pelo status, e **não**
-repita a chamada automaticamente — o canal precisa ser habilitado ou reconectado antes.
+`CHANNEL_DISCONNECTED` e `CONFLICT` respondem com o mesmo HTTP `409` (versões anteriores devolviam `500`
+no primeiro). Identifique o caso pelo campo `error.code`: com `CHANNEL_DISCONNECTED` nada foi enviado, e
+**não** repita a chamada automaticamente — o canal precisa ser habilitado ou reconectado antes.
 :::
 
 Nenhum desses erros deixa contato ou conversa criados pela metade: canal e sandbox são verificados
@@ -838,10 +838,11 @@ entregue.
 | `403` | `FORBIDDEN` | Chave sem `messages:send` ou sem `conversations:write` |
 | `404` | `CONVERSATION_NOT_FOUND` | Conversa inexistente ou de outro tenant |
 | `404` | `CHANNEL_NOT_FOUND`, `CONTACT_NOT_FOUND` | O canal ou o contato da conversa não existe mais |
+| `409` | `CHANNEL_DISCONNECTED` | Canal WhatsApp não oficial com o aparelho desconectado: nada foi gravado nem enviado |
 
 :::note
-Diferente do envio direto, esta rota não recusa canal desabilitado ou desconectado na hora: a mensagem
-é enfileirada e a falha aparece depois, em `message.failed`.
+Nos demais canais, esta rota **não** verifica a conexão antes de enfileirar: a mensagem é aceita e a
+falha aparece depois, em `message.failed`, inclusive quando as tentativas de entrega se esgotam.
 :::
 
 ## Anexos {#anexos}
