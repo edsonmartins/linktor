@@ -287,6 +287,26 @@ func (h *AIHandler) AnalyzeSentiment(c *gin.Context) {
 
 // GenerateResponse generates an AI response for a message
 func (h *AIHandler) GenerateResponse(c *gin.Context) {
+	// The production wrapper already carries the deadline set before routing;
+	// this cap is the fallback when the handler is mounted without it.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), httpGenerateResponseTimeout)
+	defer cancel()
+	respondTimeout := func() {
+		// The expired read deadline can cancel the HTTP/1 connection context.
+		if c.Request.ProtoMajor == 1 {
+			c.Header("Connection", "close")
+		}
+		RespondError(c, errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled"))
+	}
+	// Context deadlines do not interrupt ShouldBindJSON's synchronous body
+	// read: arm a cutoff that never extends the server's ReadTimeout (the
+	// smaller of the budget and the remaining ReadTimeout prevails).
+	if deadline, ok := ctx.Deadline(); ok {
+		stopRead := armAIReadCutoff(c.Writer, deadline)
+		// Join the timer without clearing a deadline needed during body drain.
+		defer stopRead()
+	}
+
 	tenantID := middleware.MustGetTenantID(c)
 	if tenantID == "" {
 		return
@@ -294,7 +314,15 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 
 	var req GenerateResponseRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if aiHTTPDeadlineExpired(ctx) {
+			respondTimeout()
+			return
+		}
 		RespondValidationError(c, "Invalid request body", nil)
+		return
+	}
+	if aiHTTPDeadlineExpired(ctx) {
+		respondTimeout()
 		return
 	}
 
@@ -306,13 +334,54 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 		Content:        req.Content,
 	}
 
-	response, err := h.generateResponseUC.Execute(c.Request.Context(), input)
-	if err != nil {
-		RespondError(c, err)
+	releasePending, ok := acquireAIGeneratePending()
+	if !ok {
+		RespondError(c, errors.New(errors.ErrCodeRateLimited, "AI generation is busy"))
 		return
 	}
-
-	RespondSuccess(c, response)
+	type generated struct {
+		output *usecase.GenerateAIResponseOutput
+		err    error
+	}
+	done := make(chan generated, 1)
+	go func() {
+		var res generated
+		completed := false
+		defer func() {
+			if !completed {
+				// Gin recovery cannot catch a panic in this goroutine.
+				_ = recover()
+				res = generated{err: errors.New(errors.ErrCodeInternal, "An unexpected error occurred")}
+			}
+			releasePending()
+			done <- res
+		}()
+		res.output, res.err = h.generateResponseUC.Execute(ctx, input)
+		completed = true
+	}()
+	respond := func(res generated) {
+		if res.err != nil {
+			if stderrors.Is(res.err, context.DeadlineExceeded) || stderrors.Is(res.err, context.Canceled) {
+				respondTimeout()
+				return
+			}
+			RespondError(c, res.err)
+			return
+		}
+		RespondSuccess(c, h.generateResponseUC.HTTPOutput(res.output))
+	}
+	select {
+	case res := <-done:
+		respond(res)
+	case <-ctx.Done():
+		// Prefer a completed result; never wait for a dependency that ignores cancellation.
+		select {
+		case res := <-done:
+			respond(res)
+		default:
+			respondTimeout()
+		}
+	}
 }
 
 // AnalyzeMessage analyzes a message for intent and sentiment

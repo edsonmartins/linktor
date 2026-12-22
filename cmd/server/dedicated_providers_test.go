@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -65,7 +66,7 @@ func TestBuildAIProviderBuilders_ResolvesAllRegistered(t *testing.T) {
 			require.NoError(t, err, "provider %s must resolve with an env credential", tc.providerType)
 			assert.Equal(t, tc.defaultModel, provider.DefaultModel())
 
-			botProvider, err := factory.GetForBot(&entity.Bot{Provider: tc.providerType})
+			botProvider, err := factory.GetForBot(context.Background(), &entity.Bot{Provider: tc.providerType})
 			require.NoError(t, err)
 			assert.Same(t, provider, botProvider)
 		})
@@ -95,7 +96,7 @@ func TestBuildAIProviderBuilders_RequiredProvidersNeedCredential(t *testing.T) {
 		require.Error(t, err, "required provider %s must be blocked without a credential", providerType)
 		assert.Contains(t, err.Error(), "requires an API token")
 
-		_, err = factory.GetForBot(&entity.Bot{Provider: providerType})
+		_, err = factory.GetForBot(context.Background(), &entity.Bot{Provider: providerType})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "requires an API token")
 	}

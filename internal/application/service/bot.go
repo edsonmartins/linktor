@@ -11,6 +11,8 @@ import (
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/logger"
 	"go.uber.org/zap"
@@ -81,6 +83,8 @@ type BotServiceImpl struct {
 	aiFactory      *AIProviderFactory
 	flowEngine     *FlowEngineService
 	vreService     *VREService // VRE for visual responses
+	mediaSigner    *storage.MediaSigner
+	mediaBase      string
 }
 
 // NewBotService creates a new bot service
@@ -105,6 +109,14 @@ func NewBotService(
 // SetVREService sets the VRE service for visual responses
 func (s *BotServiceImpl) SetVREService(vreService *VREService) {
 	s.vreService = vreService
+}
+
+// SetMediaSigner installs the optional media URL signer used for legacy
+// processAIMessage input attachments (nil-safe). Must be called before the
+// first ProcessMessage on a custom bot.
+func (s *BotServiceImpl) SetMediaSigner(signer *storage.MediaSigner, mediaBase string) {
+	s.mediaSigner = signer
+	s.mediaBase = mediaBase
 }
 
 // Create creates a new bot
@@ -536,7 +548,7 @@ func (s *BotServiceImpl) startFlow(ctx context.Context, flow *entity.Flow, messa
 // processAIMessage processes a message through the AI
 func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.Message, conversation *entity.Conversation, bot *entity.Bot, convContext *entity.ConversationContext) (*BotResponse, error) {
 	// Get AI provider (custom bots resolve to their own endpoint)
-	provider, err := s.aiFactory.GetForBot(bot)
+	provider, err := s.aiFactory.GetForBot(ctx, bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}
@@ -556,16 +568,73 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	// Get tools for the bot
 	tools := bot.GetTools()
 
+	// Map the current message's attachments onto the last user message only
+	// for custom bots; unlinked messages and out-of-scope media degrade with
+	// a visible note and warning instead of being signed or forwarded.
+	requestMessages := append([]Message(nil), messages...)
+	if message != nil && len(message.Attachments) > 0 {
+		if bot.Provider != entity.AIProviderCustom {
+			logger.Warn("ai_attachment_not_forwarded_non_custom",
+				zap.String("provider", string(bot.Provider)),
+				zap.String("message_id", message.ID),
+				zap.String("conversation_id", conversation.ID),
+				zap.Int("attachments", len(message.Attachments)))
+		} else if len(requestMessages) > 0 && requestMessages[len(requestMessages)-1].Role == "user" {
+			linked := message.ConversationID == conversation.ID
+			channelType := ""
+			if linked && s.channelRepo != nil {
+				if ch, err := s.channelRepo.FindByID(ctx, conversation.ChannelID); err == nil && ch != nil && ch.TenantID == conversation.TenantID {
+					channelType = string(ch.Type)
+				}
+			}
+			atts := make([]MediaAttachment, 0, len(message.Attachments))
+			for _, att := range message.Attachments {
+				if att == nil {
+					continue
+				}
+				if !linked {
+					requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: mensagem não vinculada à conversa.]"
+					logger.Warn("ai_attachment_degraded",
+						zap.String("reason", "message_unlinked"),
+						zap.String("message_id", message.ID),
+						zap.String("conversation_id", conversation.ID),
+						zap.String("attachment_id", att.ID))
+					continue
+				}
+				durable, allowed := media.ScopedInputURL(att.URL, s.mediaBase, conversation.TenantID, channelType, conversation.ChannelID)
+				if !allowed {
+					requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]"
+					logger.Warn("ai_attachment_degraded",
+						zap.String("reason", "media_out_of_scope"),
+						zap.String("message_id", message.ID),
+						zap.String("conversation_id", conversation.ID),
+						zap.String("attachment_id", att.ID))
+					continue
+				}
+				atts = append(atts, MediaAttachment{
+					ID:        att.ID,
+					Type:      att.Type,
+					MimeType:  att.MimeType,
+					Filename:  media.SafeFilename(att.Filename),
+					URL:       s.mediaSigner.SignURL(durable),
+					SizeBytes: att.SizeBytes,
+				})
+			}
+			requestMessages[len(requestMessages)-1].Attachments = atts
+		}
+	}
+
 	// Generate completion
 	startTime := time.Now()
 	completion, err := provider.Complete(ctx, &CompletionRequest{
-		Messages:       messages,
+		Messages:       requestMessages,
 		Model:          bot.Model,
 		MaxTokens:      bot.Config.MaxTokens,
 		Temperature:    bot.Config.Temperature,
 		Tools:          tools,
 		ToolChoice:     bot.Config.ToolChoice,
 		ConversationID: conversation.ID,
+		MessageID:      messageID(message),
 	})
 	if err != nil {
 		// Use fallback message
@@ -620,6 +689,14 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	}
 
 	return response, nil
+}
+
+// messageID returns the current message id for adapter log correlation.
+func messageID(message *entity.Message) string {
+	if message == nil {
+		return ""
+	}
+	return message.ID
 }
 
 // handleToolCalls processes tool calls from the AI response
@@ -884,7 +961,7 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 	}
 
 	// Get AI provider (custom bots resolve to their own endpoint)
-	provider, err := s.aiFactory.GetForBot(bot)
+	provider, err := s.aiFactory.GetForBot(ctx, bot)
 	if err != nil {
 		// Dedicated providers surface the clear GetForBot cause (spec §1);
 		// legacy providers keep the historical public message.

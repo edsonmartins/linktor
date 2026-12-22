@@ -147,6 +147,18 @@ func (r *MessageRepository) CreateWithOutboxEvent(ctx context.Context, message *
 	return true, nil
 }
 
+func (r *MessageRepository) FindMessageConversationID(ctx context.Context, messageID string) (string, error) {
+	var id string
+	err := r.db.Pool.QueryRow(ctx, `SELECT conversation_id FROM messages WHERE id = $1`, messageID).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return "", errors.New(errors.ErrCodeMessageNotFound, "message not found")
+	}
+	if err != nil {
+		return "", errors.Wrap(err, errors.ErrCodeInternal, "failed to find message conversation")
+	}
+	return id, nil
+}
+
 // FindByID finds a message by ID
 func (r *MessageRepository) FindByID(ctx context.Context, id string) (*entity.Message, error) {
 	query := `

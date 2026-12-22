@@ -10,9 +10,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/egress"
+	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 )
 
@@ -30,6 +32,7 @@ type Client struct {
 	orgID              string
 	rateLimiter        *rate.Limiter
 	customEndpoint     bool
+	allowLocal         bool
 	extraHeaders       map[string]string
 	errorBodyReadLimit int64
 	restrictRedirects  bool
@@ -100,6 +103,7 @@ func NewClient(config *ClientConfig) *Client {
 		orgID:              config.OrgID,
 		rateLimiter:        rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
 		customEndpoint:     config.CustomEndpoint,
+		allowLocal:         config.AllowLocalEndpoints,
 		extraHeaders:       config.ExtraHeaders,
 		errorBodyReadLimit: config.ErrorBodyReadLimit,
 		restrictRedirects:  config.RestrictRedirects,
@@ -219,6 +223,17 @@ type APIError struct {
 		Param   interface{} `json:"param"`
 		Code    interface{} `json:"code"`
 	} `json:"error"`
+}
+
+// APIStatusError reports a custom endpoint failure by HTTP status only: the
+// response body is never read, so no upstream content can travel with it (R9).
+type APIStatusError struct {
+	StatusCode int
+}
+
+// Error returns the sanitized status message shared with the legacy routes.
+func (e *APIStatusError) Error() string {
+	return fmt.Sprintf("API error (%d)", e.StatusCode)
 }
 
 // CreateChatCompletion creates a chat completion
@@ -438,6 +453,38 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 }
 
 func (c *Client) postCustomWithScan(ctx context.Context, path string, body []byte, result any, strictScan bool) error {
+	return c.postCustomBounded(ctx, path, body, result, egress.MaxResponseBytes, func(respBody []byte) error {
+		switch {
+		case strictScan:
+			return custombody.ScanJSON(respBody, c.apiKey)
+		case c.apiKey != "":
+			return custombody.ScanLegacyJSON(respBody, c.apiKey)
+		}
+		return nil
+	})
+}
+
+// completionBodyLimit is the custom completion JSON budget per direction (R8):
+// 88 MiB, enforced on the request before POST and on the response read.
+const completionBodyLimit = 88 << 20
+
+// postCompletion posts one completion to a custom endpoint: the request is
+// rejected before it is sent when it exceeds the budget, the response read is
+// capped at the same budget and the body is always scanned with the completion
+// scanner (strict only for Responses, tokenless included) before decoding.
+func (c *Client) postCompletion(ctx context.Context, path string, body []byte, result any, strict bool) error {
+	if len(body) > completionBodyLimit {
+		return fmt.Errorf("custom OpenAI request exceeds the size limit")
+	}
+	return c.postCustomBounded(ctx, path, body, result, completionBodyLimit, func(respBody []byte) error {
+		return custombody.ScanCompletionJSON(respBody, c.apiKey, strict)
+	})
+}
+
+// postCustomBounded carries the custom transport shared by the legacy routes
+// and completions: endpoint building, headers, request, close and decode are
+// identical; only the read budget and the scanner differ, never the path.
+func (c *Client) postCustomBounded(ctx context.Context, path string, body []byte, result any, readLimit int64, scan func([]byte) error) error {
 	endpoint, err := egress.BuildEndpoint(c.baseURL, path)
 	if err != nil {
 		return fmt.Errorf("invalid custom OpenAI endpoint")
@@ -453,25 +500,30 @@ func (c *Client) postCustomWithScan(ctx context.Context, path string, body []byt
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("API error (%d)", resp.StatusCode)
+		// The body is never read: only the status reaches the caller.
+		return &APIStatusError{StatusCode: resp.StatusCode}
 	}
-	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	respBody, err := egress.ReadLimited(resp.Body, readLimit)
 	if err != nil {
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
-	if strictScan {
-		if err := custombody.ScanJSON(respBody, c.apiKey); err != nil {
-			return err
-		}
-	} else if c.apiKey != "" {
-		if err := custombody.ScanLegacyJSON(respBody, c.apiKey); err != nil {
-			return err
-		}
+	if err := scan(respBody); err != nil {
+		return err
 	}
 	if err := json.Unmarshal(respBody, result); err != nil {
 		return fmt.Errorf("invalid custom OpenAI response")
 	}
 	return nil
+}
+
+// logMessageIDField exposes a message id as a correlation log field only when
+// it is already a canonical lowercase UUID; anything else is dropped (R9).
+func logMessageIDField(raw string) []zap.Field {
+	id, err := uuid.Parse(raw)
+	if err != nil || id.String() != raw {
+		return nil
+	}
+	return []zap.Field{zap.String("message_id", raw)}
 }
 
 // setHeaders sets the required headers for API requests

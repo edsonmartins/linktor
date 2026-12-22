@@ -215,7 +215,7 @@ func TestAIProviderFactory_GetForBot(t *testing.T) {
 	})
 
 	bot := &entity.Bot{Provider: entity.AIProviderOpenAI}
-	provider, err := factory.GetForBot(bot)
+	provider, err := factory.GetForBot(context.Background(), bot)
 	require.NoError(t, err)
 	assert.Equal(t, entity.AIProviderOpenAI, provider.Name())
 }
@@ -236,7 +236,7 @@ func TestAIProviderFactory_GetForBot_BlocksUnavailableCustomCredential(t *testin
 			CustomAPIKeyUnavailable: true,
 		},
 	}
-	provider, err := factory.GetForBot(bot)
+	provider, err := factory.GetForBot(context.Background(), bot)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unavailable")
 	assert.Nil(t, provider)
@@ -406,7 +406,7 @@ func TestAIProviderFactory_GetForBot_UsesBotOverride(t *testing.T) {
 		Provider: entity.AIProviderOpenAI,
 		Config:   entity.BotConfig{ProviderAPIKey: "sk-bot-override"},
 	}
-	provider, err := factory.GetForBot(bot)
+	provider, err := factory.GetForBot(context.Background(), bot)
 
 	require.NoError(t, err)
 	assert.NotNil(t, provider)
@@ -423,7 +423,7 @@ func TestAIProviderFactory_GetForBot_OverrideUnavailable(t *testing.T) {
 		Provider: entity.AIProviderOpenAI,
 		Config:   entity.BotConfig{ProviderAPIKeyUnavailable: true},
 	}
-	provider, err := factory.GetForBot(bot)
+	provider, err := factory.GetForBot(context.Background(), bot)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unavailable")
@@ -438,7 +438,7 @@ func TestAIProviderFactory_GetForBot_CustomUnchanged(t *testing.T) {
 	t.Run("builder not configured", func(t *testing.T) {
 		SetCustomProviderBuilder(nil)
 		bot := &entity.Bot{Provider: entity.AIProviderCustom, Config: entity.BotConfig{CustomBaseURL: "https://api.example.com/v1"}}
-		provider, err := factory.GetForBot(bot)
+		provider, err := factory.GetForBot(context.Background(), bot)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "builder not configured")
 		assert.Nil(t, provider)
@@ -448,7 +448,7 @@ func TestAIProviderFactory_GetForBot_CustomUnchanged(t *testing.T) {
 		SetCustomProviderBuilder(func(*entity.Bot) AIProvider { return &testAIProvider{name: entity.AIProviderCustom, available: true} })
 		t.Cleanup(func() { SetCustomProviderBuilder(nil) })
 		bot := &entity.Bot{Provider: entity.AIProviderCustom}
-		provider, err := factory.GetForBot(bot)
+		provider, err := factory.GetForBot(context.Background(), bot)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "requires a base URL")
 		assert.Nil(t, provider)
@@ -463,7 +463,7 @@ func TestAIProviderFactory_GetForBot_CustomUnchanged(t *testing.T) {
 		})
 		t.Cleanup(func() { SetCustomProviderBuilder(nil) })
 		bot := &entity.Bot{Provider: entity.AIProviderCustom, Config: entity.BotConfig{CustomBaseURL: "https://api.example.com/v1"}}
-		provider, err := factory.GetForBot(bot)
+		provider, err := factory.GetForBot(context.Background(), bot)
 		require.NoError(t, err)
 		assert.Same(t, built, provider)
 		assert.Same(t, bot, received)

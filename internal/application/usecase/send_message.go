@@ -28,12 +28,12 @@ type SendMessageInput struct {
 
 // AttachmentInput represents an attachment to be sent
 type AttachmentInput struct {
-	Type         string
-	URL          string
-	Filename     string
-	MimeType     string
-	SizeBytes    int64
-	ThumbnailURL string
+	Type         string `json:"type"`
+	URL          string `json:"url"`
+	Filename     string `json:"filename,omitempty"`
+	MimeType     string `json:"mime_type,omitempty"`
+	SizeBytes    int64  `json:"size_bytes,omitempty"`
+	ThumbnailURL string `json:"thumbnail_url,omitempty"`
 }
 
 // SendMessageOutput represents the result of sending a message

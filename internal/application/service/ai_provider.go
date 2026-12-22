@@ -13,10 +13,30 @@ import (
 	"github.com/msgfy/linktor/pkg/logger"
 )
 
+// MediaAttachment describes an input or output attachment of AI inference.
+// Data is only used on output (inline bytes); input uses URL.
+type MediaAttachment struct {
+	ID        string `json:"id,omitempty"` // input attachment id (MessageAttachment.ID)
+	Type      string `json:"type"`         // image | video | audio | document
+	MimeType  string `json:"mime_type,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Data      []byte `json:"-"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+}
+
+// OutputAttachmentIssue reports an output media item discarded by structural
+// validation/extraction (index is 1-based in response order).
+type OutputAttachmentIssue struct {
+	Index  int
+	Reason string
+}
+
 // Message represents a message in the completion request
 type Message struct {
-	Role    string `json:"role"` // system, user, assistant
-	Content string `json:"content"`
+	Role        string            `json:"role"` // system, user, assistant
+	Content     string            `json:"content"`
+	Attachments []MediaAttachment `json:"attachments,omitempty"`
 }
 
 // CompletionRequest represents a request for AI completion
@@ -28,6 +48,8 @@ type CompletionRequest struct {
 	SystemPrompt string         `json:"system_prompt,omitempty"`
 	Tools        []*entity.Tool `json:"tools,omitempty"`       // Available tools for the AI
 	ToolChoice   string         `json:"tool_choice,omitempty"` // auto, none, required, or specific tool name
+	// MessageID correlates adapter logs with the triggering message; local only.
+	MessageID string `json:"-"`
 
 	// ConversationID is the stable id of the conversation driving this
 	// completion (empty for conversation-less calls: bot test, intent/sentiment
@@ -37,15 +59,17 @@ type CompletionRequest struct {
 
 // CompletionResponse represents a response from AI completion
 type CompletionResponse struct {
-	Content      string             `json:"content"`
-	Model        string             `json:"model"`
-	TokensUsed   int                `json:"tokens_used"`
-	PromptTokens int                `json:"prompt_tokens"`
-	CompTokens   int                `json:"completion_tokens"`
-	FinishReason string             `json:"finish_reason"` // stop, length, tool_calls, content_filter
-	Confidence   float64            `json:"confidence,omitempty"`
-	LatencyMs    int64              `json:"latency_ms"`
-	ToolCalls    []*entity.ToolCall `json:"tool_calls,omitempty"` // Tool calls made by the AI
+	Content          string                  `json:"content"`
+	Model            string                  `json:"model"`
+	TokensUsed       int                     `json:"tokens_used"`
+	PromptTokens     int                     `json:"prompt_tokens"`
+	CompTokens       int                     `json:"completion_tokens"`
+	FinishReason     string                  `json:"finish_reason"` // stop, length, tool_calls, content_filter
+	Confidence       float64                 `json:"confidence,omitempty"`
+	LatencyMs        int64                   `json:"latency_ms"`
+	ToolCalls        []*entity.ToolCall      `json:"tool_calls,omitempty"` // Tool calls made by the AI
+	Attachments      []MediaAttachment       `json:"attachments,omitempty"`
+	AttachmentIssues []OutputAttachmentIssue `json:"-"`
 }
 
 // EmbeddingRequest represents a request for embedding generation
@@ -214,14 +238,14 @@ func (f *AIProviderFactory) InvalidateProvider(provider entity.AIProviderType) {
 // RegisterBuilder resolved with the deployment credential (global store, then
 // env), with built instances cached per credential fingerprint.
 func (f *AIProviderFactory) Get(providerType entity.AIProviderType) (AIProvider, error) {
-	return f.get(providerType, "")
+	return f.get(context.Background(), providerType, "")
 }
 
 // get resolves a provider in the order legacy registration → builder →
 // credential, caching built instances by (provider, credential fingerprint).
 // The maps are snapshotted under RLock and released before the store query,
 // the builder call and the cache write: RWMutex is not reentrant.
-func (f *AIProviderFactory) get(providerType entity.AIProviderType, botToken string) (AIProvider, error) {
+func (f *AIProviderFactory) get(ctx context.Context, providerType entity.AIProviderType, botToken string) (AIProvider, error) {
 	f.mu.RLock()
 	legacy, hasLegacy := f.providers[providerType]
 	builder, hasBuilder := f.builders[providerType]
@@ -238,7 +262,7 @@ func (f *AIProviderFactory) get(providerType entity.AIProviderType, botToken str
 		return nil, fmt.Errorf("AI provider not found: %s", providerType)
 	}
 
-	token, _, err := f.ResolveCredential(context.Background(), providerType, botToken)
+	token, _, err := f.ResolveCredential(ctx, providerType, botToken)
 	if err != nil {
 		return nil, err
 	}
@@ -280,8 +304,9 @@ func SetCustomProviderBuilder(builder func(bot *entity.Bot) AIProvider) {
 // their own OpenAI-compatible endpoint (base URL + optional token from the bot
 // config); every other provider keeps the type lookup, with an optional
 // per-bot credential override (BotConfig.ProviderAPIKey) taking precedence
-// over the deployment credential.
-func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
+// over the deployment credential. ctx bounds the credential lookup of native
+// providers, so a canceled callback cannot block on the credential store.
+func (f *AIProviderFactory) GetForBot(ctx context.Context, bot *entity.Bot) (AIProvider, error) {
 	if bot.Provider == entity.AIProviderCustom {
 		if bot.Config.CustomAPIKeyUnavailable {
 			return nil, fmt.Errorf("custom AI provider credential is unavailable; re-enter the API key")
@@ -297,7 +322,7 @@ func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
 	if bot.Config.ProviderAPIKeyUnavailable {
 		return nil, fmt.Errorf("AI provider %s credential is unavailable; re-enter the API key", bot.Provider)
 	}
-	return f.get(bot.Provider, bot.Config.ProviderAPIKey)
+	return f.get(ctx, bot.Provider, bot.Config.ProviderAPIKey)
 }
 
 // credentialState is the raw outcome of loading the stored credential and the
@@ -489,7 +514,7 @@ func (f *AIProviderFactory) ListProviders() []ProviderInfo {
 
 		instance, ok := legacy[meta.Name]
 		if !ok {
-			instance, _ = f.get(meta.Name, "")
+			instance, _ = f.get(context.Background(), meta.Name, "")
 		}
 		if instance != nil {
 			info.Available = instance.IsAvailable()
