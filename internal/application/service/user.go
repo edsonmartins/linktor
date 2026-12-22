@@ -201,6 +201,23 @@ func (s *UserService) SetOwnerStatus(ctx context.Context, id string, status enti
 	return s.userRepo.FindOwnerByTenant(ctx, u.TenantID)
 }
 
+// UpdateOwnerForTenant updates only the tenant owner name and email.
+func (s *UserService) UpdateOwnerForTenant(ctx context.Context, id, name, email string) (*entity.User, error) {
+	u, err := s.GetOwnerForTenant(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.Validation("Name is required")
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if err := s.userRepo.UpdateProfileNameEmail(ctx, u.ID, u.TenantID, name, email); err != nil {
+		return nil, err
+	}
+	return s.userRepo.FindOwnerByTenant(ctx, u.TenantID)
+}
+
 // GetByID returns a user by ID
 func (s *UserService) GetByID(ctx context.Context, id string) (*entity.User, error) {
 	user, err := s.userRepo.FindByID(ctx, id)

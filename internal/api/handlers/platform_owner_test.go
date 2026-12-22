@@ -12,6 +12,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/infrastructure/config"
+	app "github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +71,7 @@ func TestPlatformOwner(t *testing.T) {
 	for _, op := range []struct{ method, suffix, body string }{
 		{"GET", "", ""},
 		{"POST", "", body},
+		{"PUT", "", body},
 		{"PUT", "/password", pass},
 		{"PUT", "/status", active},
 	} {
@@ -113,6 +115,30 @@ func TestPlatformOwner(t *testing.T) {
 		require.Contains(t, out, field)
 		require.Contains(t, out, `"role":"owner"`)
 	}
+	update := func(name, email string) string {
+		return fmt.Sprintf(`{"name":%q,"email":%q}`, name, email)
+	}
+	for _, bad := range []string{
+		`{"email":"new@test.org"}`,
+		`{"name":"New Name"}`,
+		`{"name":"   ","email":"new@test.org"}`,
+		`{"name":"New Name","email":"bad"}`,
+	} {
+		call(root, "PUT", b, "", bad, 400)
+	}
+	for _, email := range []string{"ADMIN@test.org", "ROOT@test.org"} {
+		require.Contains(t, call(root, "PUT", b, "", update("Maria", email), 409), "Email already in use")
+	}
+	out = call(root, "PUT", b, "", update(" Maria Editada ", " NOVA@Test.org "), 200)
+	for _, v := range []string{`"name":"Maria Editada"`, `"email":"nova@test.org"`, `"role":"owner"`, `"status":"active"`} {
+		require.Contains(t, out, v)
+	}
+	require.Contains(t, call(root, "PUT", b, "", update("Maria Editada", "nova@test.org"), 200), `"email":"nova@test.org"`)
+	require.Contains(t, call(root, "GET", b, "", "", 200), `"email":"nova@test.org"`)
+	_, err = auth.Login(ctx, "nova@test.org", "abcdefgh")
+	require.NoError(t, err)
+	_, err = auth.Login(ctx, "maria@test.org", "abcdefgh")
+	require.Equal(t, app.ErrCodeInvalidCredentials, app.GetAppError(err).Code)
 	tenants.Tenants[a].Limits.MaxUsers = 1
 	require.Contains(t, call(root, "POST", a, "", strings.Replace(body, "Maria@Test.org", "free@test.org", 1), 402), "QUOTA_EXCEEDED")
 }

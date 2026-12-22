@@ -17,6 +17,12 @@ type CreatePlatformOwnerRequest struct {
 	Password string `json:"password" binding:"required,min=8" minLength:"8"`
 }
 
+// UpdatePlatformOwnerRequest updates the owner display name and login email.
+type UpdatePlatformOwnerRequest struct {
+	Name  string `json:"name" binding:"required"`
+	Email string `json:"email" binding:"required,email" format:"email"`
+}
+
 // OwnerPasswordRequest sets a new password without the current one.
 type OwnerPasswordRequest struct {
 	Password string `json:"password" binding:"required,min=8" minLength:"8"`
@@ -47,6 +53,7 @@ func (h *PlatformOwnerHandler) Register(platform *gin.RouterGroup) {
 	g := platform.Group("/admin/tenants/:id/owner")
 	g.GET("", h.Get)
 	g.POST("", h.Create)
+	g.PUT("", h.Update)
 	g.PUT("/password", h.ResetPassword)
 	g.PUT("/status", h.SetStatus)
 }
@@ -110,6 +117,44 @@ func (h *PlatformOwnerHandler) Create(c *gin.Context) {
 		return
 	}
 	RespondCreated(c, toUserResponse(u))
+}
+
+// Update godoc
+// @Summary      Update tenant owner
+// @Description  Updates the owner name and email; role, status and password are unchanged
+// @Tags         platform
+// @Accept       json
+// @Produce      json
+// @Security     BearerAuth
+// @Param        id path string true "Tenant UUID"
+// @Param        request body UpdatePlatformOwnerRequest true "Owner name and email"
+// @Success      200 {object} Response{data=UserResponse}
+// @Failure      400 {object} Response
+// @Failure      401 {object} Response
+// @Failure      403 {object} Response
+// @Failure      404 {object} Response
+// @Failure      409 {object} Response
+// @Failure      500 {object} Response
+// @Router       /admin/tenants/{id}/owner [put]
+func (h *PlatformOwnerHandler) Update(c *gin.Context) {
+	var req UpdatePlatformOwnerRequest
+	raw, err := c.GetRawData()
+	if err != nil || json.Unmarshal(raw, &req) != nil {
+		RespondValidationError(c, "Invalid request body", nil)
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.Email = strings.TrimSpace(req.Email)
+	if binding.Validator.ValidateStruct(&req) != nil {
+		RespondValidationError(c, "Invalid request body", nil)
+		return
+	}
+	u, err := h.users.UpdateOwnerForTenant(c.Request.Context(), c.Param("id"), req.Name, req.Email)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+	RespondSuccess(c, toUserResponse(u))
 }
 
 // ResetPassword godoc
