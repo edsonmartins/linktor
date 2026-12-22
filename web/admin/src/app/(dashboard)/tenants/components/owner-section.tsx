@@ -226,15 +226,17 @@ export function OwnerSection({ tenantId }: { tenantId: string }) {
   return (
     <section aria-label={t('title')} className="space-y-3 border-t pt-4">
       <h3 className="text-sm font-semibold">{t('title')}</h3>
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-3">
+      <div className="space-y-3 rounded-md border p-3">
         <div className="min-w-0">
-          <p className="font-medium">{owner.name}</p>
+          <div className="flex items-center justify-between gap-3">
+            <p className="min-w-0 truncate font-medium">{owner.name}</p>
+            <Badge className="shrink-0" variant={isActive ? 'success' : 'secondary'}>
+              {isActive ? t('statusActive') : t('statusInactive')}
+            </Badge>
+          </div>
           <p className="text-sm text-muted-foreground">{owner.email}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={isActive ? 'success' : 'secondary'}>
-            {isActive ? t('statusActive') : t('statusInactive')}
-          </Badge>
           <Button
             type="button"
             variant="outline"

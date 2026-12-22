@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type Locator, type Page } from '@playwright/test'
 import { setupSuperAdminAuth, makeTenant, makeOwner, mockTenantsBackend } from './helpers'
 
 async function openEditDialog(page: Page) {
@@ -12,6 +12,56 @@ async function openEditDialog(page: Page) {
   const dialog = page.getByRole('dialog', { name: 'Edit organization' })
   await expect(dialog).toBeVisible()
   return dialog
+}
+
+async function boxOf(locator: Locator) {
+  await expect(locator).toBeVisible()
+  const box = await locator.boundingBox()
+  if (!box) throw new Error('Expected element to have a bounding box')
+  return box
+}
+
+async function expectOwnerLayout(dialog: Locator, status: 'Active' | 'Inactive') {
+  const ownerSection = dialog.getByRole('region', { name: 'Owner' })
+  const name = ownerSection.getByText('Dona Maria', { exact: true })
+  const email = ownerSection.getByText('maria@empresa.com', { exact: true })
+  const chip = ownerSection.getByText(status, { exact: true })
+  const edit = ownerSection.getByRole('button', { name: 'Edit' })
+  const reset = ownerSection.getByRole('button', { name: 'Reset password' })
+  const toggle = ownerSection.getByRole('button', {
+    name: status === 'Active' ? 'Deactivate' : 'Reactivate',
+  })
+
+  // O diálogo já está visível enquanto o zoom e o deslocamento de abertura ainda alteram as coordenadas.
+  await dialog.evaluate(async (element) => {
+    await Promise.all(element.getAnimations().map((animation) => animation.finished))
+  })
+
+  const nameBox = await boxOf(name)
+  const chipBox = await boxOf(chip)
+  const emailBox = await boxOf(email)
+  const editBox = await boxOf(edit)
+  const resetBox = await boxOf(reset)
+  const toggleBox = await boxOf(toggle)
+  const nameRowBox = await boxOf(chip.locator('xpath=..'))
+  const actionsRowBox = await boxOf(edit.locator('xpath=..'))
+
+  const centerY = (box: { y: number; height: number }) => box.y + box.height / 2
+  const right = (box: { x: number; width: number }) => box.x + box.width
+
+  // Chip na mesma linha do nome, alinhado à direita da linha.
+  expect(Math.abs(centerY(chipBox) - centerY(nameBox))).toBeLessThanOrEqual(2)
+  expect(chipBox.x).toBeGreaterThanOrEqual(right(nameBox))
+  expect(Math.abs(right(chipBox) - right(nameRowBox))).toBeLessThanOrEqual(2)
+
+  // E-mail logo abaixo do nome.
+  expect(emailBox.y).toBeGreaterThanOrEqual(nameRowBox.y + nameRowBox.height - 1)
+  expect(emailBox.y).toBeLessThan(actionsRowBox.y)
+
+  // Botões de ação na linha seguinte, abaixo do e-mail.
+  for (const buttonBox of [editBox, resetBox, toggleBox]) {
+    expect(buttonBox.y).toBeGreaterThanOrEqual(emailBox.y + emailBox.height - 1)
+  }
 }
 
 test.describe('Tenant owner management', () => {
@@ -164,5 +214,26 @@ test.describe('Tenant owner management', () => {
       .filter((r) => r.method === 'PUT' && r.path.endsWith('/owner/status'))
       .map((r) => r.body)
     expect(statusPuts).toEqual([{ status: 'inactive' }, { status: 'active' }])
+  })
+
+  test('places the status chip on the owner name row in active and inactive states', async ({ page }) => {
+    await mockTenantsBackend(page, {
+      tenants: [makeTenant({ id: 't-1', name: 'Acme Corp', slug: 'acme' })],
+      owners: {
+        't-1': makeOwner({ tenant_id: 't-1', name: 'Dona Maria', email: 'maria@empresa.com' }),
+      },
+    })
+
+    const dialog = await openEditDialog(page)
+    await expectOwnerLayout(dialog, 'Active')
+
+    const ownerSection = dialog.getByRole('region', { name: 'Owner' })
+    await ownerSection.getByRole('button', { name: 'Deactivate' }).click()
+    const confirm = page.getByRole('alertdialog')
+    await confirm.getByRole('button', { name: 'Deactivate' }).click()
+    await expect(confirm).toBeHidden()
+    await expect(ownerSection.getByText('Inactive', { exact: true })).toBeVisible()
+
+    await expectOwnerLayout(dialog, 'Inactive')
   })
 })
