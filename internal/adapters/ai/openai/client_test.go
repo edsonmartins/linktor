@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -82,28 +83,6 @@ func TestClient_DefaultEmbeddingModel(t *testing.T) {
 }
 
 func TestClient_CreateChatCompletion(t *testing.T) {
-	mockResp := ChatCompletionResponse{
-		ID:      "chatcmpl-123",
-		Object:  "chat.completion",
-		Created: 1700000000,
-		Model:   "gpt-4-turbo-preview",
-		Choices: []Choice{
-			{
-				Index: 0,
-				Message: ChatMessage{
-					Role:    "assistant",
-					Content: "Hello! How can I help you?",
-				},
-				FinishReason: "stop",
-			},
-		},
-		Usage: Usage{
-			PromptTokens:     12,
-			CompletionTokens: 8,
-			TotalTokens:      20,
-		},
-	}
-
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "POST", r.Method)
 		assert.Equal(t, "/chat/completions", r.URL.Path)
@@ -116,7 +95,7 @@ func TestClient_CreateChatCompletion(t *testing.T) {
 		assert.Equal(t, "gpt-4-turbo-preview", req.Model)
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(mockResp)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-123","object":"chat.completion","created":1700000000,"model":"gpt-4-turbo-preview","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help you?"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`)
 	}))
 	defer server.Close()
 
@@ -147,13 +126,7 @@ func TestClient_CreateChatCompletion_WithOrgHeader(t *testing.T) {
 		assert.Equal(t, "org-abc", r.Header.Get("OpenAI-Organization"))
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID:      "chatcmpl-org",
-			Object:  "chat.completion",
-			Model:   "gpt-4",
-			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
-			Usage:   Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
-		})
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-org","object":"chat.completion","model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 	}))
 	defer server.Close()
 
@@ -201,7 +174,11 @@ func TestClient_CreateChatCompletion_Error(t *testing.T) {
 
 	assert.Nil(t, resp)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Invalid API key")
+	var statusErr *APIStatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusUnauthorized, statusErr.StatusCode, "status HTTP tipado")
+	assert.EqualError(t, err, "API error (401)")
+	assert.NotContains(t, err.Error(), "Invalid API key", "caminho Chat não carrega texto upstream")
 }
 
 func TestClient_CreateEmbedding(t *testing.T) {
@@ -275,12 +252,7 @@ func newHeaderCaptureServer(t *testing.T, captured chan<- http.Header) *httptest
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		captured <- r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID:      "chatcmpl-headers",
-			Object:  "chat.completion",
-			Model:   "gpt-4",
-			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
-		})
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-headers","object":"chat.completion","model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
 	}))
 }
 
@@ -511,23 +483,28 @@ func (b *countingBody) Read(p []byte) (int, error) {
 
 // TestClient_NonOK_InterruptedBody covers a non-200 response whose declared
 // Content-Length is larger than the fragment written (interrupted body):
-// without the opt-in the legacy read error stands; with it, status is
-// preserved without publishing any fragment.
+// chat native (limit 0) returns the typed status without reading the body;
+// chat with the read limit and embeddings keep their sanitized/legacy flows.
 func TestClient_NonOK_InterruptedBody(t *testing.T) {
 	tests := []struct {
-		name  string
-		limit int64
-		call  func(*Client) error
+		name   string
+		status int
+		limit  int64
+		chat   bool
 	}{
-		{"chat legacy", 0, callChatCompletion},
-		{"chat limited", 64, callChatCompletion},
-		{"embedding legacy", 0, callEmbedding},
-		{"embedding limited", 64, callEmbedding},
+		{"chat legacy 502", http.StatusBadGateway, 0, true},
+		{"chat legacy 401", http.StatusUnauthorized, 0, true},
+		{"chat limited 502", http.StatusBadGateway, 64, true},
+		{"chat limited 401", http.StatusUnauthorized, 64, true},
+		{"embedding legacy 502", http.StatusBadGateway, 0, false},
+		{"embedding legacy 401", http.StatusUnauthorized, 0, false},
+		{"embedding limited 502", http.StatusBadGateway, 64, false},
+		{"embedding limited 401", http.StatusUnauthorized, 64, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := newTruncatedBodyServer(http.StatusBadGateway)
+			server := newTruncatedBodyServer(tt.status)
 			defer server.Close()
 
 			// ExtraHeaders stays nil: the read limit is independent of it.
@@ -537,16 +514,29 @@ func TestClient_NonOK_InterruptedBody(t *testing.T) {
 				ErrorBodyReadLimit: tt.limit,
 			})
 
-			err := tt.call(client)
+			var err error
+			if tt.chat {
+				err = callChatCompletion(client)
+			} else {
+				err = callEmbedding(client)
+			}
 			require.Error(t, err)
-			if tt.limit == 0 {
+			assert.NotContains(t, err.Error(), interruptedBodyFragment)
+			switch {
+			case tt.chat && tt.limit == 0:
+				var statusErr *APIStatusError
+				require.ErrorAs(t, err, &statusErr, "status tipado mesmo com corpo truncado")
+				assert.Equal(t, tt.status, statusErr.StatusCode)
+				assert.EqualError(t, err, "API error ("+strconv.Itoa(tt.status)+")")
+				assert.NotContains(t, err.Error(), "read response")
+			case tt.chat:
+				assert.EqualError(t, err, "API error ("+strconv.Itoa(tt.status)+"): body unavailable: redaction not guaranteed")
+			case tt.limit == 0:
 				assert.True(t, strings.HasPrefix(err.Error(), "read response: "), "got %q", err.Error())
 				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
-				assert.NotContains(t, err.Error(), "API error (502)")
-				assert.NotContains(t, err.Error(), interruptedBodyFragment)
-			} else {
-				assert.EqualError(t, err, "API error (502): body unavailable: redaction not guaranteed")
-				assert.NotContains(t, err.Error(), interruptedBodyFragment)
+				assert.NotContains(t, err.Error(), "API error")
+			default:
+				assert.EqualError(t, err, "API error ("+strconv.Itoa(tt.status)+"): body unavailable: redaction not guaranteed")
 			}
 		})
 	}
@@ -609,12 +599,7 @@ func TestClient_RestrictRedirects_CrossOrigin(t *testing.T) {
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				atomic.AddInt32(&targetHits, 1)
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(ChatCompletionResponse{
-					ID:      "chatcmpl-target",
-					Object:  "chat.completion",
-					Model:   "gpt-4",
-					Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
-				})
+				_, _ = io.WriteString(w, `{"id":"chatcmpl-headers","object":"chat.completion","model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
 			}))
 			defer target.Close()
 
@@ -641,7 +626,7 @@ func TestClient_RestrictRedirects_CrossOrigin(t *testing.T) {
 	}
 }
 
-func TestClient_NonOK_LegacyPreservesRawBody(t *testing.T) {
+func TestClient_NonOK_ChatTypedEmbeddingLegacy(t *testing.T) {
 	const raw = `{"detail":"body containing \u0073\u006b-test"}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -649,10 +634,23 @@ func TestClient_NonOK_LegacyPreservesRawBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	for _, call := range []func(*Client) error{callChatCompletion, callEmbedding} {
+	t.Run("chat_status_tipado_sem_conteudo_upstream", func(t *testing.T) {
 		client := NewClient(&ClientConfig{APIKey: "sk-test", BaseURL: server.URL})
-		assert.EqualError(t, call(client), "API error (401): "+raw)
-	}
+		err := callChatCompletion(client)
+		require.Error(t, err)
+		var statusErr *APIStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusUnauthorized, statusErr.StatusCode)
+		assert.EqualError(t, err, "API error (401)")
+		assert.NotContains(t, err.Error(), raw, "caminho Chat não incorpora o corpo bruto")
+		assert.NotContains(t, err.Error(), "detail")
+	})
+
+	t.Run("embedding_preserva_corpo_bruto_legacy", func(t *testing.T) {
+		client := NewClient(&ClientConfig{APIKey: "sk-test", BaseURL: server.URL})
+		assert.EqualError(t, callEmbedding(client), "API error (401): "+raw,
+			"Embeddings mantém cobertura independente do comportamento legado")
+	})
 }
 
 func TestClient_RestrictRedirects_AllowsSameOrigin(t *testing.T) {
@@ -662,12 +660,7 @@ func TestClient_RestrictRedirects_AllowsSameOrigin(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID:      "chatcmpl-redirected",
-			Object:  "chat.completion",
-			Model:   "gpt-4",
-			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "OK"}, FinishReason: "stop"}},
-		})
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-headers","object":"chat.completion","model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
 	}))
 	defer server.Close()
 

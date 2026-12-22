@@ -38,6 +38,19 @@ type ClientConfig struct {
 	RateLimit int // requests per minute
 }
 
+// APIStatusError reports an Ollama failure by HTTP status only: the response
+// body is never read or included, so no upstream content travels with it.
+// HTTPStatus implements mediamap.StatusError so RetryEligible classifies it.
+type APIStatusError struct {
+	StatusCode int
+}
+
+func (e *APIStatusError) Error() string {
+	return fmt.Sprintf("API error (%d)", e.StatusCode)
+}
+
+func (e *APIStatusError) HTTPStatus() int { return e.StatusCode }
+
 // NewClient creates a new Ollama client
 func NewClient(config *ClientConfig) *Client {
 	baseURL := config.BaseURL
@@ -57,7 +70,8 @@ func NewClient(config *ClientConfig) *Client {
 
 	client := &Client{
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:       timeout,
+			CheckRedirect: egress.SameOriginRedirect,
 		},
 		baseURL:     baseURL,
 		apiKey:      egress.NormalizeAPIKey(config.APIKey),
@@ -161,30 +175,29 @@ func (c *Client) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, err
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
-
 	httpReq.Header.Set("Content-Type", "application/json")
 	c.setAuthHeader(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		return nil, &APIStatusError{StatusCode: resp.StatusCode}
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, string(respBody))
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
 	}
 
 	var result ChatResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, upstreamerr.InvalidResponse(err)
 	}
 
 	return &result, nil
@@ -204,30 +217,29 @@ func (c *Client) CreateEmbedding(ctx context.Context, req *EmbeddingRequest) (*E
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
-
 	httpReq.Header.Set("Content-Type", "application/json")
 	c.setAuthHeader(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return nil, upstreamerr.Transport(err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		return nil, &APIStatusError{StatusCode: resp.StatusCode}
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, string(respBody))
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, upstreamerr.Transport(err)
 	}
 
 	var result EmbeddingResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, upstreamerr.InvalidResponse(err)
 	}
 
 	return &result, nil

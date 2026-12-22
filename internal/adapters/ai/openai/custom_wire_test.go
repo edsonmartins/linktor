@@ -94,8 +94,9 @@ func v6wAssertInlineDataURL(t *testing.T, raw, prefix string, payload []byte) {
 
 // v6wComplete executa um p.Complete contra um servidor de captura com a
 // fixture comum (BaseURL terminado em /v1/, taxa alta, contexto com prazo) e
-// devolve a requisição capturada. custom=false monta o provedor nativo.
-func v6wComplete(t *testing.T, custom bool, style string, req *service.CompletionRequest) v6wRequest {
+// devolve a requisição capturada. custom=false monta o provedor nativo;
+// allowLocal controla o egress de loopback do GET de mídia (m3).
+func v6wComplete(t *testing.T, custom, allowLocal bool, style string, req *service.CompletionRequest) v6wRequest {
 	t.Helper()
 	cap := &v6wCapture{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +115,7 @@ func v6wComplete(t *testing.T, custom bool, style string, req *service.Completio
 		APIKey:              "sk-v6w-credential",
 		BaseURL:             srv.URL + "/v1/",
 		CustomEndpoint:      custom,
-		AllowLocalEndpoints: custom,
+		AllowLocalEndpoints: allowLocal,
 		RateLimit:           100000,
 		CustomAPIStyle:      style,
 	})
@@ -291,7 +292,7 @@ func TestV6Wire(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got := v6wComplete(t, true, "", tc.req)
+				got := v6wComplete(t, true, true, "", tc.req)
 				assert.Equal(t, http.MethodPost, got.method)
 				assert.Equal(t, "/v1/chat/completions", got.path)
 				assert.Equal(t, v6wMustMarshal(t, tc.want), got.body,
@@ -340,7 +341,7 @@ func TestV6Wire(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got := v6wComplete(t, true, entity.CustomAPIStyleResponses, tc.req)
+				got := v6wComplete(t, true, true, entity.CustomAPIStyleResponses, tc.req)
 				assert.Equal(t, http.MethodPost, got.method)
 				assert.Equal(t, "/v1/responses", got.path)
 				assert.Equal(t, v6wMustMarshal(t, tc.want), got.body,
@@ -364,7 +365,7 @@ func TestV6Wire(t *testing.T) {
 				}},
 			}},
 		}
-		got := v6wComplete(t, true, "", req)
+		got := v6wComplete(t, true, true, "", req)
 		for _, sentinel := range []string{"v6w-msg-id-sentinel", "v6w-conv-id-sentinel", "v6w-att-id-sentinel"} {
 			assert.NotContains(t, string(got.body), sentinel, "IDs locais nunca podem ir para o wire")
 		}
@@ -381,7 +382,7 @@ func TestV6Wire(t *testing.T) {
 		v6wAssertInlineDataURL(t, imageURL.URL, "data:image/png;base64,", v6wFixturePNG)
 	})
 
-	t.Run("nativo_estilo_responses_com_anexo_mantem_chat_textual", func(t *testing.T) {
+	t.Run("nativo_estilo_responses_com_anexo_e_egress_local", func(t *testing.T) {
 		attURL, downloads := v6wDownloadServer(t, v6wFixturePNG)
 		req := &service.CompletionRequest{
 			Model:     "modelo-1",
@@ -395,18 +396,58 @@ func TestV6Wire(t *testing.T) {
 				}},
 			}},
 		}
-		got := v6wComplete(t, false, entity.CustomAPIStyleResponses, req)
+		got := v6wComplete(t, false, true, entity.CustomAPIStyleResponses, req)
 		assert.Equal(t, http.MethodPost, got.method)
 		assert.True(t, strings.HasSuffix(got.path, "/chat/completions"),
 			"nativo permanece no Chat, nunca em /responses: %s", got.path)
-		assert.Equal(t, v6wMustMarshal(t, &ChatCompletionRequest{
-			Model:       "modelo-1",
-			Messages:    []ChatMessage{{Role: "user", Content: "olha"}},
-			MaxTokens:   64000,
-			Temperature: 0.7,
-		}), got.body, "nativo nunca mapeia anexos (R1)")
-		assert.NotContains(t, string(got.body), "v6w-att-id-sentinel")
-		assert.Zero(t, downloads(), "anexo de nativo não pode ser baixado")
+		assert.Equal(t, 1, downloads(), "a imagem inline é baixada uma vez")
+		for _, sentinel := range []string{"v6w-msg-id-sentinel", "v6w-att-id-sentinel", attURL, "127.0.0.1"} {
+			assert.NotContains(t, string(got.body), sentinel)
+		}
+		parts := v6wParts(t, v6wLastContent(t, got.body))
+		part := v6wFindPart(t, parts, "image_url")
+		var imageURL struct {
+			URL string `json:"url"`
+		}
+		require.NoError(t, json.Unmarshal(v6wField(t, part, "image_url"), &imageURL))
+		v6wAssertInlineDataURL(t, imageURL.URL, "data:image/png;base64,", v6wFixturePNG)
+		var text string
+		require.NoError(t, json.Unmarshal(v6wField(t, v6wFindPart(t, parts, "text"), "text"), &text))
+		assert.Equal(t, "olha", text, "parte texto com o conteúdo original")
+	})
+
+	t.Run("nativo_com_anexo_politica_restritiva_degrada_sem_get", func(t *testing.T) {
+		attURL, downloads := v6wDownloadServer(t, v6wFixturePNG)
+		req := &service.CompletionRequest{
+			Model:     "modelo-1",
+			MessageID: "v6w-msg-id-sentinel",
+			Messages: []service.Message{{
+				Role:    "user",
+				Content: "olha",
+				Attachments: []service.MediaAttachment{{
+					ID: "v6w-att-id-sentinel", Type: "image",
+					MimeType: "image/png", Filename: "foto.png", URL: attURL,
+				}},
+			}},
+		}
+		got := v6wComplete(t, false, false, entity.CustomAPIStyleResponses, req)
+		assert.Equal(t, http.MethodPost, got.method)
+		assert.True(t, strings.HasSuffix(got.path, "/chat/completions"),
+			"nativo permanece no Chat com política restritiva: %s", got.path)
+		assert.Zero(t, downloads(), "política restritiva bloqueia o GET de loopback")
+		body := string(got.body)
+		assert.Empty(t, v6wParts(t, v6wLastContent(t, got.body)), "sem parte de mídia: content string")
+		assert.NotContains(t, body, "data:", "degradado não leva mídia inline")
+		for _, sentinel := range []string{"v6w-msg-id-sentinel", "v6w-att-id-sentinel", attURL, "127.0.0.1"} {
+			assert.NotContains(t, body, sentinel)
+		}
+		content := v6wLastContent(t, got.body)
+		require.NotEmpty(t, content)
+		require.Equal(t, byte('"'), content[0], "tudo degradado mantém content string")
+		var text string
+		require.NoError(t, json.Unmarshal(content, &text))
+		assert.Contains(t, text, "olha", "texto original preservado")
+		assert.Contains(t, text, "falha ao obter o arquivo", "nota do motivo fechado fetch_failed")
 	})
 }
 
@@ -463,7 +504,7 @@ func TestV6InlineSize(t *testing.T) {
 					}},
 				}},
 			}
-			got := v6wComplete(t, true, tc.style, req)
+			got := v6wComplete(t, true, true, tc.style, req)
 			if tc.style == entity.CustomAPIStyleResponses {
 				assert.Equal(t, "/v1/responses", got.path)
 			} else {

@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,13 +25,7 @@ func TestProvider_Complete_CustomEndpointWithAndWithoutToken(t *testing.T) {
 		_, gotAuthKeyPresent = r.Header["Authorization"]
 		requireRequestModel(t, r, model)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID:      "chatcmpl-custom",
-			Object:  "chat.completion",
-			Model:   model,
-			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
-			Usage:   Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
-		})
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-custom","object":"chat.completion","model":"modelo-1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 	}))
 	defer srv.Close()
 

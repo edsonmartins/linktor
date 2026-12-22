@@ -13,6 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestOpenRouterProvider_TextOnlyPayloadByteIdentical pins the text-only
+// request wire: without attachments the body is byte-identical to the
+// historical payload (content string) and the response Content string is
+// returned intact, with no media GET.
 func TestOpenRouterProvider_TextOnlyPayloadByteIdentical(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
@@ -41,16 +45,13 @@ func TestOpenRouterProvider_TextOnlyPayloadByteIdentical(t *testing.T) {
 	var req service.CompletionRequest
 	require.NoError(t, json.Unmarshal([]byte(`{
 		"model":"modelo-1","max_tokens":10,"temperature":0.2,"system_prompt":"sys",
-		"messages":[{"role":"user","content":"hi","attachments":[
-			{"type":"image","mime_type":"image/png","filename":"a.png","url":"https://cdn.example/a.png"}
-		]}]
+		"messages":[{"role":"user","content":"hi"}]
 	}`), &req))
-	require.Len(t, req.Messages, 1)
-	require.Len(t, req.Messages[0].Attachments, 1)
 
 	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: srv.URL, DefaultModel: "modelo-1"})
-	_, err := p.Complete(context.Background(), &req)
+	resp, err := p.Complete(context.Background(), &req)
 	require.NoError(t, err)
+	require.Equal(t, "ok", resp.Content, "resposta Content string intacta")
 
 	mu.Lock()
 	got := append([]string(nil), bodies...)

@@ -235,14 +235,12 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	startTime := time.Now()
 	completion, err := provider.Complete(ctx, completionReq)
 	if err != nil {
-		// Use fallback message if AI fails
+		// Use fallback message if AI fails; the reason never carries the
+		// adapter error so URL, credential or media never surface.
 		output.Response = bot.Config.FallbackMessage
 		output.Confidence = 0.0
 		output.ShouldEscalate = true
 		output.EscalateReason = "AI generation failed"
-		if bot.Provider != entity.AIProviderCustom {
-			output.EscalateReason += ": " + err.Error()
-		}
 		return output, nil
 	}
 

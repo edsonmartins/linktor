@@ -2,15 +2,19 @@ package ollama
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/egress"
 )
 
 // Provider implements the AIProvider interface for Ollama
@@ -18,16 +22,18 @@ type Provider struct {
 	client         *Client
 	defaultModel   string
 	embeddingModel string
+	policy         egress.Policy
 }
 
 // ProviderConfig holds configuration for the Ollama provider
 type ProviderConfig struct {
-	APIKey         string
-	BaseURL        string
-	DefaultModel   string
-	EmbeddingModel string
-	Timeout        time.Duration
-	RateLimit      int
+	APIKey              string
+	BaseURL             string
+	DefaultModel        string
+	EmbeddingModel      string
+	Timeout             time.Duration
+	RateLimit           int
+	AllowLocalEndpoints bool
 }
 
 // NewProvider creates a new Ollama provider
@@ -53,6 +59,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		client:         NewClient(clientConfig),
 		defaultModel:   defaultModel,
 		embeddingModel: embeddingModel,
+		policy:         egress.Policy{AllowLocal: config.AllowLocalEndpoints},
 	}
 }
 
@@ -114,28 +121,37 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
+// buildImagePart encodes one fetched image for Ollama's wire: standard base64
+// with no data: prefix. The budget debit is the raw byte length.
+func buildImagePart(_ service.MediaAttachment, data []byte, _ string) (string, int, string) {
+	return base64.StdEncoding.EncodeToString(data), len(data), ""
+}
+
+// buildMessages maps req onto Ollama messages: the system prompt comes first,
+// history keeps role and content untouched, and only the current (last) message
+// carries the images and the combined text + notes. With no images and no notes
+// the result is byte-identical to the historical text-only mapping (a nil
+// Images slice is omitted by omitempty).
+func buildMessages(req *service.CompletionRequest, images, notes []string) []ChatMessage {
+	msgs := make([]ChatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		msgs = append(msgs, ChatMessage{Role: "system", Content: req.SystemPrompt})
+	}
+	last := len(req.Messages) - 1
+	for i, msg := range req.Messages {
+		cm := ChatMessage{Role: msg.Role, Content: msg.Content}
+		if i == last && (len(images) > 0 || len(notes) > 0) {
+			cm.Content = mediamap.CombineTextNotes(msg.Content, notes)
+			cm.Images = images
+		}
+		msgs = append(msgs, cm)
+	}
+	return msgs
+}
+
 // Complete generates a completion from messages
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
-
-	// Build messages for Ollama
-	messages := make([]ChatMessage, 0, len(req.Messages)+1)
-
-	// Add system prompt if provided
-	if req.SystemPrompt != "" {
-		messages = append(messages, ChatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
-	}
-
-	// Convert messages
-	for _, msg := range req.Messages {
-		messages = append(messages, ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
-	}
 
 	// Determine model to use
 	model := req.Model
@@ -154,10 +170,37 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		temperature = 0.7
 	}
 
+	// Only the current (last) message maps attachments; history keeps text.
+	var atts []service.MediaAttachment
+	if n := len(req.Messages); n > 0 {
+		atts = req.Messages[n-1].Attachments
+	}
+	var images, notes, retryNotes []string
+	sent := 0
+	if len(atts) > 0 {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("Ollama completion failed: %w", err)
+		}
+		defer release()
+
+		prepared, err := mediamap.Prepare(ctx, req, atts, mediamap.NewBudget(),
+			p.policy, mediamap.SupportsOllama, buildImagePart)
+		if err != nil {
+			return nil, fmt.Errorf("Ollama completion failed: %w", err)
+		}
+		images = prepared.Parts
+		notes = prepared.Notes
+		sent = len(prepared.Sent)
+		for _, att := range prepared.Sent {
+			retryNotes = append(retryNotes, mediamap.RetryAttachmentNote(att))
+		}
+	}
+
 	// Build request
 	chatReq := &ChatRequest{
 		Model:    model,
-		Messages: messages,
+		Messages: buildMessages(req, images, notes),
 		Options: &Options{
 			Temperature: temperature,
 			NumPredict:  maxTokens,
@@ -166,6 +209,20 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 
 	// Call Ollama API
 	resp, err := p.client.Chat(ctx, chatReq)
+	var statusErr mediamap.StatusError
+	if err != nil && errors.As(err, &statusErr) && mediamap.RetryEligible(err, sent) && ctx.Err() == nil {
+		mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), sent)
+		retryNotesAll := append(append([]string{}, notes...), retryNotes...)
+		retryReq := &ChatRequest{
+			Model:    model,
+			Messages: buildMessages(req, nil, retryNotesAll),
+			Options: &Options{
+				Temperature: temperature,
+				NumPredict:  maxTokens,
+			},
+		}
+		resp, err = p.client.Chat(ctx, retryReq)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("Ollama completion failed: %w", err)
 	}

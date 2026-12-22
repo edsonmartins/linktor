@@ -64,13 +64,9 @@ func TestGenerateAIResponse_MultimodalInput_UnlinkedDoesNotRevealAttachments(t *
 				assert.Empty(t, m.Attachments)
 			}
 			assert.Equal(t, in.MessageID, with.MessageID)
-			if provider == entity.AIProviderCustom {
-				last := len(with.Messages) - 1
-				assert.Equal(t, baseline.Messages[last].Content+"\n"+note, with.Messages[last].Content)
-				assert.Equal(t, baseline.Messages[:last], with.Messages[:last])
-			} else {
-				assert.Equal(t, baseline, with, "non-custom keeps the original text-only prompt")
-			}
+			last := len(with.Messages) - 1
+			assert.Equal(t, baseline.Messages[last].Content+"\n"+note, with.Messages[last].Content)
+			assert.Equal(t, baseline.Messages[:last], with.Messages[:last])
 		})
 	}
 }

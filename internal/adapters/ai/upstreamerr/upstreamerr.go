@@ -58,10 +58,22 @@ var knownEnvelopeStringCodes = map[string]bool{
 }
 
 // UpstreamError is a local upstream failure diagnostic: the HTTP status when
-// known and local diagnostic text (never upstream free text).
+// known, the provider's structured error code when supplied (preserved for
+// classification, never rendered or serialized) and local diagnostic text
+// (never upstream free text).
 type UpstreamError struct {
 	StatusCode int    // HTTP status of the failure; 0 when it carries none
 	Body       string // local diagnostic text; upstream free text is withheld
+
+	// Code is the provider's structured error code exactly as supplied in the
+	// response envelope (JSON-decoded number or string); nil when the provider
+	// gave none. It is excluded from JSON serialization and never rendered or
+	// logged: only documented labels appear in Body.
+	Code any `json:"-"`
+
+	// statusFromText marks StatusCode as inferred from legacy error text by
+	// Wrap; it feeds only the diagnostic prefix and never retry classification.
+	statusFromText bool
 
 	cause error
 }
@@ -75,14 +87,16 @@ func New(statusCode int, body, apiKey string) *UpstreamError {
 }
 
 // Envelope builds a local diagnostic for a parsed upstream error envelope: the
-// status is preserved, a documented error type or code is named, and the
-// free-text message is always withheld. Unknown types and codes never appear.
+// status is preserved, a documented error type or code is named, the free-text
+// message is always withheld, and the original structured code is preserved in
+// Code (never rendered or serialized) so retry classification never reads
+// diagnostic text.
 func Envelope(statusCode int, errType string, code any) *UpstreamError {
 	body := withheldFreeText
 	if label := envelopeLabel(errType, code); label != "" {
 		body = label + ": " + withheldFreeText
 	}
-	return &UpstreamError{StatusCode: statusCode, Body: body}
+	return &UpstreamError{StatusCode: statusCode, Body: body, Code: code}
 }
 
 func envelopeLabel(errType string, code any) string {
@@ -160,20 +174,24 @@ func ReadHTTPError(resp *http.Response, limit int64, includeType bool) *Upstream
 // Wrap passes through a sanitized error or converts any other error into a
 // local diagnostic: the "API error (<status>): " prefix is preserved when
 // present, free text is withheld, and the cause stays reachable via Unwrap.
+// A status parsed from the legacy text is marked statusFromText: it shapes the
+// diagnostic only and never enables retry classification.
 func Wrap(err error) *UpstreamError {
 	if upstream, ok := err.(*UpstreamError); ok {
 		return upstream
 	}
 	statusCode := 0
+	statusFromText := false
 	text := err.Error()
 	if rest, ok := strings.CutPrefix(text, "API error ("); ok {
 		if end := strings.Index(rest, "): "); end >= 0 {
 			if code, parseErr := strconv.Atoi(rest[:end]); parseErr == nil {
 				statusCode = code
+				statusFromText = true
 			}
 		}
 	}
-	return &UpstreamError{StatusCode: statusCode, Body: withheldFreeText, cause: err}
+	return &UpstreamError{StatusCode: statusCode, Body: withheldFreeText, cause: err, statusFromText: statusFromText}
 }
 
 // Error returns "API error (<status>): <body>" when the error carries a status,
@@ -188,6 +206,44 @@ func (e *UpstreamError) Error() string {
 // Unwrap exposes the wrapped error for errors.Is/As checks; the rendered
 // message stays sanitized.
 func (e *UpstreamError) Unwrap() error { return e.cause }
+
+// HTTPStatus returns the HTTP status used by retry classification. A status
+// inferred from legacy error text by Wrap never applies: only a real HTTP
+// status or a documented numeric structured code is classified. The real
+// status governs whenever it is not HTTP 200 nor absent (0), including other
+// non-200 statuses such as 201 or 302; embedded codes are classified only for
+// HTTP 200 (or a statusless in-band diagnostic, 0). Absent, non-numeric or
+// unknown codes keep the original status and never classify as 4xx. Only
+// structured fields are read — never Body or any free text. It structurally
+// implements mediamap.StatusError.
+func (e *UpstreamError) HTTPStatus() int {
+	if e.statusFromText {
+		return 0
+	}
+	if e.StatusCode != http.StatusOK && e.StatusCode != 0 {
+		return e.StatusCode
+	}
+	if status := documentedCodeStatus(e.Code); status != 0 {
+		return status
+	}
+	return e.StatusCode
+}
+
+// documentedCodeStatus maps a documented numeric error code to its HTTP
+// status; any other value (absent, string, non-integral, unknown) is 0.
+func documentedCodeStatus(code any) int {
+	switch c := code.(type) {
+	case float64:
+		if n := int(c); float64(n) == c && knownEnvelopeNumericCodes[n] {
+			return n
+		}
+	case int:
+		if knownEnvelopeNumericCodes[c] {
+			return c
+		}
+	}
+	return 0
+}
 
 // SanitizedUpstreamDiagnostic is the text safe for logs and responses; it
 // equals Error.

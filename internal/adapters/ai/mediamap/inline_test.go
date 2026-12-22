@@ -1,4 +1,4 @@
-package openai
+package mediamap
 
 import (
 	"testing"
@@ -8,7 +8,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/service"
 )
 
-func TestInlineMediaMIME(t *testing.T) {
+func TestResolveInlineMIME(t *testing.T) {
 	pngBytes := []byte("\x89PNG\r\n\x1a\npngdata")
 	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt data")
 	pdfBytes := []byte("%PDF-1.4\ninline-media-pdf\n")
@@ -38,14 +38,13 @@ func TestInlineMediaMIME(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, resolveInlineMIME(tc.att, tc.data))
+			assert.Equal(t, tc.want, ResolveInlineMIME(tc.att, tc.data))
 		})
 	}
 }
 
-func TestInlineMediaDataURL(t *testing.T) {
+func TestInlineDataURL(t *testing.T) {
 	payload62 := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-
 	cases := []struct {
 		name     string
 		mimeType string
@@ -61,20 +60,16 @@ func TestInlineMediaDataURL(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := inlineDataURL(tc.mimeType, tc.data)
+			got := InlineDataURL(tc.mimeType, tc.data)
 			assert.Equal(t, tc.want, got)
-			assert.NotContains(t, got, "\n", "base64 padrão não pode ter quebras de linha")
-			assert.NotContains(t, got, "\r", "base64 padrão não pode ter quebras de linha")
+			assert.NotContains(t, got, "\n")
+			assert.NotContains(t, got, "\r")
 		})
 	}
 }
 
-func TestInlineMediaAudioFormat(t *testing.T) {
-	cases := []struct {
-		name     string
-		mimeType string
-		want     string
-	}{
+func TestInlineAudioFormat(t *testing.T) {
+	cases := []struct{ name, mimeType, want string }{
 		{"wav", "audio/wav", "wav"},
 		{"x_wav", "audio/x-wav", "wav"},
 		{"mpeg", "audio/mpeg", "mp3"},
@@ -91,12 +86,12 @@ func TestInlineMediaAudioFormat(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, inlineAudioFormat(tc.mimeType))
+			assert.Equal(t, tc.want, InlineAudioFormat(tc.mimeType))
 		})
 	}
 }
 
-func TestInlineMediaFilename(t *testing.T) {
+func TestInlineFilename(t *testing.T) {
 	cases := []struct {
 		name     string
 		att      service.MediaAttachment
@@ -116,10 +111,10 @@ func TestInlineMediaFilename(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := inlineFilename(tc.att, tc.mimeType)
+			got := InlineFilename(tc.att, tc.mimeType)
 			assert.Equal(t, tc.want, got)
 			for _, bad := range []string{"/", `\`, `"`, "'", "\r", "\n"} {
-				assert.NotContains(t, got, bad, "filename não pode conter %q", bad)
+				assert.NotContains(t, got, bad)
 			}
 		})
 	}
