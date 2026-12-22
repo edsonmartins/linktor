@@ -68,7 +68,7 @@ Respostas do `GET /media/*key` (sem corpo JSON nos erros):
 |---|---|
 | Respostas da API de mensagens (`attachments[].url`, `attachments[].thumbnail_url`, `metadata.media_url`) | Sim, quando o servidor tem assinatura configurada |
 | Eventos do [WebSocket](tempo-real.md) (`new_message`, `message_updated`) | Sim, quando o servidor tem assinatura configurada |
-| Webhook de saída (`data.message.content.media.url`) | **Não** — é a referência durável, sem `exp`/`sig` |
+| Webhook de saída (`data.message.content.attachments[].url`) | **Não** — é a referência durável, sem `exp`/`sig` |
 | Resposta do upload de anexo (`data.url`) | Não — referência durável |
 
 A referência durável (sem assinatura) é o que você deve **guardar** no seu banco. A URL assinada é
@@ -76,7 +76,7 @@ para **uso imediato**: ela vence. Assine de novo na hora de ler.
 
 ## Baixar a mídia recebida {#baixar}
 
-Ao receber um `message.received` com `data.message.content.media.url` (veja
+Ao receber um `message.received` com `data.message.content.attachments[].url` (veja
 [Receber eventos](receber-eventos.md)), há dois caminhos:
 
 - **Servidor para servidor**: faça o `GET` da própria URL enviando `X-API-Key`. É o caminho mais

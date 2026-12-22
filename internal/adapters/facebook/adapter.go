@@ -25,34 +25,12 @@ type Adapter struct {
 // NewAdapter creates a new Facebook Messenger adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeFacebook,
-		Name:        "Facebook Messenger",
-		Description: "Facebook Messenger via Meta Graph API",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeAudio,
-				plugin.ContentTypeDocument,
-				plugin.ContentTypeLocation,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        true,
-			SupportsTemplates:       true,
-			SupportsInteractive:     true,
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: true,
-			SupportsReactions:       false,
-			SupportsReplies:         false,
-			SupportsForwarding:      false,
-			MaxMessageLength:        2000,
-			MaxMediaSize:            25 * 1024 * 1024, // 25MB
-			MaxAttachments:          1,
-			SupportedMediaTypes:     []string{"image/jpeg", "image/png", "image/gif", "video/mp4", "audio/mpeg", "application/pdf"},
-		},
+		Type:         plugin.ChannelTypeFacebook,
+		Name:         "Facebook Messenger",
+		Description:  "Facebook Messenger via Meta Graph API",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeFacebook)),
 	}
 
 	return &Adapter{

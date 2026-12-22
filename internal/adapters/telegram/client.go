@@ -216,6 +216,12 @@ func (c *Client) SendAudio(chatID int64, fileURL string, caption string, replyTo
 	return c.api.Send(audio)
 }
 
+// SendMediaGroup envia um álbum (2-10 itens) e devolve as mensagens criadas.
+func (c *Client) SendMediaGroup(chatID int64, media []interface{}) ([]tgbotapi.Message, error) {
+	cfg := tgbotapi.NewMediaGroup(chatID, media)
+	return c.api.SendMediaGroup(cfg)
+}
+
 // SendChatAction sends a chat action (typing indicator, etc.)
 func (c *Client) SendChatAction(chatID int64, action string) error {
 	chatAction := tgbotapi.NewChatAction(chatID, action)

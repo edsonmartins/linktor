@@ -297,9 +297,11 @@ type MessagesResource struct {
 // resolve (or create) the identity, contact and conversation. Requires the
 // messages:send scope. The call returns as soon as the message is queued.
 func (r *MessagesResource) SendDirect(ctx context.Context, input *types.DirectSendInput) (*types.DirectSendResult, error) {
-	var result types.DirectSendResult
-	err := r.client.post(ctx, "/messages/send", input, &result)
-	return &result, err
+	var env struct {
+		Data types.DirectSendResult `json:"data"`
+	}
+	err := r.client.post(ctx, "/messages/send", input, &env)
+	return &env.Data, err
 }
 
 // SendDirectText is SendDirect for a plain text message.
@@ -340,14 +342,16 @@ func (r *ConversationsResource) Update(ctx context.Context, id string, input *ty
 
 // SendMessage sends a message
 func (r *ConversationsResource) SendMessage(ctx context.Context, conversationID string, input *types.SendMessageInput) (*types.Message, error) {
-	var result types.Message
-	err := r.client.post(ctx, "/conversations/"+conversationID+"/messages", input, &result)
-	return &result, err
+	var env struct {
+		Data types.Message `json:"data"`
+	}
+	err := r.client.post(ctx, "/conversations/"+conversationID+"/messages", input, &env)
+	return &env.Data, err
 }
 
 // SendText sends a text message
 func (r *ConversationsResource) SendText(ctx context.Context, conversationID, text string) (*types.Message, error) {
-	return r.SendMessage(ctx, conversationID, &types.SendMessageInput{Text: text})
+	return r.SendMessage(ctx, conversationID, &types.SendMessageInput{Content: text, ContentType: "text"})
 }
 
 // Resolve resolves a conversation

@@ -24,39 +24,12 @@ type Adapter struct {
 // NewAdapter creates a new RCS adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeRCS,
-		Name:        "RCS Business Messaging",
-		Description: "Rich Communication Services integration",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeDocument,
-				plugin.ContentTypeLocation,
-				plugin.ContentTypeInteractive,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        true,
-			SupportsTemplates:       false,
-			SupportsInteractive:     true, // Rich cards, carousels
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: true,
-			SupportsReactions:       false,
-			SupportsReplies:         true,
-			SupportsForwarding:      false,
-			MaxMessageLength:        3072,
-			MaxMediaSize:            10 * 1024 * 1024, // 10MB
-			MaxAttachments:          1,
-			SupportedMediaTypes: []string{
-				"image/jpeg", "image/png", "image/gif",
-				"video/mp4", "video/3gpp",
-				"audio/mp3", "audio/aac",
-				"application/pdf",
-			},
-		},
+		Type:         plugin.ChannelTypeRCS,
+		Name:         "RCS Business Messaging",
+		Description:  "Rich Communication Services integration",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeRCS)),
 	}
 
 	return &Adapter{

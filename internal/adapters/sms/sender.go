@@ -54,6 +54,9 @@ func (s *smsSender) Send(ctx context.Context, msg *outbound.Message) (*outbound.
 
 	res, err := s.client.SendMessage(msg.To, body, mediaURLs)
 	if err != nil {
+		if isPermanentTwilioError(err) {
+			return nil, outbound.Permanent(err)
+		}
 		return nil, err
 	}
 	if res == nil || !res.Success {
@@ -78,6 +81,14 @@ func smsBody(content outbound.Content) (string, []string) {
 			return c.Caption, []string{c.URL}
 		}
 		return c.Caption, nil
+	case outbound.MediaGroup:
+		urls := make([]string, 0, len(c.Items))
+		for _, item := range c.Items {
+			if item.URL != "" {
+				urls = append(urls, item.URL)
+			}
+		}
+		return c.Caption, urls
 	default:
 		return "", nil
 	}

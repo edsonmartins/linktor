@@ -31,7 +31,7 @@ func TestNewAdapter(t *testing.T) {
 	assert.False(t, caps.SupportsReactions)
 	assert.False(t, caps.SupportsForwarding)
 	assert.Equal(t, 10, caps.MaxAttachments)
-	assert.Equal(t, int64(25*1024*1024), caps.MaxMediaSize)
+	assert.Equal(t, int64(18*1024*1024), caps.MaxMediaSize)
 	assert.Equal(t, 0, caps.MaxMessageLength)
 	assert.Contains(t, caps.SupportedMediaTypes, "application/pdf")
 	assert.Contains(t, caps.SupportedMediaTypes, "image/jpeg")

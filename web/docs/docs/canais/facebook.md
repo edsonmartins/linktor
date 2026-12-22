@@ -765,8 +765,7 @@ Com `webhook_url` e `credentials.webhook_secret` definidos no canal, cada mensag
 
 - `senderName` é buscado no perfil na primeira mensagem do contato. Em modo de desenvolvimento a Meta
   só expõe o perfil de quem tem papel no app; nesse caso o contato nasce sem nome.
-- Mídia chega em `content.media.url`, apontando para o endereço da Meta. Só o **primeiro** anexo de
-  cada mensagem é considerado.
+- Mídia chega em `content.attachments[]`, com a URL de cada anexo apontando para o endereço da Meta; todos os anexos são entregues na ordem recebida.
 - Um clique em botão (**Começar**, menu persistente, botão de um modelo criado fora do Linktor) chega
   como `message.received` de texto, com o `payload` do botão em `content.text`. Esse evento vem sem
   `externalId`.

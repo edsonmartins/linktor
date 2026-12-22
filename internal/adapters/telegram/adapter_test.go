@@ -30,7 +30,7 @@ func TestNewAdapter(t *testing.T) {
 	require.NotNil(t, caps)
 
 	assert.Equal(t, 4096, caps.MaxMessageLength)
-	assert.Equal(t, int64(50*1024*1024), caps.MaxMediaSize)
+	assert.Equal(t, int64(20*1024*1024), caps.MaxMediaSize)
 	assert.Equal(t, 1, caps.MaxAttachments)
 	assert.True(t, caps.SupportsMedia)
 	assert.True(t, caps.SupportsLocation)

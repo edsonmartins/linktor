@@ -172,7 +172,7 @@ Campos de `data`:
 | `message.direction` | `inbound` quando o contato escreveu; `outbound` quando foi o seu próprio lado (ver nota abaixo) |
 | `message.contentType` | `text`, `image`, `video`, `audio`, `document`, `location`, `contact`, `template`, `interactive`, `sticker`, `poll`, `reaction` ou `call` |
 | `message.content.text` | Texto da mensagem (ou legenda/descrição, conforme o canal). Omitido quando vazio |
-| `message.content.media` | Presente quando há anexo — **somente o primeiro** anexo da mensagem |
+| `message.content.attachments` | Lista ordenada de anexos (`position`), cada um com `url`, `type`, `mimeType`, `filename`, `size`. Omitido quando não há anexos |
 | `message.senderId` | Endereço de quem escreveu no canal (telefone, e-mail, id do provedor) |
 | `message.senderType` | `contact`, `user`, `bot` ou `system` |
 | `message.metadata.senderName` | Nome do remetente informado pelo provedor, quando existe |
@@ -191,7 +191,7 @@ Business App em coexistência), o que o operador digita no aparelho chega por es
 cliente, confira `senderType == "contact"`.
 :::
 
-**Mensagem com mídia** — `content.media` descreve o anexo por URL:
+**Mensagem com mídia** — `content.attachments[]` traz os anexos por URL:
 
 ```json
 {
@@ -201,18 +201,25 @@ cliente, confira `senderType == "contact"`.
     "contentType": "image",
     "content": {
       "text": "Segue o comprovante",
-      "media": {
-        "url": "https://linktor.suaempresa.com/api/v1/media/inbound/whatsapp_official/CHANNEL_ID/7f3b2a.jpg",
-        "mimeType": "image/jpeg",
-        "filename": "comprovante.jpg",
-        "size": 184213
-      }
+      "attachments": [
+        {
+          "url": "https://linktor.suaempresa.com/api/v1/media/inbound/whatsapp_official/CHANNEL_ID/7f3b2a.jpg",
+          "type": "image",
+          "mimeType": "image/jpeg",
+          "filename": "comprovante.jpg",
+          "size": 184213
+        }
+      ]
     },
     "senderId": "+5511999999999",
     "senderType": "contact"
   }
 }
 ```
+
+> **Migração:** o campo único `content.media` foi removido; consumidores devem
+> ler `content.attachments[]` na ordem recebida (veja
+> [a nota de migração](https://github.com/LeonardoDiasRR/linktor/blob/main/docs/migrations/2026-12-17-webhook-content-attachments.md)).
 
 A URL é a referência durável da mídia e não carrega assinatura. Para baixar o arquivo, veja
 [Mídia](midia.md).

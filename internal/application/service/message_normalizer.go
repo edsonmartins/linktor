@@ -108,6 +108,7 @@ func (n *MessageNormalizer) ToOutbound(msg *entity.Message, channelType, channel
 	attachments := make([]nats.AttachmentData, 0, len(msg.Attachments))
 	for _, att := range msg.Attachments {
 		attachments = append(attachments, nats.AttachmentData{
+			ID:           att.ID,
 			Type:         att.Type,
 			URL:          att.URL,
 			Filename:     att.Filename,
@@ -185,17 +186,19 @@ func (n *MessageNormalizer) normalizeAttachments(attachments []nats.AttachmentDa
 	}
 
 	result := make([]*entity.MessageAttachment, 0, len(attachments))
-	for _, att := range attachments {
+	for i, att := range attachments {
 		attachment := &entity.MessageAttachment{
-			ID:           uuid.New().String(),
-			Type:         att.Type,
-			Filename:     att.Filename,
-			MimeType:     att.MimeType,
-			SizeBytes:    att.SizeBytes,
-			URL:          att.URL,
-			ThumbnailURL: att.ThumbnailURL,
-			Metadata:     att.Metadata,
-			CreatedAt:    time.Now(),
+			ID:             uuid.New().String(),
+			Type:           att.Type,
+			Filename:       att.Filename,
+			MimeType:       att.MimeType,
+			SizeBytes:      att.SizeBytes,
+			URL:            att.URL,
+			ThumbnailURL:   att.ThumbnailURL,
+			Metadata:       att.Metadata,
+			Position:       i,
+			DeliveryStatus: "pending",
+			CreatedAt:      time.Now(),
 		}
 
 		if attachment.Metadata == nil {

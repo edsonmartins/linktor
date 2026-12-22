@@ -102,6 +102,9 @@ func (s *telegramSender) dispatch(chatID int64, content outbound.Content) (strin
 	case outbound.Media:
 		return s.sendMedia(chatID, c)
 
+	case outbound.MediaGroup:
+		return s.sendMediaGroup(chatID, c)
+
 	case outbound.Interactive:
 		return s.sendInteractive(chatID, c)
 
@@ -157,4 +160,56 @@ func (s *telegramSender) sendMedia(chatID int64, m outbound.Media) (string, erro
 	default:
 		return "", outbound.Permanentf("unsupported media type %q", m.Type)
 	}
+}
+
+// sendMediaGroup delivers a 2-10 item album in a single sendMediaGroup call.
+// Caption rides only on the first item, per Telegram's album semantics. A
+// single item falls back to a regular send so the caption is preserved.
+func (s *telegramSender) sendMediaGroup(chatID int64, group outbound.MediaGroup) (string, error) {
+	if len(group.Items) == 0 || len(group.Items) > 10 {
+		return "", outbound.Permanentf("telegram media group requires 1-10 items")
+	}
+	if len(group.Items) == 1 {
+		item := group.Items[0]
+		item.Caption = group.Caption
+		return s.sendMedia(chatID, item)
+	}
+	media := make([]interface{}, 0, len(group.Items))
+	for i, item := range group.Items {
+		if item.URL == "" {
+			return "", outbound.Permanentf("telegram media requires a URL")
+		}
+		caption := ""
+		if i == 0 {
+			caption = group.Caption
+		}
+		switch item.Type {
+		case outbound.MediaImage:
+			m := tgbotapi.NewInputMediaPhoto(tgbotapi.FileURL(item.URL))
+			m.Caption = caption
+			media = append(media, m)
+		case outbound.MediaVideo:
+			m := tgbotapi.NewInputMediaVideo(tgbotapi.FileURL(item.URL))
+			m.Caption = caption
+			media = append(media, m)
+		case outbound.MediaAudio:
+			m := tgbotapi.NewInputMediaAudio(tgbotapi.FileURL(item.URL))
+			m.Caption = caption
+			media = append(media, m)
+		case outbound.MediaDocument:
+			m := tgbotapi.NewInputMediaDocument(tgbotapi.FileURL(item.URL))
+			m.Caption = caption
+			media = append(media, m)
+		default:
+			return "", outbound.Permanentf("unsupported media type %q", item.Type)
+		}
+	}
+	msgs, err := s.client.SendMediaGroup(chatID, media)
+	if err != nil {
+		return "", err
+	}
+	if len(msgs) == 0 {
+		return "", outbound.Permanentf("telegram returned no message for media group")
+	}
+	return strconv.Itoa(msgs[0].MessageID), nil
 }

@@ -51,6 +51,14 @@ func (s *mattermostSender) Send(ctx context.Context, msg *outbound.Message) (*ou
 		}
 	}
 
+	if group, ok := msg.Content.(outbound.MediaGroup); ok && len(group.Items) > 0 {
+		if postID, err := s.sendMediaGroup(ctx, channelID, group); err == nil {
+			return &outbound.Receipt{ProviderMessageID: postID}, nil
+		} else {
+			logger.Warn("mattermost: native media group upload failed, falling back to links: " + err.Error())
+		}
+	}
+
 	text, err := renderText(msg.Content)
 	if err != nil {
 		return nil, err
@@ -75,6 +83,27 @@ func (s *mattermostSender) sendMedia(ctx context.Context, channelID string, medi
 		return "", err
 	}
 	return s.client.CreatePostWithFiles(ctx, channelID, media.Caption, []string{fileID})
+}
+
+// sendMediaGroup uploads each item of the group as a native file attachment and
+// creates a single post carrying all file ids, returning the post id.
+func (s *mattermostSender) sendMediaGroup(ctx context.Context, channelID string, group outbound.MediaGroup) (string, error) {
+	fileIDs := make([]string, 0, len(group.Items))
+	for _, item := range group.Items {
+		if item.URL == "" {
+			return "", outbound.Permanentf("mattermost: media requires a URL")
+		}
+		data, filename, err := outbound.FetchMedia(ctx, item.URL, item.Filename)
+		if err != nil {
+			return "", err
+		}
+		fileID, err := s.client.UploadFile(ctx, channelID, filename, data)
+		if err != nil {
+			return "", err
+		}
+		fileIDs = append(fileIDs, fileID)
+	}
+	return s.client.CreatePostWithFiles(ctx, channelID, group.Caption, fileIDs)
 }
 
 // renderText flattens typed content to a Mattermost message. Media is sent as a
@@ -105,6 +134,22 @@ func renderText(content outbound.Content) (string, error) {
 			return c.Caption + "\n" + c.URL, nil
 		}
 		return c.URL, nil
+
+	case outbound.MediaGroup:
+		lines := make([]string, 0, len(c.Items)+1)
+		if c.Caption != "" {
+			lines = append(lines, c.Caption)
+		}
+		for _, item := range c.Items {
+			if item.URL == "" {
+				return "", outbound.Permanentf("mattermost: media requires a URL")
+			}
+			lines = append(lines, item.URL)
+		}
+		if len(lines) == 0 {
+			return "", outbound.Permanentf("mattermost: empty media group")
+		}
+		return strings.Join(lines, "\n"), nil
 
 	default:
 		return "", outbound.Permanentf("mattermost: unsupported content kind %q", content.Kind())

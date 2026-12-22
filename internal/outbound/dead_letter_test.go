@@ -6,7 +6,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
+	"github.com/msgfy/linktor/pkg/testutil"
 )
 
 type deadLetterPublisher struct {
@@ -66,5 +69,52 @@ func TestHandleDeadLetter_PublishErrorIsRetried(t *testing.T) {
 
 	if err := w.HandleDeadLetter(context.Background(), deadLetterOf(t, "outbound-whatsapp")); err == nil {
 		t.Fatal("expected the publish error so the observer retries")
+	}
+}
+
+func deadLetterOfCampaignRecipient(t *testing.T, recipientID string) *nats.DLQMessage {
+	t.Helper()
+	data, err := json.Marshal(&nats.OutboundMessage{
+		ID:          "msg-1",
+		ChannelType: "whatsapp",
+		ContentType: "text",
+		Metadata:    map[string]string{"campaign_recipient_id": recipientID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &nats.DLQMessage{Consumer: "outbound-whatsapp", Data: data}
+}
+
+type deadLetterCampaignRepo struct {
+	repository.CampaignRepository
+	err error
+}
+
+func (r *deadLetterCampaignRepo) UpdateRecipientStatus(_ context.Context, _ string, _ entity.RecipientStatus, _, _ string) error {
+	return r.err
+}
+
+func TestHandleDeadLetter_CampaignRecipientUpdateErrorIsRetried(t *testing.T) {
+	boom := errors.New("db down")
+	w := &Worker{campaignRepo: &deadLetterCampaignRepo{err: boom}}
+
+	err := w.HandleDeadLetter(context.Background(), deadLetterOfCampaignRecipient(t, "rcpt-1"))
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected the recipient update error so the observer retries, got %v", err)
+	}
+}
+
+func TestHandleDeadLetter_CampaignRecipientMarkedFailed(t *testing.T) {
+	repo := testutil.NewMockCampaignRepository()
+	repo.Recipients["rcpt-1"] = &entity.CampaignRecipient{ID: "rcpt-1", CampaignID: "camp-1"}
+	w := &Worker{campaignRepo: repo}
+
+	if err := w.HandleDeadLetter(context.Background(), deadLetterOfCampaignRecipient(t, "rcpt-1")); err != nil {
+		t.Fatal(err)
+	}
+	rcpt := repo.Recipients["rcpt-1"]
+	if rcpt.Status != entity.RecipientFailed || rcpt.ErrorReason == "" {
+		t.Fatalf("expected recipient marked failed with reason, got %+v", rcpt)
 	}
 }

@@ -49,30 +49,71 @@ type ButtonContent struct {
 	Phone   string `json:"phone,omitempty"`
 }
 
-// MessageContent structure
-type MessageContent struct {
-	Text     string           `json:"text,omitempty"`
-	Media    *MediaContent    `json:"media,omitempty"`
-	Location *LocationContent `json:"location,omitempty"`
-	Buttons  []ButtonContent  `json:"buttons,omitempty"`
+// AttachmentContent is one ordered attachment in message content
+// (webhook linktor-channel-v1 content.attachments[]).
+type AttachmentContent struct {
+	URL      string `json:"url"`
+	Type     string `json:"type,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	Size     int64  `json:"size,omitempty"`
 }
 
-// Message model
+// AttachmentInput is one already-uploaded attachment accepted by the REST send
+// routes under attachments[].
+type AttachmentInput struct {
+	URL       string `json:"url"`
+	Type      string `json:"type,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	MimeType  string `json:"mime_type,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+}
+
+// MessageAttachment is one attachment in the REST message response
+// (entity.MessageAttachment JSON), including persisted order and delivery state.
+type MessageAttachment struct {
+	ID                 string            `json:"id"`
+	MessageID          string            `json:"message_id"`
+	Type               string            `json:"type"`
+	Filename           string            `json:"filename,omitempty"`
+	MimeType           string            `json:"mime_type,omitempty"`
+	SizeBytes          int64             `json:"size_bytes,omitempty"`
+	URL                string            `json:"url"`
+	ThumbnailURL       string            `json:"thumbnail_url,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	Position           int               `json:"position"`
+	DeliveryStatus     string            `json:"delivery_status,omitempty"`
+	DeliveryExternalID string            `json:"delivery_external_id,omitempty"`
+	DeliveryError      string            `json:"delivery_error,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+}
+
+// MessageContent is the content block of linktor-channel-v1 message events.
+type MessageContent struct {
+	Text        string              `json:"text,omitempty"`
+	Attachments []AttachmentContent `json:"attachments,omitempty"`
+	Location    *LocationContent    `json:"location,omitempty"`
+	Buttons     []ButtonContent     `json:"buttons,omitempty"`
+}
+
+// Message is a message returned by the REST API: content is a string and
+// attachments live at the root of the message.
 type Message struct {
-	ID             string                 `json:"id"`
-	ConversationID string                 `json:"conversationId"`
-	Direction      MessageDirection       `json:"direction"`
-	ContentType    ContentType            `json:"contentType"`
-	Content        MessageContent         `json:"content"`
-	Status         MessageStatus          `json:"status"`
-	ExternalID     string                 `json:"externalId,omitempty"`
-	SenderID       string                 `json:"senderId,omitempty"`
-	SenderType     SenderType             `json:"senderType"`
-	DeliveredAt    *time.Time             `json:"deliveredAt,omitempty"`
-	ReadAt         *time.Time             `json:"readAt,omitempty"`
-	FailedReason   string                 `json:"failedReason,omitempty"`
-	Metadata       map[string]interface{} `json:"metadata,omitempty"`
-	Timestamps
+	ID             string              `json:"id"`
+	ConversationID string              `json:"conversation_id"`
+	SenderType     SenderType          `json:"sender_type"`
+	SenderID       string              `json:"sender_id,omitempty"`
+	ContentType    ContentType         `json:"content_type"`
+	Content        string              `json:"content,omitempty"`
+	Metadata       map[string]string   `json:"metadata,omitempty"`
+	Status         MessageStatus       `json:"status"`
+	ExternalID     string              `json:"external_id,omitempty"`
+	ErrorMessage   string              `json:"error_message,omitempty"`
+	Attachments    []MessageAttachment `json:"attachments,omitempty"`
+	SentAt         *time.Time          `json:"sent_at,omitempty"`
+	DeliveredAt    *time.Time          `json:"delivered_at,omitempty"`
+	ReadAt         *time.Time          `json:"read_at,omitempty"`
+	CreatedAt      time.Time           `json:"created_at"`
 }
 
 // Conversation model
@@ -107,13 +148,12 @@ type ListConversationsParams struct {
 	SortOrder   string             `json:"sortOrder,omitempty"`
 }
 
-// SendMessageInput for sending messages
+// SendMessageInput is the body of POST /conversations/{id}/messages.
 type SendMessageInput struct {
-	Text     string                 `json:"text,omitempty"`
-	Media    *MediaContent          `json:"media,omitempty"`
-	Location *LocationContent       `json:"location,omitempty"`
-	Buttons  []ButtonContent        `json:"buttons,omitempty"`
-	Metadata map[string]interface{} `json:"metadata,omitempty"`
+	Content     string                 `json:"content,omitempty"`
+	ContentType string                 `json:"content_type,omitempty"`
+	Attachments []AttachmentInput      `json:"attachments,omitempty"`
+	Metadata    map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // UpdateConversationInput for updating conversations

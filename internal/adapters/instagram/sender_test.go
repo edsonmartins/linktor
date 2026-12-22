@@ -91,3 +91,31 @@ func TestSendMediaEnviaLegendaAntesDoAnexo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, corpos, 1, "sem legenda, um envio só")
 }
+
+func TestSendMediaGroupSendsAttachmentsArrayInOrder(t *testing.T) {
+	var corpos []map[string]any
+	srv := servidorQueGrava(t, &corpos)
+	defer srv.Close()
+	s := &igSender{client: newTestClient(t, srv.URL)}
+
+	rec, err := s.Send(context.Background(), &outbound.Message{
+		To: "IGSID",
+		Content: outbound.MediaGroup{Caption: "álbum", Items: []outbound.Media{
+			{Type: outbound.MediaImage, URL: "https://cdn/1.jpg"},
+			{Type: outbound.MediaImage, URL: "https://cdn/2.jpg"},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, corpos, 2)
+
+	assert.Equal(t, "álbum", corpos[0]["message"].(map[string]any)["text"])
+	atts, ok := corpos[1]["message"].(map[string]any)["attachments"].([]any)
+	require.True(t, ok)
+	require.Len(t, atts, 2)
+	first := atts[0].(map[string]any)
+	second := atts[1].(map[string]any)
+	assert.Equal(t, "image", first["type"])
+	assert.Equal(t, "https://cdn/1.jpg", first["payload"].(map[string]any)["url"])
+	assert.Equal(t, "https://cdn/2.jpg", second["payload"].(map[string]any)["url"])
+	assert.Equal(t, "mid.2", rec.ProviderMessageID)
+}

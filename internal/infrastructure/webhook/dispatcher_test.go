@@ -784,3 +784,83 @@ func TestDispatcherInboundWithoutSenderTypeKeepsOldBehaviour(t *testing.T) {
 			data.Message.SenderType, data.Message.Direction)
 	}
 }
+
+func TestDispatcherInboundCarriesAllAttachmentsInOrderWithoutMedia(t *testing.T) {
+	pub := &recordingPublisher{}
+	d := NewDispatcher(pub, &fakeChannels{channel: newTestChannel()})
+
+	event := &nats.Event{
+		Type:     nats.EventMessageReceived,
+		TenantID: "tenant-1",
+		Payload: map[string]interface{}{
+			"channel_id":      "ch-1",
+			"message_id":      "m-att",
+			"conversation_id": "c-1",
+			"contact_id":      "ct-1",
+			"content_type":    "image",
+			"content":         "veja",
+			"attachments": []interface{}{
+				map[string]interface{}{"url": "https://cdn/1.jpg", "type": "image", "mime_type": "image/jpeg", "filename": "1.jpg", "size_bytes": float64(100)},
+				map[string]interface{}{"url": "https://cdn/2.pdf", "type": "document", "mime_type": "application/pdf", "filename": "2.pdf", "size_bytes": float64(200)},
+			},
+		},
+	}
+
+	if err := d.handle(context.Background(), event); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if len(pub.deliveries) != 1 {
+		t.Fatalf("expected 1 delivery, got %d", len(pub.deliveries))
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(pub.deliveries[0].Body, &decoded); err != nil {
+		t.Fatalf("unmarshal body: %v", err)
+	}
+	content := decoded["data"].(map[string]interface{})["message"].(map[string]interface{})["content"].(map[string]interface{})
+	if _, ok := content["media"]; ok {
+		t.Fatal("content.media must not be present")
+	}
+	atts, ok := content["attachments"].([]interface{})
+	if !ok || len(atts) != 2 {
+		t.Fatalf("attachments = %#v", content["attachments"])
+	}
+	first := atts[0].(map[string]interface{})
+	second := atts[1].(map[string]interface{})
+	if first["url"] != "https://cdn/1.jpg" || first["type"] != "image" || first["mimeType"] != "image/jpeg" || first["size"] != float64(100) {
+		t.Fatalf("first attachment = %#v", first)
+	}
+	if second["url"] != "https://cdn/2.pdf" || second["type"] != "document" || second["mimeType"] != "application/pdf" {
+		t.Fatalf("second attachment = %#v", second)
+	}
+}
+
+func TestDispatcherInboundWithoutAttachmentsOmitsAttachments(t *testing.T) {
+	pub := &recordingPublisher{}
+	d := NewDispatcher(pub, &fakeChannels{channel: newTestChannel()})
+	event := &nats.Event{
+		Type:     nats.EventMessageReceived,
+		TenantID: "tenant-1",
+		Payload: map[string]interface{}{
+			"channel_id": "ch-1", "message_id": "m-text", "conversation_id": "c-1",
+			"contact_id": "ct-1", "content_type": "text", "content": "oi",
+		},
+	}
+	if err := d.handle(context.Background(), event); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if len(pub.deliveries) != 1 {
+		t.Fatalf("expected 1 delivery, got %d", len(pub.deliveries))
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(pub.deliveries[0].Body, &decoded); err != nil {
+		t.Fatalf("unmarshal body: %v", err)
+	}
+	content := decoded["data"].(map[string]interface{})["message"].(map[string]interface{})["content"].(map[string]interface{})
+	if _, ok := content["attachments"]; ok {
+		t.Fatalf("attachments must be omitted without attachments: %#v", content)
+	}
+	if _, ok := content["media"]; ok {
+		t.Fatalf("media must not be present: %#v", content)
+	}
+}

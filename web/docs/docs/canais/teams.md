@@ -845,7 +845,7 @@ Com **URL do Consumidor** e **Segredo de Assinatura** preenchidos, cada mensagem
 | `data.message.metadata.senderName` | Nome de quem escreveu (`from.name` da Activity) |
 | `data.message.metadata.externalId` | Id da Activity |
 | `data.message.contentType` | `text`, ou `image` / `video` / `audio` / `document` quando há anexo com URL |
-| `data.message.content.media` | Presente quando há anexo: `url`, `mimeType`, `filename`. Só o primeiro anexo é enviado no evento |
+| `data.message.content.attachments[]` | Presente quando há anexos: lista ordenada com `url`, `type`, `mimeType`, `filename` |
 
 A entrega é assinada com `X-Linktor-Signature` e `X-Linktor-Timestamp`; como validar está em
 [Receber eventos](../api/receber-eventos.md). **Sem segredo de assinatura o Linktor não entrega

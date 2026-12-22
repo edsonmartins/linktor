@@ -394,10 +394,11 @@ func (r *MessageRepository) attachAttachments(ctx context.Context, messages []*e
 
 	query := `
 		SELECT id, message_id, type, filename, mime_type, size_bytes,
-		       url, thumbnail_url, metadata, created_at
+		       url, thumbnail_url, metadata, created_at,
+		       position, delivery_status, delivery_external_id, delivery_error
 		FROM message_attachments
 		WHERE message_id = ANY($1)
-		ORDER BY created_at
+		ORDER BY message_id, position, created_at, id
 	`
 
 	rows, err := r.db.Pool.Query(ctx, query, ids)
@@ -409,15 +410,20 @@ func (r *MessageRepository) attachAttachments(ctx context.Context, messages []*e
 	for rows.Next() {
 		var a entity.MessageAttachment
 		var metadata []byte
-		var filename, mimeType, thumbnailURL *string
+		var sizeBytes *int64
+		var filename, mimeType, thumbnailURL, deliveryExternalID, deliveryError *string
 
 		if err := rows.Scan(
 			&a.ID, &a.MessageID, &a.Type, &filename, &mimeType,
-			&a.SizeBytes, &a.URL, &thumbnailURL, &metadata, &a.CreatedAt,
+			&sizeBytes, &a.URL, &thumbnailURL, &metadata, &a.CreatedAt,
+			&a.Position, &a.DeliveryStatus, &deliveryExternalID, &deliveryError,
 		); err != nil {
 			return errors.Wrap(err, errors.ErrCodeInternal, "failed to scan attachment")
 		}
 
+		if sizeBytes != nil {
+			a.SizeBytes = *sizeBytes
+		}
 		if filename != nil {
 			a.Filename = *filename
 		}
@@ -426,6 +432,12 @@ func (r *MessageRepository) attachAttachments(ctx context.Context, messages []*e
 		}
 		if thumbnailURL != nil {
 			a.ThumbnailURL = *thumbnailURL
+		}
+		if deliveryExternalID != nil {
+			a.DeliveryExternalID = *deliveryExternalID
+		}
+		if deliveryError != nil {
+			a.DeliveryError = *deliveryError
 		}
 		if err := json.Unmarshal(metadata, &a.Metadata); err != nil {
 			a.Metadata = make(map[string]string)
@@ -666,12 +678,17 @@ func (r *MessageRepository) CreateAttachment(ctx context.Context, attachment *en
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to marshal metadata")
 	}
+	status := attachment.DeliveryStatus
+	if status == "" {
+		status = "pending"
+	}
 
 	query := `
 		INSERT INTO message_attachments (
 			id, message_id, type, filename, mime_type, size_bytes,
-			url, thumbnail_url, metadata, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			url, thumbnail_url, metadata, created_at,
+			position, delivery_status, delivery_external_id, delivery_error
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 	`
 
 	_, err = r.db.Pool.Exec(ctx, query,
@@ -685,6 +702,10 @@ func (r *MessageRepository) CreateAttachment(ctx context.Context, attachment *en
 		nullString(attachment.ThumbnailURL),
 		metadata,
 		attachment.CreatedAt,
+		attachment.Position,
+		status,
+		nullString(attachment.DeliveryExternalID),
+		nullString(attachment.DeliveryError),
 	)
 
 	if err != nil {
@@ -694,14 +715,15 @@ func (r *MessageRepository) CreateAttachment(ctx context.Context, attachment *en
 	return nil
 }
 
-// FindAttachmentsByMessage finds attachments for a message
+// FindAttachmentsByMessage finds attachments for a message in persisted order.
 func (r *MessageRepository) FindAttachmentsByMessage(ctx context.Context, messageID string) ([]*entity.MessageAttachment, error) {
 	query := `
 		SELECT id, message_id, type, filename, mime_type, size_bytes,
-		       url, thumbnail_url, metadata, created_at
+		       url, thumbnail_url, metadata, created_at,
+		       position, delivery_status, delivery_external_id, delivery_error
 		FROM message_attachments
 		WHERE message_id = $1
-		ORDER BY created_at
+		ORDER BY position, created_at, id
 	`
 
 	rows, err := r.db.Pool.Query(ctx, query, messageID)
@@ -714,16 +736,21 @@ func (r *MessageRepository) FindAttachmentsByMessage(ctx context.Context, messag
 	for rows.Next() {
 		var a entity.MessageAttachment
 		var metadata []byte
-		var filename, mimeType, thumbnailURL *string
+		var sizeBytes *int64
+		var filename, mimeType, thumbnailURL, deliveryExternalID, deliveryError *string
 
 		err := rows.Scan(
 			&a.ID, &a.MessageID, &a.Type, &filename, &mimeType,
-			&a.SizeBytes, &a.URL, &thumbnailURL, &metadata, &a.CreatedAt,
+			&sizeBytes, &a.URL, &thumbnailURL, &metadata, &a.CreatedAt,
+			&a.Position, &a.DeliveryStatus, &deliveryExternalID, &deliveryError,
 		)
 		if err != nil {
 			return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to scan attachment")
 		}
 
+		if sizeBytes != nil {
+			a.SizeBytes = *sizeBytes
+		}
 		if filename != nil {
 			a.Filename = *filename
 		}
@@ -732,6 +759,12 @@ func (r *MessageRepository) FindAttachmentsByMessage(ctx context.Context, messag
 		}
 		if thumbnailURL != nil {
 			a.ThumbnailURL = *thumbnailURL
+		}
+		if deliveryExternalID != nil {
+			a.DeliveryExternalID = *deliveryExternalID
+		}
+		if deliveryError != nil {
+			a.DeliveryError = *deliveryError
 		}
 
 		if err := json.Unmarshal(metadata, &a.Metadata); err != nil {

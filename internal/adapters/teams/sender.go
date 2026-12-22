@@ -87,6 +87,22 @@ func buildOutboundActivity(content outbound.Content) (*Activity, error) {
 			Name:        c.Filename,
 		}}
 
+	case outbound.MediaGroup:
+		if len(c.Items) == 0 {
+			return nil, outbound.Permanentf("teams: empty media group")
+		}
+		activity.Text = c.Caption
+		for _, item := range c.Items {
+			if item.URL == "" {
+				return nil, outbound.Permanentf("teams: media requires a URL")
+			}
+			activity.Attachments = append(activity.Attachments, Attachment{
+				ContentType: mediaContentType(item.Type),
+				ContentURL:  item.URL,
+				Name:        item.Filename,
+			})
+		}
+
 	default:
 		return nil, outbound.Permanentf("teams: unsupported content kind %q", content.Kind())
 	}

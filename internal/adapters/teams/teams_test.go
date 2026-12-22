@@ -89,3 +89,37 @@ func TestConfigFromCreds(t *testing.T) {
 		t.Errorf("unexpected config: %+v", cfg)
 	}
 }
+
+func TestBuildOutboundActivityMediaGroup(t *testing.T) {
+	a, err := buildOutboundActivity(outbound.MediaGroup{
+		Caption: "álbum",
+		Items: []outbound.Media{
+			{Type: outbound.MediaImage, URL: "https://cdn/1.jpg", Filename: "1.jpg"},
+			{Type: outbound.MediaVideo, URL: "https://cdn/2.mp4", Filename: "2.mp4"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if a.Text != "álbum" {
+		t.Fatalf("text = %q, want álbum", a.Text)
+	}
+	if len(a.Attachments) != 2 {
+		t.Fatalf("attachments = %+v", a.Attachments)
+	}
+	if a.Attachments[0].ContentURL != "https://cdn/1.jpg" || a.Attachments[1].ContentURL != "https://cdn/2.mp4" {
+		t.Fatalf("attachment order wrong: %+v", a.Attachments)
+	}
+}
+
+func TestBuildOutboundActivityMediaGroupPermanent(t *testing.T) {
+	if _, err := buildOutboundActivity(outbound.MediaGroup{Caption: "álbum"}); !outbound.IsPermanent(err) {
+		t.Errorf("expected permanent error for empty group, got %v", err)
+	}
+	if _, err := buildOutboundActivity(outbound.MediaGroup{
+		Caption: "álbum",
+		Items:   []outbound.Media{{Type: outbound.MediaImage}},
+	}); !outbound.IsPermanent(err) {
+		t.Errorf("expected permanent error for item without URL, got %v", err)
+	}
+}

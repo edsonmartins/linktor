@@ -70,7 +70,7 @@ func TestNewAdapter(t *testing.T) {
 		assert.True(t, caps.SupportsReplies)
 		assert.False(t, caps.SupportsTypingIndicator)
 		assert.Equal(t, 4096, caps.MaxMessageLength)
-		assert.Equal(t, int64(16*1024*1024), caps.MaxMediaSize)
+		assert.Equal(t, int64(64*1024*1024), caps.MaxMediaSize)
 		assert.Equal(t, 1, caps.MaxAttachments)
 	})
 

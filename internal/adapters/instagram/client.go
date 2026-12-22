@@ -95,6 +95,19 @@ func (c *Client) SendAttachmentAs(ctx context.Context, recipientID, attachmentTy
 	return c.api.SendInstagramMessage(ctx, c.config.InstagramID, msg)
 }
 
+// SendAttachmentsAs envia vários anexos na mesma mensagem do Instagram DM.
+func (c *Client) SendAttachmentsAs(ctx context.Context, recipientID string, attachments []meta.MessageAttachment, messagingType, tag string) (*meta.SendMessageResponse, error) {
+	msg := &meta.OutboundMessage{
+		Recipient:     meta.MessageRecipient{ID: recipientID},
+		MessagingType: defaultMessagingType(messagingType),
+		Tag:           tag,
+		Message: meta.MessageContent{
+			Attachments: attachments,
+		},
+	}
+	return c.api.SendInstagramMessage(ctx, c.config.InstagramID, msg)
+}
+
 // SendImage sends an image attachment
 func (c *Client) SendImage(ctx context.Context, recipientID, imageURL string) (*meta.SendMessageResponse, error) {
 	return c.SendAttachment(ctx, recipientID, "image", imageURL)

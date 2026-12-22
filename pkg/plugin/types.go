@@ -103,6 +103,19 @@ type MediaUpload struct {
 	ExpireAt time.Time `json:"expire_at,omitempty"`
 }
 
+// MediaRule define os limites de um tipo de mídia no canal.
+type MediaRule struct {
+	Type         ContentType // image | video | audio | document | sticker
+	MimeTypes    []string    // MIME aceitos (comparação case-insensitive sem parâmetros); vazio = qualquer MIME do Type
+	MaxSizeBytes int64       // tamanho máximo por arquivo (0 = sem limite por arquivo)
+}
+
+// MediaGroupRule define um agrupamento nativo: tipos que podem dividir a mesma entrega.
+type MediaGroupRule struct {
+	Types    []ContentType
+	MaxItems int
+}
+
 // ChannelCapabilities describes what a channel adapter can do
 type ChannelCapabilities struct {
 	// Supported content types
@@ -120,12 +133,17 @@ type ChannelCapabilities struct {
 	SupportsForwarding      bool `json:"supports_forwarding"`
 
 	// Limits
-	MaxMessageLength int   `json:"max_message_length"`
-	MaxMediaSize     int64 `json:"max_media_size"`
-	MaxAttachments   int   `json:"max_attachments"`
+	MaxMessageLength  int   `json:"max_message_length"`
+	MaxMediaSize      int64 `json:"max_media_size"`
+	MaxAttachments    int   `json:"max_attachments"`
+	MaxTotalMediaSize int64 `json:"max_total_media_size,omitempty"`
 
 	// Supported media types
 	SupportedMediaTypes []string `json:"supported_media_types"`
+
+	// Per-type limits and native grouping rules (multi-attachments contract).
+	MediaRules      []MediaRule      `json:"media_rules,omitempty"`
+	MediaGroupRules []MediaGroupRule `json:"media_group_rules,omitempty"`
 }
 
 // ChannelInfo provides information about a channel adapter

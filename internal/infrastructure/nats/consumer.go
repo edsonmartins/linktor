@@ -48,6 +48,7 @@ type ConsumerConfig struct {
 	MaxDeliver    int
 	AckWait       time.Duration
 	MaxAckPending int
+	outbound      bool
 }
 
 // SubscribeInbound subscribes to inbound messages for a specific channel type
@@ -99,6 +100,7 @@ func (c *Consumer) SubscribeOutbound(ctx context.Context, channelType string, ha
 		MaxDeliver:    5,
 		AckWait:       60 * time.Second,
 		MaxAckPending: 50,
+		outbound:      true,
 	}
 
 	return c.subscribe(ctx, cfg, func(msg jetstream.Msg) error {
@@ -195,6 +197,12 @@ func (c *Consumer) subscribe(ctx context.Context, cfg ConsumerConfig, handler fu
 
 	c.consumers = append(c.consumers, consumer)
 
+	batchSize := outboundFetchSize(cfg)
+	var interval time.Duration
+	if cfg.outbound {
+		interval = keepAliveInterval(cfg.AckWait)
+	}
+
 	// Start consuming in a goroutine
 	go func() {
 		for {
@@ -202,7 +210,7 @@ func (c *Consumer) subscribe(ctx context.Context, cfg ConsumerConfig, handler fu
 			case <-ctx.Done():
 				return
 			default:
-				msgs, err := consumer.Fetch(10, jetstream.FetchMaxWait(5*time.Second))
+				msgs, err := consumer.Fetch(batchSize, jetstream.FetchMaxWait(5*time.Second))
 				if err != nil {
 					if err == context.Canceled || err == context.DeadlineExceeded {
 						continue
@@ -212,7 +220,7 @@ func (c *Consumer) subscribe(ctx context.Context, cfg ConsumerConfig, handler fu
 				}
 
 				for msg := range msgs.Messages() {
-					if err := handler(msg); err != nil {
+					if err := runWithInProgress(msg, interval, func() error { return handler(msg) }); err != nil {
 						if deliveryExhausted(msg, cfg.MaxDeliver) {
 							// Final attempt failed: dead-letter instead of looping
 							// or silently dropping on the work-queue stream.
@@ -229,6 +237,54 @@ func (c *Consumer) subscribe(ctx context.Context, cfg ConsumerConfig, handler fu
 	}()
 
 	return nil
+}
+
+// outboundFetchSize avoids leasing messages that cannot start yet.
+func outboundFetchSize(cfg ConsumerConfig) int {
+	if cfg.outbound {
+		return 1
+	}
+	return 10
+}
+
+// keepAliveInterval returns how often to signal InProgress while a handler is
+// running (AckWait/3), or 0 to disable. It only extends the ack window; backoff
+// and retry policy are unchanged.
+func keepAliveInterval(ackWait time.Duration) time.Duration {
+	if ackWait <= 0 {
+		return 0
+	}
+	interval := ackWait / 3
+	if interval <= 0 {
+		interval = ackWait
+	}
+	return interval
+}
+
+func runWithInProgress(msg jetstream.Msg, interval time.Duration, fn func() error) error {
+	if interval <= 0 {
+		return fn()
+	}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				_ = msg.InProgress()
+			}
+		}
+	}()
+	defer func() {
+		close(done)
+		<-stopped
+	}()
+	return fn()
 }
 
 // deliveryExhausted reports whether this is the last allowed delivery attempt.

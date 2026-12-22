@@ -168,9 +168,10 @@ type MessageRecipient struct {
 
 // MessageContent holds the message content
 type MessageContent struct {
-	Text         string             `json:"text,omitempty"`
-	Attachment   *MessageAttachment `json:"attachment,omitempty"`
-	QuickReplies []QuickReply       `json:"quick_replies,omitempty"`
+	Text         string              `json:"text,omitempty"`
+	Attachment   *MessageAttachment  `json:"attachment,omitempty"`
+	Attachments  []MessageAttachment `json:"attachments,omitempty"`
+	QuickReplies []QuickReply        `json:"quick_replies,omitempty"`
 }
 
 // MessageAttachment for sending media

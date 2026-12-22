@@ -852,12 +852,15 @@ Cada e-mail recebido gera um `message.received` no `webhook_url` do canal (assin
       "contentType": "text",
       "content": {
         "text": "Boa tarde, segue o comprovante em anexo.",
-        "media": {
-          "url": "https://linktor.suaempresa.com/media/comprovante.pdf",
-          "mimeType": "application/pdf",
-          "filename": "comprovante.pdf",
-          "size": 48211
-        }
+        "attachments": [
+          {
+            "url": "https://linktor.suaempresa.com/media/comprovante.pdf",
+            "type": "document",
+            "mimeType": "application/pdf",
+            "filename": "comprovante.pdf",
+            "size": 48211
+          }
+        ]
       },
       "senderId": "cliente@exemplo.com",
       "senderType": "contact",
@@ -875,7 +878,7 @@ Cada e-mail recebido gera um `message.received` no `webhook_url` do canal (assin
 ```
 
 - `senderId` é o endereço do remetente; `metadata.externalId` é o `Message-ID` do e-mail.
-- O evento traz **apenas o primeiro anexo** em `content.media`. A forma da URL depende do
+- O evento traz todos os anexos em `content.attachments[]`, na ordem persistida. A forma da URL depende do
   armazenamento do servidor.
 - O **assunto não vai no evento**: ele fica gravado nos metadados da mensagem dentro do Linktor,
   mas `metadata` do evento só leva `senderName` e `externalId`.

@@ -885,7 +885,7 @@ Direto é entregue ao seu sistema como `message.received`:
 | `data.message.metadata.externalId` | Id da mensagem no Direto |
 | `data.message.contentType` | `text`, ou `image` / `video` / `audio` / `document` conforme o MIME do anexo |
 | `data.message.content.text` | Texto da mensagem, ou a legenda quando há anexo |
-| `data.message.content.media` | Presente quando há anexo: `url`, `mimeType`, `filename`, `size` |
+| `data.message.content.attachments[]` | Lista ordenada de anexos: `url`, `type`, `mimeType`, `filename`, `size` |
 
 O Direto não informa o nome do cliente; o contato é criado pelo telefone. Se já existir um contato
 com esse telefone (vindo de outro canal), a conversa do Direto é ligada a ele.
