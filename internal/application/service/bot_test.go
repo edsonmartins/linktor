@@ -399,6 +399,28 @@ func TestBotCreate_Success(t *testing.T) {
 	}
 }
 
+func TestBotCreate_DefaultMaxTokens(t *testing.T) {
+	botRepo := NewMockBotRepository()
+	factory := envCredFactory()
+	factory.Register(&mockAIProvider{name: entity.AIProviderOpenAI, available: true})
+
+	svc := newTestBotService(botRepo, nil, factory)
+
+	bot, err := svc.Create(context.Background(), &CreateBotInput{
+		TenantID: "tenant-1",
+		Name:     "Default Tokens Bot",
+		Type:     entity.BotTypeAI,
+		Provider: entity.AIProviderOpenAI,
+		Model:    "gpt-4",
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if bot.Config.MaxTokens != 64000 {
+		t.Errorf("expected default max tokens 64000, got %d", bot.Config.MaxTokens)
+	}
+}
+
 func TestBotCreate_RequiredProviderWithoutCredentialBlocked(t *testing.T) {
 	botRepo := NewMockBotRepository()
 	factory := NewAIProviderFactory() // no credential: env, store and override all absent

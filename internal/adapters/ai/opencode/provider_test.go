@@ -269,7 +269,7 @@ func TestOpencodeProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
 				var got chatRequestBody
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
 				assert.Equal(t, tt.wantModel, got.Model)
-				assert.Equal(t, 1024, got.MaxTokens)
+				assert.Equal(t, 64000, got.MaxTokens)
 				assert.Equal(t, 0.7, got.Temperature)
 				require.Len(t, got.Messages, 2)
 				assert.Equal(t, "system", got.Messages[0].Role)
@@ -296,6 +296,37 @@ func TestOpencodeProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
 			assert.Equal(t, 12, resp.PromptTokens)
 			assert.Equal(t, 8, resp.CompTokens)
 			assert.Equal(t, "stop", resp.FinishReason)
+		})
+	}
+}
+
+func TestOpencodeProvider_Complete_KeepsExplicitMaxTokens(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(baseURL string) *Provider
+	}{
+		{name: "Go", build: goProvider},
+		{name: "Zen", build: zenProvider},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captured := make(chan chatRequestBody, 1)
+			srv := newOpencodeServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+				var got chatRequestBody
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+				captured <- got
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(chatCompletionJSON("pong"))
+			})
+
+			p := tt.build(srv.URL)
+			_, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages:  []service.Message{{Role: "user", Content: "Hi"}},
+				MaxTokens: 512,
+			})
+			require.NoError(t, err)
+
+			assert.Equal(t, 512, (<-captured).MaxTokens)
 		})
 	}
 }

@@ -188,6 +188,50 @@ func TestProvider_Complete(t *testing.T) {
 	assert.Greater(t, resp.LatencyMs, int64(-1))
 }
 
+func TestProvider_Complete_MaxTokensDefaultAndOverride(t *testing.T) {
+	cases := []struct {
+		name      string
+		maxTokens int
+		want      int
+	}{
+		{name: "zero uses shared default", maxTokens: 0, want: 64000},
+		{name: "positive override preserved", maxTokens: 512, want: 512},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			captured := make(chan ChatRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/tags" {
+					_ = json.NewEncoder(w).Encode(TagsResponse{Models: []ModelInfo{}})
+					return
+				}
+				var req ChatRequest
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				captured <- req
+				_ = json.NewEncoder(w).Encode(ChatResponse{
+					Model:   req.Model,
+					Message: ChatMessage{Role: "assistant", Content: "ok"},
+					Done:    true,
+				})
+			}))
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{BaseURL: server.URL})
+			_, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages:  []service.Message{{Role: "user", Content: "Hi"}},
+				MaxTokens: tc.maxTokens,
+			})
+			require.NoError(t, err)
+
+			got := <-captured
+			require.NotNil(t, got.Options)
+			assert.Equal(t, tc.want, got.Options.NumPredict)
+		})
+	}
+}
+
 func TestProvider_Complete_WithSystemPrompt(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

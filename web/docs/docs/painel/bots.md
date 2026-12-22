@@ -62,7 +62,7 @@ Clique em **Configurar** no cartão. A tela tem cinco abas; as alterações só 
 | Campo | Significado |
 |---|---|
 | **Temperatura** | De 0 a 1. Valores baixos deixam as respostas mais previsíveis; altos, mais variadas. Padrão 0,7 |
-| **Máx. Tokens** | Tamanho máximo de cada resposta. Padrão 1024 |
+| **Máx. Tokens** | Tamanho máximo de cada resposta. Padrão 64000 |
 | **Limite de Confiança** | De 0 a 1. Abaixo desse valor a resposta é considerada de baixa confiança. Padrão 0,7 |
 
 ### Prompts

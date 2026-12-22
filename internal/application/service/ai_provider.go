@@ -43,7 +43,7 @@ type Message struct {
 type CompletionRequest struct {
 	Messages     []Message      `json:"messages"`
 	Model        string         `json:"model"`
-	MaxTokens    int            `json:"max_tokens"`
+	MaxTokens    int            `json:"max_tokens"` // zero = use entity.DefaultMaxOutputTokens
 	Temperature  float64        `json:"temperature"`
 	SystemPrompt string         `json:"system_prompt,omitempty"`
 	Tools        []*entity.Tool `json:"tools,omitempty"`       // Available tools for the AI
