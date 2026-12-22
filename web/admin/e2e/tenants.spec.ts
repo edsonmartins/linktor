@@ -20,7 +20,7 @@ test.describe('Tenants management', () => {
     const backend = await mockTenantsBackend(page, { tenants })
 
     await page.goto('/tenants')
-    await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: 'Organizations' })).toBeVisible({ timeout: 15000 })
     await expect(page.getByRole('cell', { name: 'Tenant 01' })).toBeVisible()
     await expect(page.getByRole('columnheader', { name: 'Name' })).toBeVisible()
 
@@ -75,11 +75,11 @@ test.describe('Tenants management', () => {
     const backend = await mockTenantsBackend(page, { tenants: [] })
     backend.listError = { status: 500, message: 'boom' }
     await page.goto('/tenants')
-    await expect(page.getByText('Could not load tenants.')).toBeVisible({ timeout: 15000 })
+    await expect(page.getByText('Could not load organizations.')).toBeVisible({ timeout: 15000 })
 
     backend.listError = null
     await page.getByRole('button', { name: 'Retry' }).click()
-    await expect(page.getByText('No tenants found')).toBeVisible()
+    await expect(page.getByText('No organizations found')).toBeVisible()
 
     backend.listError = { status: 403, message: 'Forbidden' }
     await page.getByRole('button', { name: 'Refresh' }).click()
@@ -93,8 +93,8 @@ test.describe('Tenants management', () => {
     await page.goto('/tenants')
     await expect(page.getByRole('cell', { name: 'Existing' })).toBeVisible({ timeout: 15000 })
 
-    await page.getByRole('button', { name: 'New tenant' }).click()
-    const dialog = page.getByRole('dialog', { name: 'New tenant' })
+    await page.getByRole('button', { name: 'New organization' }).click()
+    const dialog = page.getByRole('dialog', { name: 'New organization' })
     await expect(dialog).toBeVisible()
     await dialog.locator('#tenant-name').fill('Empresa Nova')
     await dialog.locator('#tenant-slug').fill('taken')
@@ -139,7 +139,7 @@ test.describe('Tenants management', () => {
     await expect(row).toBeVisible({ timeout: 15000 })
     await row.getByRole('button', { name: 'Edit' }).click()
 
-    const dialog = page.getByRole('dialog', { name: 'Edit tenant' })
+    const dialog = page.getByRole('dialog', { name: 'Edit organization' })
     await expect(dialog.locator('#tenant-slug')).toHaveValue('acme')
     await expect(dialog.locator('#tenant-slug')).toBeDisabled()
     await dialog.locator('#tenant-name').fill('Acme Renamed')
@@ -172,7 +172,7 @@ test.describe('Tenants management', () => {
     await expect(row).toBeVisible({ timeout: 15000 })
     await row.getByRole('button', { name: 'Edit' }).click()
 
-    const dialog = page.getByRole('dialog', { name: 'Edit tenant' })
+    const dialog = page.getByRole('dialog', { name: 'Edit organization' })
     await dialog.locator('#tenant-name').fill('Acme 2')
     await dialog.getByRole('button', { name: 'Save' }).click()
     await expect(dialog).toBeHidden()
@@ -191,7 +191,7 @@ test.describe('Tenants management', () => {
 
     await row.getByRole('button', { name: 'Deactivate' }).click()
     const offDialog = page.getByRole('alertdialog')
-    await expect(offDialog.getByText('Deactivate tenant', { exact: true })).toBeVisible()
+    await expect(offDialog.getByText('Deactivate organization', { exact: true })).toBeVisible()
     await offDialog.getByRole('button', { name: 'Deactivate' }).click()
     await expect(offDialog).toBeHidden()
     await expect(row.getByText('Suspended', { exact: true })).toBeVisible()
@@ -201,7 +201,7 @@ test.describe('Tenants management', () => {
 
     await row.getByRole('button', { name: 'Reactivate' }).click()
     const onDialog = page.getByRole('alertdialog')
-    await expect(onDialog.getByText('Reactivate tenant', { exact: true })).toBeVisible()
+    await expect(onDialog.getByText('Reactivate organization', { exact: true })).toBeVisible()
     await onDialog.getByRole('button', { name: 'Reactivate' }).click()
     await expect(onDialog).toBeHidden()
     await expect(row.getByText('Active', { exact: true })).toBeVisible()
