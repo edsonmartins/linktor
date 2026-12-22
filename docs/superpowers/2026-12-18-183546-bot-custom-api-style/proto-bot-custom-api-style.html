@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Protótipo — Padrão da API (Chat Completions | Responses) para provedor Custom</title>
+<style>
+  :root{
+    --bg:#060606; --backdrop:rgba(0,0,0,.55);
+    --panel:#151515; --panel-border:#232323;
+    --input:#0b0b0b; --border:#2a2a2a;
+    --text:#e8e8e8; --muted:#9a9a9a;
+    --lime:#a3e635; --lime-dark:#14200a;
+    --err:#f87171; --ok:#a3e635;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:ui-monospace,"JetBrains Mono","Cascadia Code","Fira Code",Consolas,monospace;
+    font-size:13px;line-height:1.45;padding:28px}
+  .spec-note{max-width:960px;margin:0 auto 24px;border:1px dashed #3a3a3a;border-radius:10px;
+    padding:10px 14px;color:var(--muted)}
+  .spec-note b{color:var(--text)}
+  .spec-note ul{margin:8px 0 0;padding-left:18px}
+  .spec-note li{margin:3px 0}
+  .section-title{max-width:960px;margin:36px auto 12px;color:var(--muted);font-size:12px;
+    letter-spacing:.08em;text-transform:uppercase}
+  /* ---------- backdrop / modal ---------- */
+  .backdrop{max-width:960px;margin:0 auto;background:var(--backdrop);border-radius:16px;
+    padding:44px 20px;display:flex;justify-content:center}
+  .modal{background:var(--panel);border:1px solid var(--panel-border);border-radius:12px;
+    width:600px;max-width:100%;padding:26px 26px 22px}
+  .modal-head{display:flex;justify-content:space-between;align-items:flex-start}
+  .modal-head h1{font-size:19px;margin:0;font-weight:700}
+  .x{background:none;border:none;color:var(--muted);font:inherit;font-size:16px;cursor:pointer;padding:2px 6px}
+  .sub{color:var(--muted);margin:6px 0 22px}
+  /* ---------- fields ---------- */
+  .field{margin-bottom:18px}
+  .field label.lbl{display:flex;align-items:center;gap:8px;font-weight:700;margin-bottom:8px}
+  .control{width:100%;background:var(--input);border:1px solid var(--border);border-radius:8px;
+    color:var(--text);padding:10px 12px;font:inherit;outline:none}
+  .control:focus{border-color:var(--lime)}
+  .control::placeholder{color:#6d6d6d}
+  .select-wrap{position:relative}
+  .select-wrap select{appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer}
+  .select-wrap::after{content:"⌄";position:absolute;right:12px;top:50%;transform:translateY(-58%);
+    color:var(--muted);pointer-events:none;font-size:14px}
+  .help{color:var(--muted);margin-top:7px}
+  .help code{color:var(--text)}
+  /* ---------- segmented (padrão da API) ---------- */
+  .segmented{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--input);
+    border:1px solid var(--border);border-radius:8px;padding:6px}
+  .seg{background:transparent;border:1px solid transparent;border-radius:6px;color:var(--muted);
+    font:inherit;font-weight:700;padding:8px 10px;cursor:pointer;text-align:center}
+  .seg:hover{color:var(--text)}
+  .seg[aria-checked="true"]{background:var(--lime-dark);border-color:var(--lime);color:var(--lime)}
+  /* ---------- token row ---------- */
+  .token-row{display:flex;gap:10px}
+  .token-row .control{flex:1;min-width:0}
+  .status-row{display:flex;align-items:center;gap:12px;margin-top:9px;color:var(--muted);flex-wrap:wrap}
+  .status-dot{width:7px;height:7px;border-radius:50%;background:var(--lime);flex:none}
+  .link-btn{background:none;border:none;color:var(--muted);font:inherit;cursor:pointer;
+    text-decoration:underline;padding:0}
+  .link-btn:hover{color:var(--text)}
+  /* ---------- combobox ---------- */
+  .combo{position:relative}
+  .combo-input{display:flex;align-items:center;gap:8px}
+  .combo-input .control{flex:1;cursor:pointer}
+  .combo-clear{background:none;border:none;color:var(--muted);font:inherit;cursor:pointer;
+    padding:0 2px;font-size:14px}
+  .combo-list{position:absolute;left:0;right:0;top:calc(100% + 6px);background:var(--panel);
+    border:1px solid var(--border);border-radius:8px;max-height:190px;overflow:auto;
+    display:none;z-index:20;padding:4px}
+  .combo.open .combo-list{display:block}
+  .combo-item{padding:8px 10px;border-radius:6px;cursor:pointer;color:var(--text)}
+  .combo-item:hover,.combo-item.active{background:#242424}
+  .combo-empty{padding:8px 10px;color:var(--muted)}
+  .combo-chev{position:absolute;right:12px;top:50%;transform:translateY(-58%);color:var(--muted);
+    pointer-events:none;font-size:14px}
+  /* ---------- switch ---------- */
+  .switch-row{display:flex;align-items:center;justify-content:space-between;border:1px solid var(--border);
+    border-radius:8px;padding:10px 12px}
+  .switch{position:relative;width:36px;height:20px;border-radius:999px;background:#2a2a2a;
+    border:none;cursor:pointer;flex:none;transition:background .15s}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+    background:var(--muted);transition:transform .15s,background .15s}
+  .switch[aria-checked="true"]{background:var(--lime-dark)}
+  .switch[aria-checked="true"]::after{transform:translateX(16px);background:var(--lime)}
+  /* ---------- buttons ---------- */
+  .btn{border:none;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}
+  .btn-lime{background:var(--lime);color:var(--lime-dark)}
+  .btn-lime[disabled]{opacity:.45;cursor:not-allowed}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
+  .btn-sm{padding:10px 16px}
+  .footer{display:flex;justify-content:flex-end;gap:10px;margin-top:22px;align-items:center}
+  .changes-dot{color:var(--lime);margin-right:auto;display:none}
+  /* ---------- settings page panel ---------- */
+  .page{max-width:960px;margin:0 auto;background:var(--panel);border:1px solid var(--panel-border);
+    border-radius:12px;padding:26px}
+  .page-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px;
+    padding-bottom:16px;border-bottom:1px solid var(--panel-border)}
+  .page-head h2{margin:0;font-size:17px}
+  .page-head .muted{color:var(--muted)}
+  .tabs{display:flex;gap:6px;border-bottom:1px solid var(--panel-border);margin-bottom:18px}
+  .tab{padding:8px 14px;color:var(--muted);border:none;background:none;font:inherit;cursor:pointer;
+    border-bottom:2px solid transparent}
+  .tab.active{color:var(--text);border-bottom-color:var(--lime)}
+  .card{border:1px solid var(--panel-border);border-radius:10px;padding:18px}
+  .card h3{margin:0 0 4px;font-size:14px}
+  .card .card-sub{color:var(--muted);margin:0 0 16px}
+  /* ---------- toast ---------- */
+  #toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:99}
+  .toast{background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--lime);
+    border-radius:8px;padding:10px 14px;min-width:260px;max-width:380px;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+  .toast.error{border-left-color:var(--err)}
+  .toast .t-title{font-weight:700}
+  .toast .t-desc{color:var(--muted)}
+</style>
+</head>
+<body>
+
+<div class="spec-note">
+  <b>Protótipo para aprovação</b> — campo novo <b>“Padrão da API”</b> exibido somente quando o provedor é
+  <b>Custom</b>, <b>logo abaixo do campo Provedor de IA</b>, com as duas opções na mesma linha:
+  <b>Chat Completions</b> (<code>POST {url}/chat/completions</code>) ou <b>Responses</b> (<code>POST {url}/responses</code>).
+  <ul>
+    <li><b>Novo bot (criação):</b> padrão pré-selecionado = <b>Responses</b>.</li>
+    <li><b>Bot existente sem padrão salvo:</b> permanece em <b>Chat Completions</b> (compatibilidade — comportamento atual). Confirmar.</li>
+    <li><b>[Validar]:</b> testa contra o endpoint do padrão escolhido (a URL/token já limpavam a lista de modelos; trocar o padrão também limpa).</li>
+    <li><b>Simulação:</b> URL vazia → erro; token começando com <code>invalid</code> → rejeição; caso contrário → sucesso com modelos.</li>
+    <li>Escopo: somente provedor <b>Custom</b>. Demais provedores não veem o campo.</li>
+  </ul>
+</div>
+
+<div class="section-title">Tela 1 — Modal “Criar Novo Bot”</div>
+<div class="backdrop">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Criar Novo Bot">
+    <div class="modal-head">
+      <h1>Criar Novo Bot</h1>
+      <button class="x" aria-label="Fechar">✕</button>
+    </div>
+    <p class="sub">Configure um novo bot de IA para suas conversas</p>
+
+    <div class="field">
+      <label class="lbl" for="c-provider">Provedor de IA</label>
+      <div class="select-wrap">
+        <select id="c-provider" class="control">
+          <option>OpenAI</option>
+          <option>Anthropic</option>
+          <option>Ollama</option>
+          <option selected>Custom</option>
+          <option>OpenRouter</option>
+          <option>Opencode Go</option>
+          <option>Opencode Zen</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field" id="c-style-field">
+      <label class="lbl" for="c-style-chat">Padrão da API</label>
+      <div class="segmented" role="radiogroup" aria-label="Padrão da API">
+        <button type="button" class="seg" id="c-style-chat" role="radio" aria-checked="false" data-style="chat">Chat Completions</button>
+        <button type="button" class="seg" id="c-style-responses" role="radio" aria-checked="true" data-style="responses">Responses</button>
+      </div>
+      <div class="help" id="c-style-help">Chamadas para <code>POST {url}/responses</code></div>
+    </div>
+
+    <div class="field" id="c-url-field">
+      <label class="lbl" for="c-url">URL do endpoint (Custom)</label>
+      <input id="c-url" class="control" type="url" placeholder="https://api.exemplo.com/v1" value="https://api.exemplo.com/v1">
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="c-token">Token do provedor</label>
+      <div class="token-row">
+        <input id="c-token" class="control" type="password" placeholder="digite para definir/atualizar">
+        <button class="btn btn-lime btn-sm" id="c-validate">Validar</button>
+      </div>
+      <div class="status-row" id="c-status"></div>
+    </div>
+
+    <div class="field">
+      <label class="lbl" id="c-model-label">Modelo</label>
+      <div class="combo" id="c-combo">
+        <div class="combo-input">
+          <input id="c-model" class="control" type="text" role="combobox" aria-expanded="false"
+                 aria-controls="c-model-list" aria-autocomplete="list"
+                 placeholder="Valide o token para listar os modelos" readonly>
+          <button class="combo-clear" id="c-model-clear" aria-label="Limpar modelo" style="display:none">✕</button>
+        </div>
+        <span class="combo-chev">⌄</span>
+        <div class="combo-list" id="c-model-list" role="listbox"></div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <button class="btn btn-ghost">Cancelar</button>
+      <button class="btn btn-lime" id="c-create" disabled>Criar Bot</button>
+    </div>
+  </div>
+</div>
+
+<div class="section-title">Tela 2 — Página “Configuração do Bot” (edição)</div>
+<div class="page">
+  <div class="page-head">
+    <h2>Configuração do Bot</h2>
+    <span class="muted">bot: <b>meu-bot-custom</b> (custom, salvo sem padrão de API)</span>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active">Geral</button>
+    <button class="tab">Prompts</button>
+    <button class="tab">Canais</button>
+    <button class="tab">Base de Conhecimento</button>
+    <button class="tab">Escalonamento</button>
+  </div>
+
+  <div class="card">
+    <h3>Configurações de Modelo</h3>
+    <p class="card-sub">Configure o modelo e as credenciais deste bot</p>
+
+    <div class="field">
+      <label class="lbl" for="e-provider">Provedor de IA</label>
+      <div class="select-wrap">
+        <select id="e-provider" class="control">
+          <option>OpenAI</option>
+          <option>Anthropic</option>
+          <option>Ollama</option>
+          <option selected>Custom</option>
+          <option>OpenRouter</option>
+          <option>Opencode Go</option>
+          <option>Opencode Zen</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field" id="e-style-field">
+      <label class="lbl" for="e-style-chat">Padrão da API</label>
+      <div class="segmented" role="radiogroup" aria-label="Padrão da API">
+        <button type="button" class="seg" id="e-style-chat" role="radio" aria-checked="true" data-style="chat">Chat Completions</button>
+        <button type="button" class="seg" id="e-style-responses" role="radio" aria-checked="false" data-style="responses">Responses</button>
+      </div>
+      <div class="help" id="e-style-help">Bot salvo sem padrão: mantém <code>Chat Completions</code> (compatibilidade).</div>
+    </div>
+
+    <div class="field" id="e-url-field">
+      <label class="lbl" for="e-url">URL do endpoint (Custom)</label>
+      <input id="e-url" class="control" type="url" placeholder="https://api.exemplo.com/v1" value="https://api.exemplo.com/v1">
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="e-token">Token do provedor</label>
+      <div class="token-row">
+        <input id="e-token" class="control" type="password" placeholder="configurado — deixe em branco para manter">
+        <button class="btn btn-lime btn-sm" id="e-validate">Validar</button>
+      </div>
+      <div class="status-row">
+        <span class="status-dot"></span><span>Token próprio salvo</span>
+        <button class="link-btn">Remover token do bot</button>
+      </div>
+    </div>
+
+    <div class="field" id="e-tokenless-field">
+      <div class="switch-row">
+        <label class="lbl" for="e-tokenless" style="margin:0">Executar sem token (tokenless)</label>
+        <button class="switch" id="e-tokenless" role="switch" aria-checked="false" aria-label="Executar sem token"></button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="lbl">Modelo</label>
+      <div class="combo" id="e-combo">
+        <div class="combo-input">
+          <input id="e-model" class="control" type="text" role="combobox" aria-expanded="false"
+                 aria-controls="e-model-list" aria-autocomplete="list"
+                 placeholder="Valide o token para listar os modelos" readonly>
+          <button class="combo-clear" id="e-model-clear" aria-label="Limpar modelo" style="display:none">✕</button>
+        </div>
+        <span class="combo-chev">⌄</span>
+        <div class="combo-list" id="e-model-list" role="listbox"></div>
+      </div>
+      <div class="help">Modelo salvo permanece selecionável mesmo se a listagem falhar</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span class="changes-dot" id="e-changes">● alterações não salvas</span>
+    <button class="btn btn-ghost">Cancelar</button>
+    <button class="btn btn-ghost">Testar bot</button>
+    <button class="btn btn-lime" id="e-save" disabled>Salvar</button>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+(function(){
+  "use strict";
+
+  // ----- toast -----
+  function toast(title, desc, isError){
+    var box = document.getElementById("toasts");
+    var el = document.createElement("div");
+    el.className = "toast" + (isError ? " error" : "");
+    el.innerHTML = '<div class="t-title"></div><div class="t-desc"></div>';
+    el.querySelector(".t-title").textContent = title;
+    el.querySelector(".t-desc").textContent = desc || "";
+    box.appendChild(el);
+    setTimeout(function(){ el.remove(); }, 3200);
+  }
+
+  // ----- segmented control (padrão da API) -----
+  function setupSegmented(rootId, onChange){
+    var segs = Array.prototype.slice.call(document.querySelectorAll("#" + rootId + " .seg"));
+    var current = segs.find(function(s){ return s.getAttribute("aria-checked") === "true"; });
+    segs.forEach(function(seg){
+      seg.addEventListener("click", function(){
+        if(seg === current) return;
+        segs.forEach(function(s){ s.setAttribute("aria-checked", "false"); });
+        seg.setAttribute("aria-checked", "true");
+        current = seg;
+        onChange(seg.dataset.style);
+      });
+    });
+    return {
+      get: function(){ return current ? current.dataset.style : null; },
+      set: function(style){
+        segs.forEach(function(s){
+          var on = s.dataset.style === style;
+          s.setAttribute("aria-checked", on ? "true" : "false");
+          if(on) current = s;
+        });
+      }
+    };
+  }
+
+  function endpointOf(style){ return style === "responses" ? "/responses" : "/chat/completions"; }
+
+  function styleHelp(helpId, style, legacyNote){
+    var el = document.getElementById(helpId);
+    if(style === "responses"){
+      el.innerHTML = "Chamadas para <code>POST {url}/responses</code>";
+    } else {
+      el.innerHTML = legacyNote
+        ? "Bot salvo sem padrão: mantém <code>Chat Completions</code> (compatibilidade)."
+        : "Chamadas para <code>POST {url}/chat/completions</code>";
+    }
+  }
+
+  // ----- model combobox (simplificado) -----
+  function setupCombo(rootId, inputId, listId, clearId){
+    var root = document.getElementById(rootId),
+        input = document.getElementById(inputId),
+        list = document.getElementById(listId),
+        clear = document.getElementById(clearId),
+        selected = "", models = [];
+
+    function render(filter){
+      var f = (filter || "").toLowerCase();
+      var items = models.filter(function(m){ return m.toLowerCase().indexOf(f) !== -1; });
+      list.innerHTML = "";
+      if(!items.length){
+        var empty = document.createElement("div");
+        empty.className = "combo-empty";
+        empty.textContent = "Nenhum modelo encontrado";
+        list.appendChild(empty);
+        return;
+      }
+      items.forEach(function(m){
+        var el = document.createElement("div");
+        el.className = "combo-item";
+        el.setAttribute("role","option");
+        el.textContent = m;
+        el.addEventListener("mousedown", function(e){ e.preventDefault(); pick(m); });
+        list.appendChild(el);
+      });
+    }
+    function pick(m){ selected = m; input.value = m; close(); clear.style.display = "block";
+      root.dispatchEvent(new CustomEvent("modelchange",{bubbles:true})); }
+    function open(){ root.classList.add("open"); input.setAttribute("aria-expanded","true"); render(""); }
+    function close(){ root.classList.remove("open"); input.setAttribute("aria-expanded","false"); }
+
+    input.addEventListener("click", function(){
+      if(!models.length) return;
+      root.classList.contains("open") ? close() : open();
+    });
+    document.addEventListener("click", function(e){ if(!root.contains(e.target)) close(); });
+    clear.addEventListener("click", function(){
+      selected = ""; input.value = ""; clear.style.display = "none"; close();
+      root.dispatchEvent(new CustomEvent("modelchange",{bubbles:true}));
+    });
+    return {
+      setModels: function(list2){ models = list2 || []; },
+      reset: function(){ models = []; selected = ""; input.value = ""; clear.style.display = "none"; close(); },
+      getSelected: function(){ return selected; }
+    };
+  }
+
+  var PROVIDER_MODELS = {
+    "OpenAI": ["gpt-4o","gpt-4o-mini","gpt-3.5-turbo"],
+    "Anthropic": ["claude-3-5-sonnet-20241022","claude-3-5-haiku-20241022"],
+    "Ollama": ["llama3.1:8b","mistral:7b"],
+    "OpenRouter": ["openai/gpt-4o-mini","anthropic/claude-3.5-sonnet"],
+    "Opencode Go": ["deepseek-v4.1-flash"],
+    "Opencode Zen": ["deepseek-v4.1-flash-free"]
+  };
+  var CUSTOM_MODELS = ["meu-modelo-rapido","meu-modelo-grande"];
+
+  // ---------- Tela 1: modal de criação ----------
+  var cProvider = document.getElementById("c-provider");
+  var cStyleField = document.getElementById("c-style-field");
+  var cUrlField = document.getElementById("c-url-field");
+  var cUrl = document.getElementById("c-url");
+  var cToken = document.getElementById("c-token");
+  var cStatus = document.getElementById("c-status");
+  var cCreate = document.getElementById("c-create");
+
+  var cCombo = setupCombo("c-combo","c-model","c-model-list","c-model-clear");
+  var cStyle = setupSegmented("c-style-field", function(style){
+    // trocar o padrão limpa a descoberta de modelos (mesma reação de URL/token)
+    cCombo.reset();
+    styleHelp("c-style-help", style, false);
+    toast("Padrão da API alterado", "Lista de modelos limpa — valide novamente.", false);
+  });
+
+  function cIsCustom(){ return cProvider.value === "Custom"; }
+
+  function cApplyVisibility(){
+    var custom = cIsCustom();
+    cStyleField.style.display = custom ? "block" : "none";
+    cUrlField.style.display = custom ? "block" : "none";
+    if(custom) styleHelp("c-style-help", cStyle.get(), false);
+  }
+
+  cProvider.addEventListener("change", function(){
+    // trocar de provedor limpa token e descoberta (comportamento atual)
+    cToken.value = "";
+    cCombo.reset();
+    cStatus.innerHTML = "";
+    if(cIsCustom()) cStyle.set("responses"); // padrão para novo bot
+    cApplyVisibility();
+  });
+
+  cUrl.addEventListener("input", function(){ cCombo.reset(); });
+  cToken.addEventListener("input", function(){ cCombo.reset(); });
+  document.getElementById("c-combo").addEventListener("modelchange", function(){
+    cCreate.disabled = !cCombo.getSelected();
+  });
+
+  document.getElementById("c-validate").addEventListener("click", function(){
+    var style = cStyle.get();
+    var url = cUrl.value.trim();
+    if(cIsCustom() && !url){
+      toast("URL obrigatória", "Informe a URL do endpoint antes de validar.", true);
+      return;
+    }
+    var endpoint = cIsCustom() ? endpointOf(style) : "/models";
+    cStatus.textContent = "Validando POST " + (url || "{base}") + endpoint + " …";
+    var token = cToken.value.trim();
+    setTimeout(function(){
+      if(token && token.toLowerCase().indexOf("invalid") === 0){
+        cStatus.innerHTML = '<span style="color:var(--err)">Endpoint rejeitou o token</span>';
+        cCombo.reset();
+        toast("Token rejeitado", "O endpoint respondeu erro de autenticação.", true);
+        return;
+      }
+      var list = cIsCustom() ? CUSTOM_MODELS : (PROVIDER_MODELS[cProvider.value] || []);
+      cCombo.setModels(list);
+      cStatus.innerHTML = '<span class="status-dot"></span><span>Endpoint OK — ' + list.length + ' modelos</span>';
+      toast("Token aceito", list.length + " modelos encontrados via " + endpoint + ".", false);
+    }, 700);
+  });
+
+  cApplyVisibility();
+
+  // ---------- Tela 2: edição ----------
+  var eProvider = document.getElementById("e-provider");
+  var eStyleField = document.getElementById("e-style-field");
+  var eUrlField = document.getElementById("e-url-field");
+  var eUrl = document.getElementById("e-url");
+  var eToken = document.getElementById("e-token");
+  var eTokenless = document.getElementById("e-tokenless");
+  var eTokenlessField = document.getElementById("e-tokenless-field");
+  var eSave = document.getElementById("e-save");
+  var eChanges = document.getElementById("e-changes");
+
+  var eCombo = setupCombo("e-combo","e-model","e-model-list","e-model-clear");
+  var eStyle = setupSegmented("e-style-field", function(style){
+    eCombo.reset();
+    styleHelp("e-style-help", style, false);
+    markChanged();
+    toast("Padrão da API alterado", "Lista de modelos limpa — valide novamente. Salve para aplicar.", false);
+  });
+
+  function markChanged(){ eSave.disabled = false; eChanges.style.display = "inline"; }
+
+  function eIsCustom(){ return eProvider.value === "Custom"; }
+
+  function eApplyVisibility(){
+    var custom = eIsCustom();
+    eStyleField.style.display = custom ? "block" : "none";
+    eUrlField.style.display = custom ? "block" : "none";
+    eTokenlessField.style.display = custom ? "block" : "none";
+    if(custom) styleHelp("e-style-help", eStyle.get(), eStyle.get() === "chat");
+  }
+
+  eProvider.addEventListener("change", function(){
+    eToken.value = "";
+    eCombo.reset();
+    markChanged();
+    eApplyVisibility();
+  });
+  eUrl.addEventListener("input", function(){ eCombo.reset(); markChanged(); });
+  eToken.addEventListener("input", function(){ eCombo.reset(); markChanged(); });
+  eTokenless.addEventListener("click", function(){
+    var on = eTokenless.getAttribute("aria-checked") === "true";
+    eTokenless.setAttribute("aria-checked", on ? "false" : "true");
+    eToken.disabled = !on;
+    eCombo.reset();
+    markChanged();
+  });
+  eSave.addEventListener("click", function(){
+    eSave.disabled = true;
+    eChanges.style.display = "none";
+    toast("Bot salvo", "Padrão da API: " + (eIsCustom() ? eStyle.get() : "n/a") + ".", false);
+  });
+
+  // estado inicial do bot de exemplo: custom, sem padrão salvo -> Chat Completions
+  eApplyVisibility();
+})();
+</script>
+</body>
+</html>

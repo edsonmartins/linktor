@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
@@ -275,6 +275,54 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	return &result, nil
 }
 
+// ResponsesRequest is the request body of the OpenAI Responses API for a
+// custom endpoint.
+type ResponsesRequest struct {
+	Model           string        `json:"model"`
+	Input           []ChatMessage `json:"input"`
+	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
+	// Store is always serialized as false: the adapter never reads stored
+	// responses, and OpenAI-compatible endpoints default to retaining them.
+	Store bool `json:"store"`
+}
+
+// Responses API payload types live in custombody so the validation probe and
+// the authenticated client share one definition and one validator.
+type (
+	ResponsesResponse    = custombody.ResponsesResponse
+	ResponsesOutputItem  = custombody.ResponsesOutputItem
+	ResponsesContentItem = custombody.ResponsesContentItem
+	ResponsesUsage       = custombody.ResponsesUsage
+)
+
+// CreateResponse calls POST {baseURL}/responses for a custom endpoint. It goes
+// through postCustomWithScan (custom egress policy, ScanJSON duplicate-key/
+// credential scan even for tokenless Responses and sanitized status errors) and
+// then applies the shared Responses body validation (failed/error in HTTP 200,
+// missing output text, credential in the final concatenated text).
+func (c *Client) CreateResponse(ctx context.Context, req *ResponsesRequest) (*ResponsesResponse, error) {
+	if err := c.rateLimiter.Wait(ctx); err != nil {
+		return nil, fmt.Errorf("rate limit wait: %w", err)
+	}
+
+	// Never let a custom endpoint retain responses as application state.
+	payload := *req
+	payload.Store = false
+	body, err := json.Marshal(&payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	var result ResponsesResponse
+	if err := c.postCustomWithScan(ctx, "/responses", body, &result, true); err != nil {
+		return nil, err
+	}
+	if err := custombody.ValidateResponses(&result, c.apiKey); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) decodeCompletion(body []byte, result *ChatCompletionResponse) error {
 	if !c.decodeChoiceErrors {
 		return json.Unmarshal(body, result)
@@ -383,7 +431,13 @@ func (c *Client) transportError(action string, cause error) error {
 	return fmt.Errorf("%s: %w", action, cause)
 }
 
+// postCustom runs the legacy key-gated scan (Chat Completions/Embeddings keep
+// their historical tokenless behavior).
 func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
+	return c.postCustomWithScan(ctx, path, body, result, false)
+}
+
+func (c *Client) postCustomWithScan(ctx context.Context, path string, body []byte, result any, strictScan bool) error {
 	endpoint, err := egress.BuildEndpoint(c.baseURL, path)
 	if err != nil {
 		return fmt.Errorf("invalid custom OpenAI endpoint")
@@ -405,8 +459,12 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	if err != nil {
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
-	if c.apiKey != "" {
-		if err := checkCustomResponse(respBody, c.apiKey); err != nil {
+	if strictScan {
+		if err := custombody.ScanJSON(respBody, c.apiKey); err != nil {
+			return err
+		}
+	} else if c.apiKey != "" {
+		if err := custombody.ScanLegacyJSON(respBody, c.apiKey); err != nil {
 			return err
 		}
 	}
@@ -414,85 +472,6 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("invalid custom OpenAI response")
 	}
 	return nil
-}
-
-// maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
-// bodies are rejected before the scan allocates per-object frame state.
-const maxCustomScanDepth = 128
-
-// checkCustomResponse scans the raw JSON token stream of a custom response:
-// every string value is checked against the credential and duplicate keys in
-// the same object are rejected, so duplicate keys cannot hide a credential
-// from the final struct decode. Field names are keys, never values, so they
-// are never checked; any response shape works (chat, embeddings, custom).
-// UseNumber keeps out-of-range numeric literals from failing the scan, and
-// nesting beyond maxCustomScanDepth is rejected before allocation.
-func checkCustomResponse(respBody []byte, apiKey string) error {
-	type frame struct {
-		object    bool
-		keys      map[string]bool
-		expectKey bool
-	}
-	var stack []frame
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("invalid custom OpenAI response")
-		}
-		switch t := tok.(type) {
-		case json.Delim:
-			switch t {
-			case '{':
-				if len(stack) >= maxCustomScanDepth {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack = append(stack, frame{object: true, keys: map[string]bool{}, expectKey: true})
-			case '[':
-				if len(stack) >= maxCustomScanDepth {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack = append(stack, frame{})
-			case '}', ']':
-				if len(stack) == 0 {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack[len(stack)-1] = frame{} // release per-object state before dropping the frame
-				stack = stack[:len(stack)-1]
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-			case ',':
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-			}
-		case string:
-			if len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectKey {
-				// Key position: track duplicates; names are never values.
-				if stack[len(stack)-1].keys[t] {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack[len(stack)-1].keys[t] = true
-				stack[len(stack)-1].expectKey = false
-			} else {
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-				if strings.Contains(t, apiKey) {
-					return fmt.Errorf("custom OpenAI response contains a credential")
-				}
-			}
-		default:
-			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
-				stack[len(stack)-1].expectKey = true
-			}
-		}
-	}
 }
 
 // setHeaders sets the required headers for API requests

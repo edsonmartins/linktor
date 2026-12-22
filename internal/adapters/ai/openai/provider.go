@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -21,6 +22,7 @@ type Provider struct {
 	client         *Client
 	defaultModel   string
 	embeddingModel string
+	customAPIStyle string
 }
 
 // ProviderConfig holds configuration for the OpenAI provider
@@ -34,6 +36,9 @@ type ProviderConfig struct {
 	RateLimit           int
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
+	// CustomAPIStyle selects the custom endpoint API ("chat_completions" or
+	// "responses"); empty means chat_completions. Only meaningful with CustomEndpoint.
+	CustomAPIStyle string
 }
 
 // NewProvider creates a new OpenAI provider
@@ -62,6 +67,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		client:         NewClient(clientConfig),
 		defaultModel:   defaultModel,
 		embeddingModel: embeddingModel,
+		customAPIStyle: config.CustomAPIStyle,
 	}
 }
 
@@ -171,6 +177,42 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	temperature := req.Temperature
 	if temperature == 0 {
 		temperature = 0.7
+	}
+
+	// Custom Responses API: same completion contract, different endpoint/body.
+	// The Responses API rejects max_output_tokens below 16 (the same limit the
+	// [Validar] probe uses); clamp only here so Chat Completions keeps the
+	// configured max_tokens untouched.
+	if p.client.customEndpoint && p.customAPIStyle == entity.CustomAPIStyleResponses {
+		maxOutputTokens := maxTokens
+		if maxOutputTokens < custombody.ResponsesMinOutputTokens {
+			maxOutputTokens = custombody.ResponsesMinOutputTokens
+		}
+		resp, err := p.client.CreateResponse(ctx, &ResponsesRequest{
+			Model:           model,
+			Input:           messages,
+			MaxOutputTokens: maxOutputTokens,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("OpenAI completion failed: %w", err)
+		}
+		tokensUsed := resp.Usage.TotalTokens
+		if tokensUsed == 0 {
+			tokensUsed = resp.Usage.InputTokens + resp.Usage.OutputTokens
+		}
+		finishReason := "stop"
+		if resp.Status == "incomplete" {
+			finishReason = "length"
+		}
+		return &service.CompletionResponse{
+			Content:      resp.Text(),
+			Model:        resp.Model,
+			TokensUsed:   tokensUsed,
+			PromptTokens: resp.Usage.InputTokens,
+			CompTokens:   resp.Usage.OutputTokens,
+			FinishReason: finishReason,
+			LatencyMs:    time.Since(startTime).Milliseconds(),
+		}, nil
 	}
 
 	// Build request
