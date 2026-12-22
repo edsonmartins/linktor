@@ -36,6 +36,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { SimpleTooltip } from '@/components/ui/tooltip'
 import { useToast } from '@/hooks/use-toast'
 import { api } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
@@ -47,6 +48,7 @@ function permKey(resource: string, action: string) {
 
 export default function RolesPage() {
   const t = useTranslations('roles')
+  const tCommon = useTranslations('common')
   const { toast } = useToast()
   const queryClient = useQueryClient()
 
@@ -124,18 +126,27 @@ export default function RolesPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          onClick={() => setEditing(r)}
-                          title={r.is_system ? t('systemReadonly') : t('save')}
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </Button>
-                        {!r.is_system && (
-                          <Button variant="ghost" size="icon" onClick={() => setDeleting(r)}>
-                            <Trash2 className="h-4 w-4 text-red-600 dark:text-red-400" />
+                        <SimpleTooltip content={tCommon('edit')}>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => setEditing(r)}
+                            aria-label={tCommon('edit')}
+                          >
+                            <Pencil className="h-4 w-4" />
                           </Button>
+                        </SimpleTooltip>
+                        {!r.is_system && (
+                          <SimpleTooltip content={tCommon('delete')}>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => setDeleting(r)}
+                              aria-label={tCommon('delete')}
+                            >
+                              <Trash2 className="h-4 w-4 text-red-600 dark:text-red-400" />
+                            </Button>
+                          </SimpleTooltip>
                         )}
                       </div>
                     </TableCell>
