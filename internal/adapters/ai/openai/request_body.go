@@ -20,12 +20,14 @@ var errPartStyleMismatch = errors.New("mapped attachment part does not match the
 // mapMessages maps the service request onto the intermediate messages of the
 // custom wire: history keeps role and text untouched, and only the current
 // (last) message maps its attachments, in received order, against the
-// aggregate media balance starting at media.MaxMediaBytes (R1/R4). Each
-// accepted part adds the part, its retryNote and the cost debit; each local
-// failure adds a note and exactly one ai_attachment_degraded log. A cancelled
-// context aborts the mapping with no part, note or log for the cancelled
-// attachment: the context is checked on entry and again after every mapping,
-// including after a download (R4).
+// aggregate media balance starting at media.MaxMediaBytes (R1/R4). Every
+// attachment is sent inline — there is no local refusal by type or MIME; a
+// fetch or size failure degrades locally, while a provider rejection follows
+// the text-only retry. Each accepted part adds the part, its retryNote and the
+// cost debit; each local failure adds a note and exactly one
+// ai_attachment_degraded log. A canceled context aborts the mapping with no
+// part, note or log for the canceled attachment: the context is checked on
+// entry and again after every mapping, including after a download (R4).
 func (p *Provider) mapMessages(ctx context.Context, req *service.CompletionRequest, responses bool) ([]mappedMessage, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err

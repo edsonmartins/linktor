@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/msgfy/linktor/internal/application/service"
-	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
 )
 
 // Respostas textuais válidas por rota: nenhum caso depende de mídia real ou
@@ -54,9 +56,13 @@ func (c *v6wCapture) last() v6wRequest {
 	return c.lastReq
 }
 
-// v6wDownloadServer devolve uma URL que conta qualquer requisição e responde
-// 404: a contagem prova zero downloads.
-func v6wDownloadServer(t *testing.T) (string, func() int) {
+// v6wFixturePNG é o payload servido no GET do anexo de imagem inline.
+var v6wFixturePNG = []byte("\x89PNG\r\n\x1a\nv6w-png")
+
+// v6wDownloadServer serves payload for any request and counts arrivals: the
+// count proves one inline download or zero downloads. The URL carries a signed
+// query that no request body may echo.
+func v6wDownloadServer(t *testing.T, payload []byte) (string, func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	gets := 0
@@ -64,14 +70,26 @@ func v6wDownloadServer(t *testing.T) (string, func() int) {
 		mu.Lock()
 		gets++
 		mu.Unlock()
-		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(payload)
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL + "/media", func() int {
+	return srv.URL + "/media?sig=v6w_signed_query", func() int {
 		mu.Lock()
 		defer mu.Unlock()
 		return gets
 	}
+}
+
+// v6wAssertInlineDataURL checks that raw is a canonical base64 data URL with
+// the expected prefix decoding to payload.
+func v6wAssertInlineDataURL(t *testing.T, raw, prefix string, payload []byte) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(raw, prefix), "prefixo do data URL %q: %q", prefix, raw)
+	require.NotContains(t, raw, "\n", "data URL não pode ter quebras de linha")
+	require.NotContains(t, raw, "\r", "data URL não pode ter quebras de linha")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(raw, prefix))
+	require.NoError(t, err, "data URL deve ser base64 padrão")
+	assert.Equal(t, payload, decoded, "data URL inline decodifica para o payload servido")
 }
 
 // v6wComplete executa um p.Complete contra um servidor de captura com a
@@ -332,7 +350,7 @@ func TestV6Wire(t *testing.T) {
 	})
 
 	t.Run("sem_ids_locais", func(t *testing.T) {
-		attURL, downloads := v6wDownloadServer(t)
+		attURL, downloads := v6wDownloadServer(t, v6wFixturePNG)
 		req := &service.CompletionRequest{
 			Model:          "modelo-1",
 			MessageID:      "v6w-msg-id-sentinel",
@@ -350,11 +368,21 @@ func TestV6Wire(t *testing.T) {
 		for _, sentinel := range []string{"v6w-msg-id-sentinel", "v6w-conv-id-sentinel", "v6w-att-id-sentinel"} {
 			assert.NotContains(t, string(got.body), sentinel, "IDs locais nunca podem ir para o wire")
 		}
-		assert.Zero(t, downloads(), "ID local não pode virar download")
+		assert.Equal(t, 1, downloads(), "a imagem inline é baixada uma vez")
+		assert.NotContains(t, string(got.body), attURL, "o corpo não leva a URL do Linktor")
+		assert.NotContains(t, string(got.body), "127.0.0.1", "o corpo não leva o host do Linktor")
+
+		parts := v6wParts(t, v6wLastContent(t, got.body))
+		part := v6wFindPart(t, parts, "image_url")
+		var imageURL struct {
+			URL string `json:"url"`
+		}
+		require.NoError(t, json.Unmarshal(v6wField(t, part, "image_url"), &imageURL))
+		v6wAssertInlineDataURL(t, imageURL.URL, "data:image/png;base64,", v6wFixturePNG)
 	})
 
 	t.Run("nativo_estilo_responses_com_anexo_mantem_chat_textual", func(t *testing.T) {
-		attURL, downloads := v6wDownloadServer(t)
+		attURL, downloads := v6wDownloadServer(t, v6wFixturePNG)
 		req := &service.CompletionRequest{
 			Model:     "modelo-1",
 			MessageID: "v6w-msg-id-sentinel",
@@ -382,14 +410,18 @@ func TestV6Wire(t *testing.T) {
 	})
 }
 
-// TestV6URLSize congela o teto de URL por mídia pelo SizeBytes (R4): imagem
-// nos dois estilos e documento Responses com SizeBytes 0, 64 MiB e 64 MiB+1
-// enviam a URL nos dois primeiros e nota de tamanho no último, com zero
-// downloads. GREEN: task 30.
-func TestV6URLSize(t *testing.T) {
+// TestV6InlineSize pins the 64 MiB media cap through the declared SizeBytes
+// without allocating 64 MiB: a small payload served locally inlines for
+// SizeBytes 0 and up to 64 MiB (data URL decodes to the payload, zero Linktor
+// URL in the body) across both styles and both image and file; SizeBytes
+// 64 MiB+1 degrades as too_large before any GET, with a size note and the
+// original text preserved.
+func TestV6InlineSize(t *testing.T) {
 	const limit = int64(64) * 1024 * 1024
 	const msgText = "olha o anexo"
-	attURL, downloads := v6wDownloadServer(t)
+
+	pngPayload := []byte("\x89PNG\r\n\x1a\nv6w-png")
+	pdfPayload := []byte("%PDF-1.4\nv6w-pdf\n")
 
 	cases := []struct {
 		name     string
@@ -397,21 +429,26 @@ func TestV6URLSize(t *testing.T) {
 		attType  string
 		mimeType string
 		filename string
+		payload  []byte
 		size     int64
 	}{
-		{"chat_imagem_0", "", "image", "image/png", "foto.png", 0},
-		{"chat_imagem_64mib", "", "image", "image/png", "foto.png", limit},
-		{"chat_imagem_64mib_mais_1", "", "image", "image/png", "foto.png", limit + 1},
-		{"responses_imagem_0", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", 0},
-		{"responses_imagem_64mib", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", limit},
-		{"responses_imagem_64mib_mais_1", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", limit + 1},
-		{"responses_documento_0", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", 0},
-		{"responses_documento_64mib", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", limit},
-		{"responses_documento_64mib_mais_1", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", limit + 1},
+		{"chat_image_0", "", "image", "image/png", "foto.png", pngPayload, 0},
+		{"chat_image_64mib", "", "image", "image/png", "foto.png", pngPayload, limit},
+		{"chat_image_64mib_plus_1", "", "image", "image/png", "foto.png", pngPayload, limit + 1},
+		{"responses_image_0", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", pngPayload, 0},
+		{"responses_image_64mib", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", pngPayload, limit},
+		{"responses_image_64mib_plus_1", entity.CustomAPIStyleResponses, "image", "image/png", "foto.png", pngPayload, limit + 1},
+		{"chat_file_0", "", "document", "application/pdf", "doc.pdf", pdfPayload, 0},
+		{"chat_file_64mib", "", "document", "application/pdf", "doc.pdf", pdfPayload, limit},
+		{"chat_file_64mib_plus_1", "", "document", "application/pdf", "doc.pdf", pdfPayload, limit + 1},
+		{"responses_file_0", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", pdfPayload, 0},
+		{"responses_file_64mib", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", pdfPayload, limit},
+		{"responses_file_64mib_plus_1", entity.CustomAPIStyleResponses, "document", "application/pdf", "doc.pdf", pdfPayload, limit + 1},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			attURL, downloads := v6wDownloadServer(t, tc.payload)
 			req := &service.CompletionRequest{
 				Model:          "modelo-1",
 				MessageID:      "v6w-msg-id-sentinel",
@@ -436,43 +473,53 @@ func TestV6URLSize(t *testing.T) {
 			for _, sentinel := range []string{"v6w-msg-id-sentinel", "v6w-conv-id-sentinel", "v6w-att-id-sentinel"} {
 				assert.NotContains(t, string(body), sentinel, "IDs locais nunca podem ir para o wire")
 			}
+			assert.NotContains(t, string(body), attURL, "o corpo nunca leva a URL do Linktor")
+			assert.NotContains(t, string(body), "file_url", "wire de entrada nunca emite file_url")
 
 			parts := v6wParts(t, v6wLastContent(t, body))
 			if tc.size > limit {
-				// Acima do teto: degrada com nota de tamanho, nunca envia a
-				// URL nem produz parte de anexo.
 				assert.Empty(t, parts, "anexo acima do teto não pode virar parte: %s", body)
-				assert.NotContains(t, string(body), attURL, "URL não pode ir quando degradado")
+				assert.Zero(t, downloads(), "acima do teto é recusado antes do GET")
+				assert.NotContains(t, string(body), "data:", "degradado não leva mídia inline")
 				assert.Contains(t, string(body), tc.filename, "nota de tamanho deve identificar o anexo")
+				assert.Contains(t, string(body), "tamanho acima do limite", "nota de tamanho")
 				assert.Contains(t, string(body), msgText, "texto original deve ser preservado junto da nota")
 				return
 			}
 
-			// Dentro do teto (0 e exatamente 64 MiB): a URL vai como parte.
+			assert.Equal(t, 1, downloads(), "anexo inline baixado uma vez")
 			require.NotEmpty(t, parts, "anexo dentro do teto deve virar parte no content: %s", body)
+			prefix := "data:" + tc.mimeType + ";base64,"
 			switch {
 			case tc.attType == "image" && tc.style == entity.CustomAPIStyleResponses:
 				part := v6wFindPart(t, parts, "input_image")
 				var imageURL string
 				require.NoError(t, json.Unmarshal(v6wField(t, part, "image_url"), &imageURL))
-				assert.Equal(t, attURL, imageURL, "Responses image envia a URL original")
-			case tc.attType == "document":
-				part := v6wFindPart(t, parts, "input_file")
-				var fileURL, filename string
-				require.NoError(t, json.Unmarshal(v6wField(t, part, "file_url"), &fileURL))
-				require.NoError(t, json.Unmarshal(v6wField(t, part, "filename"), &filename))
-				assert.Equal(t, attURL, fileURL, "Responses document envia a URL original")
-				assert.Equal(t, tc.filename, filename)
-			default: // imagem no Chat
+				v6wAssertInlineDataURL(t, imageURL, prefix, tc.payload)
+			case tc.attType == "image":
 				part := v6wFindPart(t, parts, "image_url")
 				var imageURL struct {
 					URL string `json:"url"`
 				}
 				require.NoError(t, json.Unmarshal(v6wField(t, part, "image_url"), &imageURL))
-				assert.Equal(t, attURL, imageURL.URL, "Chat image envia a URL original")
+				v6wAssertInlineDataURL(t, imageURL.URL, prefix, tc.payload)
+			case tc.style == entity.CustomAPIStyleResponses:
+				part := v6wFindPart(t, parts, "input_file")
+				var fileData, filename string
+				require.NoError(t, json.Unmarshal(v6wField(t, part, "file_data"), &fileData))
+				require.NoError(t, json.Unmarshal(v6wField(t, part, "filename"), &filename))
+				v6wAssertInlineDataURL(t, fileData, prefix, tc.payload)
+				assert.Equal(t, tc.filename, filename)
+			default: // arquivo no Chat
+				part := v6wFindPart(t, parts, "file")
+				var file struct {
+					FileData string `json:"file_data"`
+					Filename string `json:"filename"`
+				}
+				require.NoError(t, json.Unmarshal(v6wField(t, part, "file"), &file))
+				v6wAssertInlineDataURL(t, file.FileData, prefix, tc.payload)
+				assert.Equal(t, tc.filename, file.Filename)
 			}
 		})
 	}
-
-	assert.Zero(t, downloads(), "zero downloads em todos os casos")
 }

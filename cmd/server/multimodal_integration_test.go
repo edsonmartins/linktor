@@ -189,16 +189,18 @@ func (s *v7intStore) object(key string) ([]byte, bool) {
 }
 
 type v7intFixture struct {
-	tenant   string
-	uc       *usecase.GenerateAIResponseUseCase
-	msgRepo  *v7intMessageRepo
-	store    *v7intStore
-	producer *testutil.MockProducer
-	respRepo *v7intResponseRepo
-	callback nats.BotResponseHandler
-	req      *nats.BotResponseRequest
-	body     func() string
-	requests func() int
+	tenant    string
+	uc        *usecase.GenerateAIResponseUseCase
+	msgRepo   *v7intMessageRepo
+	store     *v7intStore
+	producer  *testutil.MockProducer
+	respRepo  *v7intResponseRepo
+	callback  nats.BotResponseHandler
+	req       *nats.BotResponseRequest
+	body      func() string
+	requests  func() int
+	mediaURL  string
+	mediaGets func() int
 }
 
 // newV7intFixture wires a custom bot to a fake inference server; respond4xx
@@ -239,6 +241,33 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 	}))
 	t.Cleanup(srv.Close)
 
+	// Local media-proxy stand-in; the signer base is this server's origin, known only after it starts.
+	var mediaMu sync.Mutex
+	mediaGets := 0
+	var mediaSigner *storage.MediaSigner
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mediaMu.Lock()
+		mediaGets++
+		signer := mediaSigner
+		mediaMu.Unlock()
+		key, ok := storage.MediaKeyFromURL(r.URL.String())
+		query := r.URL.Query()
+		if !ok || signer.Verify(key, query.Get("exp"), query.Get("sig")) != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if key != "attachments/"+tenant+"/in.png" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(v7intPNG)
+	}))
+	t.Cleanup(mediaSrv.Close)
+	mediaMu.Lock()
+	mediaSigner = storage.NewMediaSigner("secret", mediaSrv.URL, time.Hour)
+	mediaMu.Unlock()
+
 	service.SetCustomProviderBuilder(func(bot *entity.Bot) service.AIProvider { return buildCustomAIProvider(bot, true) })
 	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
 
@@ -254,7 +283,7 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 	if withInputAttachment {
 		inputAttachments = []*entity.MessageAttachment{{
 			ID: "att-" + runID, Type: "image", MimeType: "image/png", Filename: "a.png",
-			URL: media.ProxyURL("https://api.test", "attachments/"+tenant+"/in.png"),
+			URL: media.ProxyURL(mediaSrv.URL, "attachments/"+tenant+"/in.png"),
 		}}
 	}
 	msgRepo := &v7intMessageRepo{convID: convID, msg: &entity.Message{ID: msgID, ConversationID: convID, Attachments: inputAttachments}}
@@ -266,7 +295,7 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 		service.NewConversationContextService(v7intContextRepo{convID: convID}, nil), nil, producer,
 		v7intChannelRepo{ch: ch}, v7intConversationRepo{conv: conv},
 	)
-	require.NoError(t, uc.SetMultimodalDeps(msgRepo, store, storage.NewMediaSigner("secret", "https://api.test", time.Hour), egress.Policy{AllowLocal: true}, "https://api.test"))
+	require.NoError(t, uc.SetMultimodalDeps(msgRepo, store, mediaSigner, egress.Policy{AllowLocal: true}, mediaSrv.URL))
 	sendUC := usecase.NewSendMessageUseCase(msgRepo, v7intConversationRepo{conv: conv}, v7intChannelRepo{ch: ch}, v7intContactRepo{contact: contact}, producer)
 
 	return &v7intFixture{
@@ -282,6 +311,12 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 			bodyMu.Lock()
 			defer bodyMu.Unlock()
 			return requestCount
+		},
+		mediaURL: mediaSrv.URL,
+		mediaGets: func() int {
+			mediaMu.Lock()
+			defer mediaMu.Unlock()
+			return mediaGets
 		},
 	}
 }
@@ -347,9 +382,13 @@ func TestGenerateAIResponse_Integration(t *testing.T) {
 			}
 
 			body := f.body()
-			assert.Contains(t, body, "sig=", "input attachment URL must be signed in the provider request")
-			assert.Contains(t, body, "exp=")
-			assert.Contains(t, body, "in.png?exp=")
+			expectedDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(v7intPNG)
+			assert.Contains(t, body, expectedDataURL, "input attachment must be sent inline as the full data URL")
+			assert.NotContains(t, body, "sig=", "the inline contract must not leak media signatures")
+			assert.NotContains(t, body, "exp=")
+			assert.NotContains(t, body, f.mediaURL, "the provider payload must not reference the media server")
+			assert.NotContains(t, body, "127.0.0.1")
+			assert.Equal(t, 1, f.mediaGets(), "input media must be fetched exactly once")
 			assert.NotContains(t, body, `"text":""`, "media parts must omit the empty text key")
 			if style == entity.CustomAPIStyleResponses {
 				assert.Contains(t, body, `"type":"input_image"`)

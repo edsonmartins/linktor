@@ -12,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/msgfy/linktor/internal/application/service"
-	"github.com/msgfy/linktor/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/pkg/logger"
 )
 
 // v6imServer serves one fixed status/body and records every request that
@@ -216,12 +217,23 @@ func TestV6Notes(t *testing.T) {
 			Filename: "evil.html",
 			URL:      "https://cdn.v6im.example/e.html?sig=v6im_signed_query",
 		}
-		note := attachmentNote(att, "unsupported_type")
+		note := attachmentNote(att, "too_large")
 		require.NotEmpty(t, note)
+		assert.Contains(t, note, "tamanho acima do limite", "nota usa o detalhe do motivo fechado")
 		assert.NotContains(t, note, "v6im_hostile_type")
 		assert.NotContains(t, note, "x_v6im_evil")
 		assert.NotContains(t, note, "v6im_signed_query")
 		assert.NotContains(t, note, "cdn.v6im.example")
+		assert.NotContains(t, note, "unsupported", "motivo removido do vocabulário não vira detalhe")
+	})
+
+	t.Run("unsupported_reason_rejected", func(t *testing.T) {
+		for _, reason := range []string{"unsupported_type", "unsupported_mime"} {
+			assert.False(t, isClosedDegradeReason(reason),
+				"motivo fora do vocabulário não é aceito: %q", reason)
+			assert.Equal(t, "anexo não suportado", degradeReasonDetail(reason),
+				"motivo fora do vocabulário cai no detalhe genérico: %q", reason)
+		}
 	})
 
 	t.Run("juncao_lf", func(t *testing.T) {
@@ -264,6 +276,7 @@ func TestV6Notes(t *testing.T) {
 				"v6im_signed_query", "cdn.v6im.example", "https://",
 				"image/png", "x_v6im_evil", "v6im_bytes", "987654321",
 				"v6im_hostile_type", "v6im_hostile_reason", "v6im_hostile_sig",
+				"unsupported_type", "unsupported_mime",
 			} {
 				assert.NotContains(t, text, forbidden)
 			}
@@ -335,5 +348,10 @@ func TestV6Notes(t *testing.T) {
 		req, att = base()
 		att.Type = "v6im_hostile_type"
 		logAttachmentDegraded(req, att, "v6im_hostile_reason?sig=v6im_hostile_sig")
+
+		// Motivos removidos do vocabulário fechado são omitidos do log.
+		req, att = base()
+		logAttachmentDegraded(req, att, "unsupported_type")
+		logAttachmentDegraded(req, att, "unsupported_mime")
 	})
 }

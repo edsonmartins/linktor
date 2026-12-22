@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/msgfy/linktor/internal/application/service"
-	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
 )
 
 const (
@@ -25,9 +27,10 @@ const (
 	// modelo pedido, para provar que a execução propaga o modelo retornado.
 	v6ccRespModel = "v12-modelo-resposta"
 
-	// v6ccImageURL é a URL do anexo com query assinada: nenhum corpo de
-	// retry pode levar a URL nem a query.
-	v6ccImageURL    = "https://cdn.v12.example/foto.png?sig=v12_signed_query"
+	// v6ccMediaPath é o caminho do anexo de imagem servido pelo servidor de
+	// teste; v6ccSignedQuery é a query assinada que nenhum corpo do POST pode
+	// carregar.
+	v6ccMediaPath   = "/foto.png"
 	v6ccSignedQuery = "v12_signed_query"
 
 	// v6ccOutputImageURL e v6ccOKImageURL são as imagens de resposta por URL.
@@ -59,7 +62,10 @@ const (
 	v6ccFailBody = `{"error":{"message":"` + v6ccEchoSecret + `"}}`
 )
 
-// v6ccCall registra uma requisição que chegou ao servidor.
+// v6ccImagePayload é o payload PNG servido no GET do anexo de imagem.
+var v6ccImagePayload = []byte("\x89PNG\r\n\x1a\nv6cc-png")
+
+// v6ccCall registra uma requisição POST que chegou ao servidor.
 type v6ccCall struct {
 	method string
 	path   string
@@ -72,19 +78,28 @@ type v6ccReply struct {
 	body   string
 }
 
-// v6ccServer responde cada requisição com a próxima resposta da lista (a
-// última repete) e registra todas, para o teste contar tentativas e comparar
-// os corpos enviados.
+// v6ccServer responde cada POST com a próxima resposta da lista (a última
+// repete), registra os POSTs para o teste contar tentativas e comparar os
+// corpos enviados, e serve o anexo de imagem em v6ccMediaPath contando os GETs
+// de mídia à parte.
 type v6ccServer struct {
-	mu      sync.Mutex
-	calls   []v6ccCall
-	replies []v6ccReply
-	srv     *httptest.Server
+	mu        sync.Mutex
+	calls     []v6ccCall
+	mediaGets int
+	replies   []v6ccReply
+	srv       *httptest.Server
 }
 
 func newV6CCServer(replies ...v6ccReply) *v6ccServer {
 	s := &v6ccServer{replies: replies}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == v6ccMediaPath {
+			s.mu.Lock()
+			s.mediaGets++
+			s.mu.Unlock()
+			_, _ = w.Write(v6ccImagePayload)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 
 		s.mu.Lock()
@@ -111,6 +126,12 @@ func (s *v6ccServer) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.calls)
+}
+
+func (s *v6ccServer) mediaCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mediaGets
 }
 
 func (s *v6ccServer) all() []v6ccCall {
@@ -147,9 +168,10 @@ func v6ccTextReq() *service.CompletionRequest {
 	}
 }
 
-// v6ccImageReq é a entrada com um anexo imagem por URL: a primeira tentativa
-// envia parte de mídia e o 415 autoriza o único retry texto-only.
-func v6ccImageReq() *service.CompletionRequest {
+// v6ccImageReq é a entrada com um anexo imagem servido pelo servidor de teste:
+// a primeira tentativa baixa a imagem e envia a parte inline, e o 415 autoriza
+// o único retry texto-only.
+func v6ccImageReq(mediaURL string) *service.CompletionRequest {
 	return &service.CompletionRequest{
 		Model: v6ccModel,
 		Messages: []service.Message{{
@@ -159,7 +181,7 @@ func v6ccImageReq() *service.CompletionRequest {
 				Type:     "image",
 				MimeType: "image/png",
 				Filename: "foto.png",
-				URL:      v6ccImageURL,
+				URL:      mediaURL,
 			}},
 		}},
 		MaxTokens:   3,
@@ -216,23 +238,26 @@ func v6ccFailSingle(t *testing.T, reply v6ccReply, wantErr string) error {
 
 // TestV6CompleteChat fixa a execução da completion custom Chat
 // (R3–R6/R9 → A1–A3): POST /v1/chat/completions com max_tokens 3 (sem
-// clamp) e temperatura; partes texto+imagem; um único retry texto-only com
-// nota em 415 com parte enviada; content string e extração de
-// message.images; 200 sem conteúdo nem mídia é erro sem novo POST; array
-// misto preserva texto/mídia/issue; erro HTTP final com o prefixo
-// "OpenAI completion failed: " e sem eco. GREEN: task 27.
+// clamp) e temperatura; partes texto+imagem com a imagem inline em data URL
+// baixada uma vez; um único retry texto-only com nota em 415 com parte
+// enviada, sem URL nem data:; content string e extração de message.images;
+// 200 sem conteúdo nem mídia é erro sem novo POST; array misto preserva
+// texto/mídia/issue; erro HTTP final com o prefixo "OpenAI completion
+// failed: " e sem eco. GREEN: task 27.
 func TestV6CompleteChat(t *testing.T) {
-	t.Run("retry_415_para_200", func(t *testing.T) {
+	t.Run("retry_415_to_200", func(t *testing.T) {
 		srv := newV6CCServer(
 			v6ccReply{http.StatusUnsupportedMediaType, v6ccFailBody},
 			v6ccReply{http.StatusOK, v6ccOKBody},
 		)
 		defer srv.close()
 		p := v6ccProvider(srv.srv.URL)
+		mediaURL := srv.srv.URL + v6ccMediaPath + "?sig=" + v6ccSignedQuery
 
 		start := time.Now()
-		resp, err := p.completeCustomChat(v6ccCtx(t), v6ccImageReq(), v6ccModel, 3, 0.9, start)
+		resp, err := p.completeCustomChat(v6ccCtx(t), v6ccImageReq(mediaURL), v6ccModel, 3, 0.9, start)
 		require.NoError(t, err)
+		assert.Equal(t, 1, srv.mediaCount(), "imagem é baixada uma vez")
 
 		calls := srv.all()
 		require.Len(t, calls, 2, "415 com parte enviada permite um retry; depois 200")
@@ -242,7 +267,7 @@ func TestV6CompleteChat(t *testing.T) {
 		}
 
 		// Corpo 1: multimodal. max_tokens=3 sem clamp, temperatura presente
-		// e texto antes da parte de imagem com a URL original.
+		// e texto antes da parte de imagem inline (data URL).
 		wire1 := v6ccWire(t, calls[0].body)
 		assert.Equal(t, `"v12-modelo"`, string(wire1["model"]))
 		assert.Equal(t, "3", string(wire1["max_tokens"]), "Chat não aplica clamp")
@@ -262,10 +287,20 @@ func TestV6CompleteChat(t *testing.T) {
 		assert.Equal(t, "image_url", parts[1]["type"])
 		imageObj, ok := parts[1]["image_url"].(map[string]any)
 		require.True(t, ok, "image_url deve ser objeto no Chat: %v", parts[1])
-		assert.Equal(t, v6ccImageURL, imageObj["url"], "imagem vai por URL original")
+		rawURL, ok := imageObj["url"].(string)
+		require.True(t, ok, "image_url.url deve ser string: %v", imageObj)
+		prefix, encoded, found := strings.Cut(rawURL, ",")
+		require.True(t, found, "data URL deve conter vírgula: %q", rawURL)
+		assert.Equal(t, "data:image/png;base64", prefix)
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		require.NoError(t, err, "data URL deve carregar base64 padrão")
+		assert.Equal(t, v6ccImagePayload, decoded, "data URL decodifica para o payload do GET")
+		assert.False(t, strings.Contains(calls[0].body, mediaURL), "primeiro POST não leva a URL do anexo")
+		assert.False(t, strings.Contains(calls[0].body, v6ccSignedQuery), "primeiro POST não leva a query assinada")
+		assert.False(t, strings.Contains(calls[0].body, "127.0.0.1"), "primeiro POST não leva a URL do servidor")
 
 		// Corpo 2: retry texto-only com nota por parte retirada, história
-		// preservada e sem URL/query assinada do anexo.
+		// preservada e sem URL/query assinada do anexo nem data URL.
 		wire2 := v6ccWire(t, calls[1].body)
 		assert.Equal(t, `"v12-modelo"`, string(wire2["model"]))
 		msgs2 := v6ccMessages(t, calls[1].body)
@@ -277,8 +312,10 @@ func TestV6CompleteChat(t *testing.T) {
 		require.NoError(t, json.Unmarshal(retryContent, &retryText))
 		assert.True(t, strings.HasPrefix(retryText, "ola"), "história preservada no retry: %q", retryText)
 		assert.NotEqual(t, "ola", retryText, "nota por parte retirada")
-		assert.False(t, strings.Contains(calls[1].body, v6ccImageURL), "retry não leva URL do anexo")
+		assert.False(t, strings.Contains(calls[1].body, mediaURL), "retry não leva URL do anexo")
 		assert.False(t, strings.Contains(calls[1].body, v6ccSignedQuery), "retry não leva query assinada")
+		assert.False(t, strings.Contains(calls[1].body, "data:"), "retry texto-only não leva mídia inline")
+		assert.False(t, strings.Contains(calls[1].body, "image_url"), "retry texto-only não leva parte de mídia")
 
 		// Mapeamento do 200: content string, imagem via message.images,
 		// modelo retornado, usage 3/2/5, finish_reason e latência não
@@ -296,13 +333,13 @@ func TestV6CompleteChat(t *testing.T) {
 		assert.Empty(t, resp.AttachmentIssues)
 	})
 
-	t.Run("vazio_sem_midia_sem_novo_post", func(t *testing.T) {
+	t.Run("empty_no_media_no_new_post", func(t *testing.T) {
 		v6ccFailSingle(t,
 			v6ccReply{http.StatusOK, v6ccEmptyBody},
 			"OpenAI completion failed: invalid custom OpenAI response")
 	})
 
-	t.Run("texto_only_misto_com_descarte", func(t *testing.T) {
+	t.Run("text_only_mixed_with_discard", func(t *testing.T) {
 		srv := newV6CCServer(v6ccReply{http.StatusOK, v6ccMixedBody})
 		defer srv.close()
 		p := v6ccProvider(srv.srv.URL)
@@ -319,7 +356,7 @@ func TestV6CompleteChat(t *testing.T) {
 			resp.AttachmentIssues, "descarte 1-based contando só candidatos de mídia")
 	})
 
-	t.Run("erro_http_final_sem_eco", func(t *testing.T) {
+	t.Run("final_http_error_no_echo", func(t *testing.T) {
 		// 4xx sem parte enviada não faz retry: o erro final é só do status,
 		// com o prefixo "OpenAI completion failed: " e sem eco de corpo,
 		// credencial ou URL (R9).

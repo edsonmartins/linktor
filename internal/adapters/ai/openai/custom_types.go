@@ -100,7 +100,7 @@ type customResponsesPart struct {
 	Text     string             `json:"text"`
 	ImageURL string             `json:"image_url,omitempty"`
 	AudioURL string             `json:"audio_url,omitempty"`
-	FileURL  string             `json:"file_url,omitempty"`
+	FileData string             `json:"file_data,omitempty"`
 	Filename string             `json:"filename,omitempty"`
 	Format   *customAudioFormat `json:"format,omitempty"`
 }

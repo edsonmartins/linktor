@@ -11,10 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/msgfy/linktor/internal/application/service"
-	"github.com/msgfy/linktor/internal/media"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/media"
 )
 
 // v6riServer serves one fixed status/body for any GET and counts arrivals, so
@@ -99,12 +100,23 @@ func v6riPartObject(t *testing.T, part any) map[string]any {
 	return obj
 }
 
-// TestV6ResponsesInput pins the Responses input matrix (R4 → A1): image and
-// document go as validated URLs without a GET — document with a safe filename,
-// including non-PDF; audio is downloaded and inlined as a data URL within
-// media.ResponsesAudioMaxBytes encoded (prefix included), with the canonical
-// format.type object; video, unaccepted audio MIME and empty download produce
-// no part and do not debit balance.
+// v6riDecodeDataURL strips prefix and decodes the canonical base64 payload.
+func v6riDecodeDataURL(t *testing.T, dataURL, prefix string) []byte {
+	t.Helper()
+	require.True(t, strings.HasPrefix(dataURL, prefix), "prefixo do data URL %q: %q", prefix, dataURL)
+	decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(dataURL, prefix))
+	require.NoError(t, err, "data URL deve ser base64 padrão")
+	return decoded
+}
+
+// TestV6ResponsesInput fixa a matriz inline do Responses (R4 -> A1): todo
+// anexo é baixado uma vez via fetchAttachmentMedia e enviado inline como data
+// URL — imagem em input_image.image_url, áudio em input_audio.audio_url com o
+// MIME resolvido em format.type, qualquer outro tipo em input_file.file_data
+// com filename seguro — com débito dos bytes reais e sem URL do Linktor nem
+// file_url no wire. O teto codificado de áudio (media.ResponsesAudioMaxBytes,
+// prefixo incluso) é mantido; falhas degradam com motivo fechado e débito
+// zero.
 func TestV6ResponsesInput(t *testing.T) {
 	req := &service.CompletionRequest{
 		Model: "v6ri-modelo",
@@ -114,108 +126,155 @@ func TestV6ResponsesInput(t *testing.T) {
 		}},
 	}
 
-	t.Run("imagem_url_sem_get", func(t *testing.T) {
-		srv := newV6RIServer(http.StatusOK, v6riPayload(64))
-		defer srv.close()
-		p := v6riProvider(srv.srv.URL + "/v1/")
+	pngPayload := []byte("\x89PNG\r\n\x1a\npngdata")
+	wavPayload := []byte("RIFF\x24\x00\x00\x00WAVEfmt data")
+	pdfPayload := []byte("%PDF-1.4\nresponses-pdf\n")
+	zipPayload := []byte("PK\x03\x04zipdata")
+	plainPayload := v6riPayload(64)
+	undetectable := make([]byte, 32)
 
-		for _, sizeBytes := range []int64{0, 4096} {
-			att := v6riAtt("image", "image/png", "foto.png", srv.srv.URL+"/foto.png", sizeBytes)
-			part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-			require.Empty(t, reason)
-			assert.Zero(t, accepted, "parte por URL não debita saldo")
-			assert.Equal(t, map[string]any{
-				"type":      "input_image",
-				"image_url": att.URL,
-			}, v6riPartObject(t, part), "SizeBytes=%d", sizeBytes)
-		}
-		assert.Zero(t, srv.count(), "imagem em Responses nunca é baixada")
-	})
-
-	t.Run("documento_url_sem_get", func(t *testing.T) {
-		srv := newV6RIServer(http.StatusOK, v6riPayload(64))
-		defer srv.close()
-		p := v6riProvider(srv.srv.URL + "/v1/")
-
-		cases := []struct{ name, mime, filename, wantFilename string }{
-			{"pdf", "application/pdf", "relatório final.pdf", "relatório final.pdf"},
-			{"nao_pdf", "application/zip", "arquivo.zip", "arquivo.zip"},
-			{"nome_insonegro", "application/pdf", "../a b;.pdf", media.SafeFilename("../a b;.pdf")},
+	t.Run("image_inline", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			declared string
+			payload  []byte
+			wantMIME string
+		}{
+			{"declared_normalized", "Image/PNG; charset=binary", plainPayload, "image/png"},
+			{"declared_alias_jpg", "image/jpg", plainPayload, "image/jpeg"},
+			{"empty_detects_png", "", pngPayload, "image/png"},
 		}
 		for _, tc := range cases {
-			att := v6riAtt("document", tc.mime, tc.filename, srv.srv.URL+"/"+tc.name+".dat", 0)
-			part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-			require.Empty(t, reason, tc.name)
-			assert.Zero(t, accepted, tc.name)
-			assert.Equal(t, map[string]any{
-				"type":     "input_file",
-				"file_url": att.URL,
-				"filename": tc.wantFilename,
-			}, v6riPartObject(t, part), tc.name)
-		}
-
-		// Sem nome declarável o documento ainda ganha filename seguro por
-		// extensão F0; a extensão é a única forma do fallback que o plano fixa.
-		att := v6riAtt("document", "application/pdf", "", srv.srv.URL+"/fallback.dat", 0)
-		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-		require.Empty(t, reason, "fallback")
-		assert.Zero(t, accepted, "fallback")
-		obj := v6riPartObject(t, part)
-		assert.Equal(t, "input_file", obj["type"], "fallback")
-		assert.Equal(t, att.URL, obj["file_url"], "fallback")
-		filename, ok := obj["filename"].(string)
-		require.True(t, ok, "fallback: filename deve ser string")
-		assert.NotEmpty(t, filename, "fallback: filename não pode ser vazio")
-		assert.True(t, strings.HasSuffix(filename, ".pdf"), "fallback usa a extensão F0: %q", filename)
-
-		assert.Zero(t, srv.count(), "documento em Responses nunca é baixado")
-	})
-
-	t.Run("audio_matriz", func(t *testing.T) {
-		payload := v6riPayload(62) // 62 bytes exercita o padding do base64 padrão
-		cases := []struct{ declared, canonical string }{
-			{"audio/wav", "audio/wav"},
-			{"audio/x-wav", "audio/wav"},
-			{"audio/mpeg", "audio/mpeg"},
-			{"audio/mp3", "audio/mpeg"},
-			{"audio/mp4", "audio/mp4"},
-			{"audio/webm", "audio/webm"},
-			{"audio/ogg", "audio/ogg"},
-			{"Audio/Wav; codecs=PCM", "audio/wav"},
-			{"audio/ogg; codecs=opus", "audio/ogg"},
-			{"AUDIO/MPEG", "audio/mpeg"},
-		}
-		for _, tc := range cases {
-			t.Run(tc.declared, func(t *testing.T) {
-				srv := newV6RIServer(http.StatusOK, payload)
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newV6RIServer(http.StatusOK, tc.payload)
 				defer srv.close()
 				p := v6riProvider(srv.srv.URL + "/v1/")
 
-				att := v6riAtt("audio", tc.declared, "audio.dat", srv.srv.URL+"/audio.dat", 0)
+				att := v6riAtt("image", tc.declared, "photo.png", srv.srv.URL+"/photo.png?sig=v6ri_signed", 0)
 				part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
 				require.Empty(t, reason)
-				assert.Equal(t, len(payload), accepted, "áudio inline debita os bytes reais do GET")
+				assert.Equal(t, len(tc.payload), accepted, "imagem inline debita os bytes reais do GET")
+				assert.Equal(t, 1, srv.count(), "um GET por imagem inline")
 
-				prefix := "data:" + tc.canonical + ";base64,"
+				prefix := "data:" + tc.wantMIME + ";base64,"
 				obj := v6riPartObject(t, part)
-				audioURL, ok := obj["audio_url"].(string)
-				require.True(t, ok, "audio_url deve ser string")
-				assert.True(t, strings.HasPrefix(audioURL, prefix), "prefixo data URL canônico: %q", audioURL)
-				decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(audioURL, prefix))
-				require.NoError(t, err, "audio_url deve ser base64 padrão")
-				assert.Equal(t, payload, decoded, "audio_url decodifica para os bytes do GET")
-
 				assert.Equal(t, map[string]any{
-					"type":      "input_audio",
-					"audio_url": prefix + base64.StdEncoding.EncodeToString(payload),
-					"format":    map[string]any{"type": tc.canonical},
+					"type":      "input_image",
+					"image_url": prefix + base64.StdEncoding.EncodeToString(tc.payload),
 				}, obj)
-				assert.Equal(t, 1, srv.count(), "um GET por áudio")
+				assert.NotContains(t, obj, "file_url", "wire nunca emite file_url")
+				imageURL, ok := obj["image_url"].(string)
+				require.True(t, ok, "image_url deve ser string")
+				assert.Equal(t, tc.payload, v6riDecodeDataURL(t, imageURL, prefix))
+				raw, err := json.Marshal(part)
+				require.NoError(t, err)
+				assert.NotContains(t, string(raw), att.URL, "wire nunca leva a URL do Linktor")
 			})
 		}
 	})
 
-	t.Run("audio_limite_50mib", func(t *testing.T) {
+	t.Run("file_inline", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			kind         string
+			declared     string
+			filename     string
+			payload      []byte
+			wantMIME     string
+			wantFilename string
+		}{
+			{"pdf", "document", "application/pdf", "report final.pdf", pdfPayload, "application/pdf", "report final.pdf"},
+			{"sanitized_name", "document", "application/pdf", "../a b;.pdf", pdfPayload, "application/pdf", media.SafeFilename("../a b;.pdf")},
+			{"fallback_pdf", "document", "application/pdf", "", pdfPayload, "application/pdf", "document.pdf"},
+			{"not_pdf_zip", "document", "application/zip", "archive.zip", zipPayload, "application/zip", "archive.zip"},
+			{"fallback_bin", "document", "application/zip", "", zipPayload, "application/zip", "document.bin"},
+			{"video_as_file", "video", "video/mp4", "clip.mp4", plainPayload, "video/mp4", "clip.mp4"},
+			{"unknown_kind", "sticker", "", "", undetectable, "application/octet-stream", "document.bin"},
+			{"empty_kind_pdf", "", "application/pdf", "doc.pdf", pdfPayload, "application/pdf", "doc.pdf"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newV6RIServer(http.StatusOK, tc.payload)
+				defer srv.close()
+				p := v6riProvider(srv.srv.URL + "/v1/")
+
+				att := v6riAtt(tc.kind, tc.declared, tc.filename, srv.srv.URL+"/asset.dat?sig=v6ri_signed", 0)
+				part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
+				require.Empty(t, reason)
+				assert.Equal(t, len(tc.payload), accepted, "arquivo inline debita os bytes reais do GET")
+				assert.Equal(t, 1, srv.count(), "um GET por arquivo inline")
+
+				prefix := "data:" + tc.wantMIME + ";base64,"
+				obj := v6riPartObject(t, part)
+				assert.Equal(t, map[string]any{
+					"type":      "input_file",
+					"file_data": prefix + base64.StdEncoding.EncodeToString(tc.payload),
+					"filename":  tc.wantFilename,
+				}, obj)
+				assert.NotContains(t, obj, "file_url", "input_file nunca leva file_url")
+				fileData, ok := obj["file_data"].(string)
+				require.True(t, ok, "file_data deve ser string")
+				assert.Equal(t, tc.payload, v6riDecodeDataURL(t, fileData, prefix))
+				raw, err := json.Marshal(part)
+				require.NoError(t, err)
+				assert.NotContains(t, string(raw), att.URL, "wire nunca leva a URL do Linktor")
+			})
+		}
+	})
+
+	t.Run("audio_matrix", func(t *testing.T) {
+		paddingPayload := v6riPayload(62) // 62 bytes exercita o padding do base64 padrão
+		cases := []struct {
+			name     string
+			declared string
+			payload  []byte
+			want     string
+		}{
+			{"wav", "audio/wav", paddingPayload, "audio/wav"},
+			{"x_wav", "audio/x-wav", paddingPayload, "audio/wav"},
+			{"mpeg", "audio/mpeg", paddingPayload, "audio/mpeg"},
+			{"mp3", "audio/mp3", paddingPayload, "audio/mpeg"},
+			{"mp4", "audio/mp4", paddingPayload, "audio/mp4"},
+			{"webm", "audio/webm", paddingPayload, "audio/webm"},
+			{"ogg", "audio/ogg", paddingPayload, "audio/ogg"},
+			{"wav_case_parameters", "Audio/Wav; codecs=PCM", paddingPayload, "audio/wav"},
+			{"ogg_codecs_opus", "audio/ogg; codecs=opus", paddingPayload, "audio/ogg"},
+			{"upper_mpeg", "AUDIO/MPEG", paddingPayload, "audio/mpeg"},
+			{"opus_inline", "audio/opus", paddingPayload, "audio/opus"},
+			{"aac_inline", "audio/aac", paddingPayload, "audio/aac"},
+			{"empty_detects_wav", "", wavPayload, "audio/wav"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newV6RIServer(http.StatusOK, tc.payload)
+				defer srv.close()
+				p := v6riProvider(srv.srv.URL + "/v1/")
+
+				att := v6riAtt("audio", tc.declared, "audio.dat", srv.srv.URL+"/audio.dat?sig=v6ri_signed", 0)
+				part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
+				require.Empty(t, reason)
+				assert.Equal(t, len(tc.payload), accepted, "áudio inline debita os bytes reais do GET")
+				assert.Equal(t, 1, srv.count(), "um GET por áudio")
+
+				prefix := "data:" + tc.want + ";base64,"
+				obj := v6riPartObject(t, part)
+				assert.Equal(t, map[string]any{
+					"type":      "input_audio",
+					"audio_url": prefix + base64.StdEncoding.EncodeToString(tc.payload),
+					"format":    map[string]any{"type": tc.want},
+				}, obj)
+				assert.NotContains(t, obj, "file_url", "wire nunca emite file_url")
+				audioURL, ok := obj["audio_url"].(string)
+				require.True(t, ok, "audio_url deve ser string")
+				assert.Equal(t, tc.payload, v6riDecodeDataURL(t, audioURL, prefix))
+				raw, err := json.Marshal(part)
+				require.NoError(t, err)
+				assert.NotContains(t, string(raw), att.URL, "wire nunca leva a URL do Linktor")
+			})
+		}
+	})
+
+	t.Run("audio_cap_50mib", func(t *testing.T) {
 		const prefix = "data:audio/wav;base64,"
 		maxRaw := 3 * ((media.ResponsesAudioMaxBytes - len(prefix)) / 4)
 
@@ -226,29 +285,28 @@ func TestV6ResponsesInput(t *testing.T) {
 		assert.Equal(t, media.ResponsesAudioMaxBytes-2, len(prefix)+base64.StdEncoding.EncodedLen(maxRaw),
 			"maxRaw é o maior tamanho bruto que cabe")
 
-		big := v6riPayload(maxRaw)
-		srvFits := newV6RIServer(http.StatusOK, big)
+		big := v6riPayload(maxRaw + 1)
+		srvFits := newV6RIServer(http.StatusOK, big[:maxRaw])
 		defer srvFits.close()
-		srvOver := newV6RIServer(http.StatusOK, v6riPayload(maxRaw+1))
+		srvOver := newV6RIServer(http.StatusOK, big)
 		defer srvOver.close()
 		p := v6riProvider(srvFits.srv.URL + "/v1/")
 
 		// Tamanho desconhecido (SizeBytes=0): o veredito vem do comprimento
 		// real depois do GET.
-		att := v6riAtt("audio", "audio/wav", "audio.wav", srvFits.srv.URL+"/audio.wav", 0)
-		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
+		attFits := v6riAtt("audio", "audio/wav", "audio.wav", srvFits.srv.URL+"/audio.wav", 0)
+		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, attFits, media.MaxMediaBytes)
 		require.Empty(t, reason)
 		assert.Equal(t, maxRaw, accepted)
 		assert.Equal(t, 1, srvFits.count())
 		obj := v6riPartObject(t, part)
 		assert.Equal(t, "input_audio", obj["type"])
+		assert.Equal(t, map[string]any{"type": "audio/wav"}, obj["format"])
 		audioURL, ok := obj["audio_url"].(string)
-		require.True(t, ok)
-		assert.True(t, strings.HasPrefix(audioURL, prefix))
+		require.True(t, ok, "audio_url deve ser string")
+		assert.True(t, strings.HasPrefix(audioURL, prefix), "prefixo data URL canônico: %q", audioURL)
 		assert.LessOrEqual(t, len(audioURL), media.ResponsesAudioMaxBytes, "audio_url codificado cabe em 50 MiB")
-		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(audioURL, prefix))
-		require.NoError(t, err)
-		assert.Equal(t, big, decoded, "audio_url decodifica para os bytes do GET")
+		assert.Equal(t, big[:maxRaw], v6riDecodeDataURL(t, audioURL, prefix), "audio_url decodifica para os bytes do GET")
 
 		part, accepted, reason = p.mapResponsesAttachment(v6riCtx(t), req,
 			v6riAtt("audio", "audio/wav", "audio.wav", srvOver.srv.URL+"/audio.wav", 0), media.MaxMediaBytes)
@@ -269,44 +327,103 @@ func TestV6ResponsesInput(t *testing.T) {
 			assert.Zero(t, srvDeclared.count(), "SizeBytes=%d é recusado antes do GET", declared)
 			srvDeclared.close()
 		}
+
+		// MIME declarado vazio: a checagem pré-GET é conservadora (só o
+		// SizeBytes bruto contra ResponsesAudioMaxBytes).
+		srvEmptyOver := newV6RIServer(http.StatusOK, wavPayload)
+		attEmptyOver := v6riAtt("audio", "", "audio.wav", srvEmptyOver.srv.URL+"/audio.wav", int64(media.ResponsesAudioMaxBytes)+1)
+		emptyPart, emptyAccepted, emptyReason := p.mapResponsesAttachment(v6riCtx(t), req, attEmptyOver, media.MaxMediaBytes)
+		assert.Nil(t, emptyPart, "MIME declarado vazio acima do teto bruto não produz parte")
+		assert.Zero(t, emptyAccepted, "MIME declarado vazio acima do teto bruto não consome saldo")
+		assert.Equal(t, "too_large", emptyReason)
+		assert.Zero(t, srvEmptyOver.count(), "MIME declarado vazio acima do teto bruto é recusado antes do GET")
+		srvEmptyOver.close()
+
+		// MIME declarado vazio com SizeBytes abaixo do teto bruto: o GET
+		// acontece e o veredito final usa o MIME detectado (audio/wav) e o
+		// tamanho real.
+		wavBig := append(append([]byte{}, wavPayload...), v6riPayload(maxRaw+1-len(wavPayload))...)
+		srvWavOver := newV6RIServer(http.StatusOK, wavBig)
+		defer srvWavOver.close()
+		srvWavFits := newV6RIServer(http.StatusOK, wavBig[:maxRaw])
+		defer srvWavFits.close()
+
+		attWavOver := v6riAtt("audio", "", "audio.wav", srvWavOver.srv.URL+"/audio.wav", int64(maxRaw+1))
+		part, accepted, reason = p.mapResponsesAttachment(v6riCtx(t), req, attWavOver, media.MaxMediaBytes)
+		assert.Nil(t, part, "+1 byte detectado não produz parte")
+		assert.Zero(t, accepted, "excesso detectado não consome saldo")
+		assert.Equal(t, "too_large", reason)
+		assert.Equal(t, 1, srvWavOver.count(), "MIME declarado vazio exige o GET para o veredito exato")
+
+		attWavFits := v6riAtt("audio", "", "audio.wav", srvWavFits.srv.URL+"/audio.wav", int64(maxRaw))
+		part, accepted, reason = p.mapResponsesAttachment(v6riCtx(t), req, attWavFits, media.MaxMediaBytes)
+		require.Empty(t, reason)
+		assert.Equal(t, maxRaw, accepted)
+		assert.Equal(t, 1, srvWavFits.count())
+		obj = v6riPartObject(t, part)
+		assert.Equal(t, map[string]any{"type": "audio/wav"}, obj["format"])
+		wavURL, ok := obj["audio_url"].(string)
+		require.True(t, ok, "audio_url deve ser string")
+		assert.True(t, strings.HasPrefix(wavURL, prefix), "prefixo usa o MIME detectado: %q", wavURL)
+		assert.LessOrEqual(t, len(wavURL), media.ResponsesAudioMaxBytes)
+		assert.Equal(t, wavBig[:maxRaw], v6riDecodeDataURL(t, wavURL, prefix))
 	})
 
-	t.Run("video_sem_debito", func(t *testing.T) {
-		srv := newV6RIServer(http.StatusOK, v6riPayload(64))
-		defer srv.close()
-		p := v6riProvider(srv.srv.URL + "/v1/")
+	t.Run("negatives", func(t *testing.T) {
+		t.Run("invalid_url_no_get", func(t *testing.T) {
+			for _, kind := range []string{"image", "document", "audio", "video"} {
+				srv := newV6RIServer(http.StatusOK, pngPayload)
+				p := v6riProvider(srv.srv.URL + "/v1/")
 
-		att := v6riAtt("video", "video/mp4", "clip.mp4", srv.srv.URL+"/clip.mp4", 0)
-		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-		assert.Nil(t, part)
-		assert.Zero(t, accepted, "vídeo não debita saldo")
-		assert.Equal(t, "unsupported_type", reason)
-		assert.Zero(t, srv.count(), "vídeo é recusado antes do GET")
-	})
+				att := v6riAtt(kind, "image/png", "asset.png", srv.srv.URL+"/asset.png#frag", 0)
+				part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
+				assert.Nil(t, part, kind)
+				assert.Zero(t, accepted, kind)
+				assert.Equal(t, "invalid_url", reason, kind)
+				assert.Zero(t, srv.count(), "URL inválida é recusada antes do GET: %s", kind)
+				srv.close()
+			}
+		})
 
-	t.Run("mime_audio_nao_aceito", func(t *testing.T) {
-		srv := newV6RIServer(http.StatusOK, v6riPayload(64))
-		defer srv.close()
-		p := v6riProvider(srv.srv.URL + "/v1/")
+		t.Run("empty_download", func(t *testing.T) {
+			for _, kind := range []string{"image", "document", "audio"} {
+				srv := newV6RIServer(http.StatusOK, nil)
+				p := v6riProvider(srv.srv.URL + "/v1/")
 
-		att := v6riAtt("audio", "audio/opus", "voz.opus", srv.srv.URL+"/voz.opus", 0)
-		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-		assert.Nil(t, part)
-		assert.Zero(t, accepted, "MIME não aceito não debita saldo")
-		assert.Equal(t, "unsupported_mime", reason)
-		assert.Zero(t, srv.count(), "MIME não aceito é recusado antes do GET")
-	})
+				att := v6riAtt(kind, "application/pdf", "asset.pdf", srv.srv.URL+"/asset.pdf", 0)
+				part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
+				assert.Nil(t, part, kind)
+				assert.Zero(t, accepted, kind)
+				assert.Equal(t, "empty_download", reason, kind)
+				assert.Equal(t, 1, srv.count(), kind)
+				srv.close()
+			}
+		})
 
-	t.Run("download_vazio", func(t *testing.T) {
-		srv := newV6RIServer(http.StatusOK, nil)
-		defer srv.close()
-		p := v6riProvider(srv.srv.URL + "/v1/")
+		t.Run("insufficient_balance", func(t *testing.T) {
+			payload := v6riPayload(64)
 
-		att := v6riAtt("audio", "audio/wav", "audio.wav", srv.srv.URL+"/audio.wav", 0)
-		part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, media.MaxMediaBytes)
-		assert.Nil(t, part)
-		assert.Zero(t, accepted, "download vazio não debita saldo")
-		assert.Equal(t, "empty_download", reason)
-		assert.Equal(t, 1, srv.count())
+			// Tamanho desconhecido: o tamanho real é conferido contra o saldo
+			// depois do GET.
+			srv := newV6RIServer(http.StatusOK, payload)
+			defer srv.close()
+			p := v6riProvider(srv.srv.URL + "/v1/")
+			att := v6riAtt("image", "image/png", "photo.png", srv.srv.URL+"/photo.png", 0)
+			part, accepted, reason := p.mapResponsesAttachment(v6riCtx(t), req, att, 10)
+			assert.Nil(t, part)
+			assert.Zero(t, accepted)
+			assert.Equal(t, "too_large", reason)
+			assert.Equal(t, 1, srv.count())
+
+			// Tamanho declarado acima do saldo: recusado antes do GET.
+			srvDeclared := newV6RIServer(http.StatusOK, payload)
+			defer srvDeclared.close()
+			attDeclared := v6riAtt("document", "application/pdf", "doc.pdf", srvDeclared.srv.URL+"/doc.pdf", 100)
+			part, accepted, reason = p.mapResponsesAttachment(v6riCtx(t), req, attDeclared, 10)
+			assert.Nil(t, part)
+			assert.Zero(t, accepted)
+			assert.Equal(t, "too_large", reason)
+			assert.Zero(t, srvDeclared.count(), "tamanho declarado acima do saldo é recusado antes do GET")
+		})
 	})
 }

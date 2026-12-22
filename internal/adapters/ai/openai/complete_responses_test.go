@@ -14,12 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/pkg/logger"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -27,7 +28,6 @@ const (
 	v6crModel     = "v13-modelo"
 	v6crRespModel = "v13-modelo-resposta"
 
-	v6crImageURL   = "https://cdn.v13.example/foto.png?sig=v13_signed_query"
 	v6crDocURL     = "https://cdn.v13.example/relatorio.pdf"
 	v6crVideoURL   = "https://cdn.v13.example/clip.mp4"
 	v6crOKImageURL = "https://cdn.v13.example/valida.png"
@@ -152,9 +152,10 @@ func v6crTextReq() *service.CompletionRequest {
 	}
 }
 
-// v6crImageReq é a entrada com um anexo imagem por URL: a primeira tentativa
-// envia parte de mídia e o 422 autoriza o único retry texto-only.
-func v6crImageReq() *service.CompletionRequest {
+// v6crImageReq é a entrada com um anexo imagem servido pelo servidor de teste:
+// a primeira tentativa baixa e envia a imagem inline em data URL e o 422
+// autoriza o único retry texto-only.
+func v6crImageReq(imageURL string) *service.CompletionRequest {
 	return &service.CompletionRequest{
 		Model: v6crModel,
 		Messages: []service.Message{{
@@ -165,7 +166,7 @@ func v6crImageReq() *service.CompletionRequest {
 				Type:     "image",
 				MimeType: "image/png",
 				Filename: "foto.png",
-				URL:      v6crImageURL,
+				URL:      imageURL,
 			}},
 		}},
 		MaxTokens:   3,
@@ -246,9 +247,15 @@ func TestV6CompleteResponses(t *testing.T) {
 		defer srv.close()
 		p := v6crProvider(srv.srv.URL)
 
+		png := v6crDecodeB64(t, v6crPNG)
+		mediaSrv := newV6RIServer(http.StatusOK, png)
+		defer mediaSrv.close()
+		attURL := mediaSrv.srv.URL + "/foto.png?sig=v13_signed_query"
+
 		start := time.Now()
-		resp, err := p.completeCustomResponses(v6crCtx(t), v6crImageReq(), v6crModel, 3, 0.9, start)
+		resp, err := p.completeCustomResponses(v6crCtx(t), v6crImageReq(attURL), v6crModel, 3, 0.9, start)
 		require.NoError(t, err)
+		assert.Equal(t, 1, mediaSrv.count(), "imagem inline é baixada uma vez, não no retry")
 
 		calls := srv.all()
 		require.Len(t, calls, 2, "422 com parte enviada permite um retry; depois 200")
@@ -258,7 +265,7 @@ func TestV6CompleteResponses(t *testing.T) {
 		}
 
 		// Corpo 1: multimodal. store:false explícito, clamp 3→16, nenhuma
-		// temperatura e parte de imagem com a URL original.
+		// temperatura e parte de imagem com data URL inline.
 		wire1 := v6crWire(t, calls[0].body)
 		assert.Equal(t, `"v13-modelo"`, string(wire1["model"]))
 		assert.Equal(t, "false", string(wire1["store"]), "store:false vai explícito")
@@ -292,7 +299,14 @@ func TestV6CompleteResponses(t *testing.T) {
 			}
 		}
 		assert.True(t, textFound, "texto presente antes das partes")
-		assert.Equal(t, v6crImageURL, imageURL, "imagem vai por URL original")
+		imagePrefix := "data:image/png;base64,"
+		assert.Equal(t, imagePrefix+v6crPNG, imageURL, "imagem vai inline em data URL")
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(imageURL, imagePrefix))
+		require.NoError(t, err, "image_url deve ser base64 padrão")
+		assert.Equal(t, png, decoded, "image_url decodifica para o payload da fixture")
+		assert.False(t, strings.Contains(calls[0].body, attURL), "primeiro POST não leva URL do anexo")
+		assert.False(t, strings.Contains(calls[0].body, "v13_signed_query"), "primeiro POST não leva query assinada")
+		assert.False(t, strings.Contains(calls[0].body, "file_url"), "wire de entrada nunca emite file_url")
 
 		// Corpo 2: retry texto-only com nota por parte retirada, história
 		// preservada e sem URL/mídia do anexo.
@@ -307,8 +321,9 @@ func TestV6CompleteResponses(t *testing.T) {
 		retryText := retry.Input[0].Content
 		assert.Contains(t, retryText, "ola", "história preservada no retry")
 		assert.NotEqual(t, "ola", retryText, "nota por parte retirada")
-		assert.False(t, strings.Contains(calls[1].body, v6crImageURL), "retry não leva URL do anexo")
+		assert.False(t, strings.Contains(calls[1].body, attURL), "retry não leva URL do anexo")
 		assert.False(t, strings.Contains(calls[1].body, "v13_signed_query"), "retry não leva query assinada")
+		assert.False(t, strings.Contains(calls[1].body, "data:"), "retry texto-only não leva mídia inline")
 
 		// Mapeamento da resposta incompleta.
 		assert.Equal(t, "ola", resp.Content)
@@ -319,7 +334,6 @@ func TestV6CompleteResponses(t *testing.T) {
 		assert.Equal(t, 5, resp.TokensUsed, "total ausente cai na soma 3+2")
 		assert.GreaterOrEqual(t, resp.LatencyMs, int64(0))
 
-		png := v6crDecodeB64(t, v6crPNG)
 		wav := v6crDecodeB64(t, v6crWAV)
 		require.Len(t, resp.Attachments, 4, "ordem: documento, vídeo, imagem, áudio")
 		assert.Equal(t, "document", resp.Attachments[0].Type)
