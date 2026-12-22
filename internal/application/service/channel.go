@@ -109,6 +109,9 @@ type ChannelService struct {
 	// calls registra as chamadas que a sessão WhatsApp embutida vê (o mesmo
 	// registro do bridge). Optional; nil ignora chamadas. See SetCallTracker.
 	calls *callsignal.Tracker
+	// rehost move a mídia inline (base64) da sessão WhatsApp embutida para o
+	// object store antes de publicar. Optional. See SetRehost.
+	rehost func(context.Context, *nats.InboundMessage)
 	// avatar guarda o ritmo por canal e o cliente HTTP da foto do contato.
 	// Ver GetContactAvatar.
 	avatar contactAvatarState
@@ -118,6 +121,22 @@ type ChannelService struct {
 // vale também para sessões conectadas antes da chamada.
 func (s *ChannelService) SetCallTracker(t *callsignal.Tracker) {
 	s.calls = t
+}
+
+const (
+	// maxInlineBytes é quanto anexo em base64 ainda cabe numa mensagem NATS (o
+	// broker aceita 1 MB por padrão), como no e-mail e no gateway.
+	maxInlineBytes = 600 << 10
+	// rehostTimeout limita a espera pelo object store: a sessão do WhatsApp
+	// entrega as mensagens em ordem, e um store lento prenderia as seguintes.
+	rehostTimeout = 30 * time.Second
+)
+
+// SetRehost registra o passo que move a mídia recebida pela sessão WhatsApp
+// embutida para o object store antes da publicação. Sem ele a mídia viaja
+// inteira na mensagem NATS, e um arquivo perto de 800 KB já estoura o limite.
+func (s *ChannelService) SetRehost(fn func(context.Context, *nats.InboundMessage)) {
+	s.rehost = fn
 }
 
 // ConnectPreparer readies a channel with its provider on Connect. It may set
@@ -1155,7 +1174,9 @@ func (s *ChannelService) publishWhatsAppInbound(ctx context.Context, channel *en
 			URL:      att.URL,
 			Filename: att.Filename,
 			MimeType: att.MimeType,
-			Metadata: att.Metadata,
+			// O tamanho sobrevive mesmo se os bytes forem descartados abaixo.
+			SizeBytes: att.SizeBytes,
+			Metadata:  att.Metadata,
 		})
 	}
 
@@ -1179,6 +1200,20 @@ func (s *ChannelService) publishWhatsAppInbound(ctx context.Context, channel *en
 	}
 	inbound.Metadata["sender_id"] = msg.SenderID
 	inbound.Metadata["sender_name"] = msg.SenderName
+
+	// A mídia chega em base64: fora da mensagem antes de publicar, senão o NATS
+	// recusa o payload e a mensagem inteira se perde.
+	if s.rehost != nil && len(inbound.Attachments) > 0 {
+		rehostCtx, cancel := context.WithTimeout(ctx, rehostTimeout)
+		s.rehost(rehostCtx, inbound)
+		cancel()
+	}
+	if dropped := nats.TrimInlineAttachments(inbound.Attachments, maxInlineBytes); len(dropped) > 0 {
+		logger.Warn("WhatsApp media too large for the queue and not stored; delivering the message without the bytes",
+			zap.String("channel_id", channel.ID),
+			zap.String("message_id", msg.ID),
+			zap.Int("attachments", len(dropped)))
+	}
 
 	// Publish to NATS
 	if err := s.producer.PublishInbound(ctx, inbound); err != nil {

@@ -659,6 +659,11 @@ func main() {
 	// Record channel connection lifecycle (connect/disconnect/logout/failures)
 	// to the observability log store for the admin channel-log viewer.
 	channelService.SetObservability(observabilityService)
+	// Mídia da sessão WhatsApp embutida chega em base64 e vai para o object
+	// store antes do NATS, como no e-mail e no bridge.
+	channelService.SetRehost(func(ctx context.Context, msg *nats.InboundMessage) {
+		rehostInboundMedia(ctx, mediaStore, channelRepo, msg)
+	})
 	// Optional allowlist of channel types this deployment may create/connect.
 	// LINKTOR_ENABLED_CHANNEL_TYPES="whatsapp_official,telegram,..." restricts to
 	// the channels that passed homologation; unset means all types are allowed.
