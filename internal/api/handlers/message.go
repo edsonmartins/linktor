@@ -138,6 +138,7 @@ func (h *MessageHandler) List(c *gin.Context) {
 // @Failure      400 {object} Response
 // @Failure      401 {object} Response
 // @Failure      404 {object} Response
+// @Failure      409 {object} Response "CHANNEL_DISCONNECTED: the WhatsApp session is down; nothing was sent"
 // @Router       /conversations/{id}/messages [post]
 func (h *MessageHandler) Send(c *gin.Context) {
 	tenantID := middleware.MustGetTenantID(c)
@@ -180,6 +181,8 @@ func (h *MessageHandler) Send(c *gin.Context) {
 		Content:        req.Content,
 		Metadata:       req.Metadata,
 		Attachments:    attachments,
+
+		RequireConnection: true,
 	}
 
 	message, err := h.messageService.Send(c.Request.Context(), input)

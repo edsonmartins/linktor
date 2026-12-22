@@ -33,6 +33,11 @@ type SendMessageInput struct {
 	Content     string
 	Metadata    map[string]string
 	Attachments []MessageAttachmentInput
+	// RequireConnection refuses the send when the channel's WhatsApp device
+	// session is down, instead of queueing a message that will only exhaust its
+	// retries. Set by the interactive route, where someone is waiting for the
+	// answer; automated senders leave it off and keep relying on the retries.
+	RequireConnection bool
 }
 
 // MessageAttachmentInput describes an already-uploaded attachment to attach to
@@ -180,6 +185,19 @@ func toOutboundAttachments(atts []*entity.MessageAttachment) []nats.AttachmentDa
 	return out
 }
 
+// deviceSessionDown reports whether the channel depends on a paired WhatsApp
+// device and that session is explicitly disconnected. Other channel types are
+// left out: they send without a live session, so their connection_status says
+// nothing about whether a message can go out.
+func deviceSessionDown(channel *entity.Channel) bool {
+	switch channel.Type {
+	case entity.ChannelTypeWhatsApp, entity.ChannelTypeWhatsAppUnofficial:
+		return channel.ConnectionStatus == entity.ConnectionStatusDisconnected
+	default:
+		return false
+	}
+}
+
 // Send sends a new message
 func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*entity.Message, error) {
 	if input.ConversationID == "" {
@@ -205,6 +223,10 @@ func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*en
 	}
 	if channel.TenantID != conversation.TenantID {
 		return nil, errors.New(errors.ErrCodeChannelNotFound, "channel not found")
+	}
+
+	if input.RequireConnection && deviceSessionDown(channel) {
+		return nil, errors.New(errors.ErrCodeChannelDisconnected, "channel is not connected")
 	}
 
 	// Get contact for recipient ID

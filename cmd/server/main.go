@@ -1007,7 +1007,14 @@ func main() {
 		// Observe the dead-letter stream so exhausted messages surface in the
 		// logs instead of dying silently.
 		dlqConsumer := nats.NewDLQConsumer(natsClient)
-		if err := dlqConsumer.Subscribe(ctx, nil); err != nil {
+		if err := dlqConsumer.Subscribe(ctx, func(ctx context.Context, dead *nats.DLQMessage) error {
+			_ = nats.LogDLQMessage(ctx, dead)
+			if outboundWorker == nil {
+				return nil
+			}
+			// A message that ran out of retries must end as failed, not pending.
+			return outboundWorker.HandleDeadLetter(ctx, dead)
+		}); err != nil {
 			logger.Warn("Failed to subscribe DLQ observer: " + err.Error())
 		}
 

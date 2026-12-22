@@ -194,6 +194,39 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 	return nil
 }
 
+// HandleDeadLetter closes the message whose delivery exhausted its retries.
+// Without it the row stayed "pending" forever: transient failures are never
+// recorded, and nothing else looks at the message once NATS gives up.
+//
+// Dead letters of other consumers are ignored. A returned error makes the DLQ
+// observer try again later.
+func (w *Worker) HandleDeadLetter(ctx context.Context, dead *nats.DLQMessage) error {
+	if dead == nil || !strings.HasPrefix(dead.Consumer, nats.ConsumerOutboundPrefix) {
+		return nil
+	}
+	var raw nats.OutboundMessage
+	if err := json.Unmarshal(dead.Data, &raw); err != nil || raw.ID == "" {
+		logger.Warn("outbound: dead letter without a readable message; nothing to mark as failed")
+		return nil
+	}
+	const reason = "delivery failed after exhausting retries"
+	msg := translate(&raw)
+	if msg.CampaignRecipientID != "" {
+		w.recordFailure(ctx, &raw, msg, reason, "")
+		return nil
+	}
+	if w.publisher == nil {
+		return nil
+	}
+	return w.publisher.PublishStatusUpdate(ctx, &nats.StatusUpdate{
+		MessageID:    raw.ID,
+		ChannelType:  raw.ChannelType,
+		Status:       "failed",
+		ErrorMessage: reason,
+		Timestamp:    time.Now(),
+	})
+}
+
 func (w *Worker) recordSuccess(ctx context.Context, raw *nats.OutboundMessage, msg *Message, receipt *Receipt) {
 	if msg.CampaignRecipientID != "" {
 		// Campaign sends have no Message row; update the recipient directly.

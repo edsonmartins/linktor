@@ -41,7 +41,7 @@ func NewDLQConsumer(client *Client) *DLQConsumer {
 // log-based alerting can pick it up.
 func (c *DLQConsumer) Subscribe(ctx context.Context, handler DLQHandler) error {
 	if handler == nil {
-		handler = logDLQMessage
+		handler = LogDLQMessage
 	}
 
 	stream, err := c.client.js.Stream(ctx, StreamDLQ)
@@ -104,9 +104,9 @@ func (c *DLQConsumer) Subscribe(ctx context.Context, handler DLQHandler) error {
 	return nil
 }
 
-// logDLQMessage is the default DLQ handler: it surfaces dead-lettered
+// LogDLQMessage is the default DLQ handler: it surfaces dead-lettered
 // messages in the logs at error level for alerting and triage.
-func logDLQMessage(_ context.Context, msg *DLQMessage) error {
+func LogDLQMessage(_ context.Context, msg *DLQMessage) error {
 	const maxPreview = 512
 	preview := string(msg.Data)
 	if len(preview) > maxPreview {
