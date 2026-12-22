@@ -3,10 +3,30 @@ package testutil
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/pkg/errors"
 )
+
+// cloneUser returns a detached copy so callers never alias the stored snapshot.
+func cloneUser(u *entity.User) *entity.User {
+	if u == nil {
+		return nil
+	}
+	v := *u
+	if u.AvatarURL != nil {
+		s := *u.AvatarURL
+		v.AvatarURL = &s
+	}
+	if u.LastLoginAt != nil {
+		t := *u.LastLoginAt
+		v.LastLoginAt = &t
+	}
+	return &v
+}
 
 // MockUserRepository is a mock implementation of repository.UserRepository
 type MockUserRepository struct {
@@ -25,7 +45,7 @@ func (m *MockUserRepository) Create(ctx context.Context, user *entity.User) erro
 	if m.ReturnError != nil {
 		return m.ReturnError
 	}
-	m.Users[user.ID] = user
+	m.Users[user.ID] = cloneUser(user)
 	return nil
 }
 
@@ -37,19 +57,28 @@ func (m *MockUserRepository) FindByID(ctx context.Context, id string) (*entity.U
 	if !ok {
 		return nil, fmt.Errorf("user not found: %s", id)
 	}
-	return user, nil
+	return cloneUser(user), nil
 }
 
 func (m *MockUserRepository) FindByEmail(ctx context.Context, email string) (*entity.User, error) {
 	if m.ReturnError != nil {
 		return nil, m.ReturnError
 	}
+	email = strings.TrimSpace(email)
+	var found *entity.User
 	for _, u := range m.Users {
-		if u.Email == email {
-			return u, nil
+		if !strings.EqualFold(u.Email, email) {
+			continue
+		}
+		if found == nil || u.TenantID < found.TenantID ||
+			(u.TenantID == found.TenantID && u.CreatedAt.Before(found.CreatedAt)) {
+			found = u
 		}
 	}
-	return nil, fmt.Errorf("user not found by email: %s", email)
+	if found == nil {
+		return nil, errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	return cloneUser(found), nil
 }
 
 func (m *MockUserRepository) FindByTenantAndEmail(ctx context.Context, tenantID, email string) (*entity.User, error) {
@@ -58,7 +87,7 @@ func (m *MockUserRepository) FindByTenantAndEmail(ctx context.Context, tenantID,
 	}
 	for _, u := range m.Users {
 		if u.TenantID == tenantID && u.Email == email {
-			return u, nil
+			return cloneUser(u), nil
 		}
 	}
 	return nil, fmt.Errorf("user not found: %s/%s", tenantID, email)
@@ -71,17 +100,74 @@ func (m *MockUserRepository) FindByTenant(ctx context.Context, tenantID string, 
 	var result []*entity.User
 	for _, u := range m.Users {
 		if u.TenantID == tenantID {
-			result = append(result, u)
+			result = append(result, cloneUser(u))
 		}
 	}
 	return result, int64(len(result)), nil
 }
 
+// Update mirrors the compatibility wrapper over UpdateProfile.
 func (m *MockUserRepository) Update(ctx context.Context, user *entity.User) error {
+	return m.UpdateProfile(ctx, user.ID, user.TenantID, &user.Name, &user.Role, user.AvatarURL)
+}
+
+func (m *MockUserRepository) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
+	return m.UpdateProfileWithStatus(ctx, id, tenantID, name, role, avatarURL, nil)
+}
+
+func (m *MockUserRepository) UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error {
 	if m.ReturnError != nil {
 		return m.ReturnError
 	}
-	m.Users[user.ID] = user
+	user, ok := m.Users[id]
+	if !ok || user.TenantID != tenantID {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	if name != nil {
+		user.Name = *name
+	}
+	if role != nil {
+		user.Role = *role
+	}
+	if avatarURL != nil {
+		s := *avatarURL
+		user.AvatarURL = &s
+	}
+	if status != nil {
+		user.Status = *status
+	}
+	user.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MockUserRepository) UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error {
+	if m.ReturnError != nil {
+		return m.ReturnError
+	}
+	user, ok := m.Users[id]
+	if !ok || user.TenantID != tenantID {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	user.PasswordHash = passwordHash
+	user.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MockUserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
+	return m.UpdateProfileWithStatus(ctx, id, tenantID, nil, nil, nil, &status)
+}
+
+func (m *MockUserRepository) UpdateLastLogin(ctx context.Context, id string, lastLoginAt time.Time) error {
+	if m.ReturnError != nil {
+		return m.ReturnError
+	}
+	user, ok := m.Users[id]
+	if !ok {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	t := lastLoginAt
+	user.LastLoginAt = &t
+	user.UpdatedAt = time.Now()
 	return nil
 }
 
@@ -113,7 +199,7 @@ func (m *MockUserRepository) FindAvailableAgents(ctx context.Context, tenantID, 
 	var result []*entity.User
 	for _, u := range m.Users {
 		if u.TenantID == tenantID && u.Role == entity.UserRoleAgent {
-			result = append(result, u)
+			result = append(result, cloneUser(u))
 		}
 	}
 	return result, nil
@@ -146,7 +232,7 @@ func (m *MockTenantRepository) FindByID(ctx context.Context, id string) (*entity
 	}
 	tenant, ok := m.Tenants[id]
 	if !ok {
-		return nil, fmt.Errorf("tenant not found: %s", id)
+		return nil, errors.New(errors.ErrCodeTenantNotFound, "tenant not found")
 	}
 	return tenant, nil
 }
@@ -160,7 +246,7 @@ func (m *MockTenantRepository) FindBySlug(ctx context.Context, slug string) (*en
 			return t, nil
 		}
 	}
-	return nil, fmt.Errorf("tenant not found by slug: %s", slug)
+	return nil, errors.New(errors.ErrCodeTenantNotFound, "tenant not found")
 }
 
 func (m *MockTenantRepository) Update(ctx context.Context, tenant *entity.Tenant) error {

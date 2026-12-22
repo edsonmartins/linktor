@@ -469,40 +469,18 @@ export async function deleteBotByName(request: APIRequestContext, name: string) 
   expect(response.ok()).toBeTruthy()
 }
 
-export async function getObservabilityLogs(request: APIRequestContext, query = 'limit=1') {
+export async function expectObservabilityDenied(
+  request: APIRequestContext,
+  path: 'logs?limit=1' | 'queue' | 'stats?period=day' | 'stats?period=week'
+) {
   const accessToken = await loginAsAdminApi(request)
-  const response = await request.get(apiPath(`/observability/logs?${query}`), {
+  const response = await request.get(apiPath(`/observability/${path}`), {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   })
 
-  expect(response.ok()).toBeTruthy()
-  return await response.json() as { logs: Array<{ id: string; level: string; source: string; message: string }>; total: number; has_more: boolean }
-}
-
-export async function getObservabilityQueue(request: APIRequestContext) {
-  const accessToken = await loginAsAdminApi(request)
-  const response = await request.get(apiPath('/observability/queue'), {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  })
-
-  expect(response.ok()).toBeTruthy()
-  return await response.json() as { streams: Array<{ name: string }>; total_messages: number; total_pending: number }
-}
-
-export async function getObservabilityStats(request: APIRequestContext, period: 'hour' | 'day' | 'week' = 'day') {
-  const accessToken = await loginAsAdminApi(request)
-  const response = await request.get(apiPath(`/observability/stats?period=${period}`), {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  })
-
-  expect(response.ok()).toBeTruthy()
-  return await response.json() as Record<string, unknown>
+  expect(response.status()).toBe(403)
 }
 
 export async function createKnowledgeItemByApi(

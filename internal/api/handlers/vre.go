@@ -10,20 +10,24 @@ import (
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
 )
 
 // VREHandler handles VRE endpoints
 type VREHandler struct {
 	vreService *service.VREService
 	producer   nats.Publisher
+	channels   repository.ChannelRepository
 }
 
 // NewVREHandler creates a new VRE handler
-func NewVREHandler(vreService *service.VREService, producer nats.Publisher) *VREHandler {
+func NewVREHandler(vreService *service.VREService, producer nats.Publisher, channels repository.ChannelRepository) *VREHandler {
 	return &VREHandler{
 		vreService: vreService,
 		producer:   producer,
+		channels:   channels,
 	}
 }
 
@@ -135,6 +139,20 @@ func (h *VREHandler) RenderAndSend(c *gin.Context) {
 	}
 	if req.Channel == "" || req.ChannelID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "channel and channel_id are required"})
+		return
+	}
+
+	channel, err := h.channels.FindByID(c.Request.Context(), req.ChannelID)
+	if err != nil {
+		if apperrors.IsNotFound(err) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load channel"})
+		return
+	}
+	if channel == nil || channel.TenantID != tenantID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "channel_id does not belong to authenticated tenant"})
 		return
 	}
 

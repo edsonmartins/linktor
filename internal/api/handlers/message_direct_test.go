@@ -29,6 +29,7 @@ type directSendDeps struct {
 	producer    *testutil.MockProducer
 	sandbox     *testutil.MockSandboxAllowlistRepository
 	idempotency *testutil.MockMessageIdempotencyRepository
+	tenants     *testutil.MockTenantRepository
 }
 
 func setupDirectSend() *directSendDeps {
@@ -39,8 +40,10 @@ func setupDirectSend() *directSendDeps {
 	producer := testutil.NewMockProducer()
 	sandbox := testutil.NewMockSandboxAllowlistRepository()
 	idem := testutil.NewMockMessageIdempotencyRepository()
+	tenants := testutil.NewMockTenantRepository()
+	tenants.Tenants["tenant-1"] = &entity.Tenant{ID: "tenant-1", Status: "active"}
 
-	svc := service.NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := service.NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, tenants)
 	svc.SetSandboxAllowlist(sandbox)
 	svc.SetIdempotencyStore(idem)
 
@@ -53,6 +56,7 @@ func setupDirectSend() *directSendDeps {
 		producer:    producer,
 		sandbox:     sandbox,
 		idempotency: idem,
+		tenants:     tenants,
 	}
 }
 
@@ -814,6 +818,37 @@ type reserveSpy struct {
 func (s *reserveSpy) Reserve(ctx context.Context, tenantID, key, messageID string) (string, error) {
 	s.calls++
 	return s.MockMessageIdempotencyRepository.Reserve(ctx, tenantID, key, messageID)
+}
+
+func TestDirectTenant(t *testing.T) {
+	d := setupDirectSend()
+	seedConnectedChannel(d.channels, "ch", "tenant-1", entity.ChannelTypeWhatsApp)
+	spy := &reserveSpy{MockMessageIdempotencyRepository: d.idempotency}
+	d.handler.messageService.SetIdempotencyStore(spy)
+	body := map[string]interface{}{"channel_id": "ch", "to": "+5511888887777", "text": "oi",
+		"metadata": map[string]string{"idempotency_key": "event"}}
+	tenant := d.tenants.Tenants["tenant-1"]
+	tenant.Status = "suspended"
+	w, resp := postDirectSend(d, body)
+	require.Equal(t, 403, w.Code)
+	require.NotNil(t, resp.Error)
+	require.Equal(t, "FORBIDDEN", resp.Error.Code)
+	require.Zero(t, spy.calls)
+	require.Empty(t, d.messages.Messages)
+	require.Empty(t, d.producer.OutboundMessages)
+	require.Empty(t, d.contacts.Contacts)
+	require.Empty(t, d.contacts.Identities)
+	require.Empty(t, d.convos.Conversations)
+	require.Empty(t, d.idempotency.Reservations)
+	tenant.Status = "active"
+	w, _ = postDirectSend(d, body)
+	require.Equal(t, 202, w.Code)
+	tenant.Status = "suspended"
+	w, _ = postDirectSend(d, body)
+	require.Equal(t, 403, w.Code)
+	require.Equal(t, 1, spy.calls)
+	require.Len(t, d.messages.Messages, 1)
+	require.Len(t, d.producer.OutboundMessages, 1)
 }
 
 func TestDirectSend_RejectsAttachmentOverChannelLimit(t *testing.T) {

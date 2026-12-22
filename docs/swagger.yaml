@@ -857,6 +857,18 @@ definitions:
         type: integer
       custom_api_key:
         type: string
+      custom_api_key_revision:
+        description: |-
+          CustomAPIKeyRevision is a non-secret counter advanced by the SQL UPDATE
+          whenever the stored custom credential changes. The admin echoes it back
+          on save so a cross-session token replacement cannot ride an old probe
+          success (the backend 409s instead). Never holds key material.
+        type: integer
+      custom_api_style:
+        description: |-
+          CustomAPIStyle selects the custom endpoint API: "chat_completions" or
+          "responses". Empty means the legacy default chat_completions.
+        type: string
       custom_base_url:
         description: |-
           Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured
@@ -883,6 +895,12 @@ definitions:
         type: integer
       max_tokens:
         type: integer
+      provider_api_key:
+        description: |-
+          ProviderAPIKey is a per-bot credential override for the bot's provider,
+          encrypted at rest by BotRepository (when an encryptor is configured)
+          and redacted from API responses by Bot.MarshalJSON.
+        type: string
       system_prompt:
         type: string
       temperature:
@@ -1928,6 +1946,12 @@ definitions:
     properties:
       created_at:
         type: string
+      delivery_error:
+        type: string
+      delivery_external_id:
+        type: string
+      delivery_status:
+        type: string
       filename:
         type: string
       id:
@@ -1940,6 +1964,8 @@ definitions:
         type: object
       mime_type:
         type: string
+      position:
+        type: integer
       size_bytes:
         type: integer
       thumbnail_url:
@@ -2070,6 +2096,18 @@ definitions:
         description: Conversation Metrics
         type: integer
     type: object
+  entity.Plan:
+    enum:
+    - free
+    - starter
+    - professional
+    - enterprise
+    type: string
+    x-enum-varnames:
+    - PlanFree
+    - PlanStarter
+    - PlanProfessional
+    - PlanEnterprise
   entity.QueueStats:
     properties:
       streams:
@@ -2491,6 +2529,29 @@ definitions:
     - TemplateStatusReinstated
     - TemplateStatusLimitExceeded
     - TemplateStatusArchived
+  entity.Tenant:
+    properties:
+      created_at:
+        type: string
+      id:
+        type: string
+      limits:
+        $ref: '#/definitions/entity.TenantLimits'
+      name:
+        type: string
+      plan:
+        $ref: '#/definitions/entity.Plan'
+      settings:
+        additionalProperties:
+          type: string
+        type: object
+      slug:
+        type: string
+      status:
+        $ref: '#/definitions/entity.TenantStatus'
+      updated_at:
+        type: string
+    type: object
   entity.TenantBrandConfig:
     properties:
       accent_color:
@@ -2529,6 +2590,27 @@ definitions:
         description: '#2C3E50'
         type: string
     type: object
+  entity.TenantLimits:
+    properties:
+      max_channels:
+        type: integer
+      max_contacts:
+        type: integer
+      max_messages_per_month:
+        type: integer
+      max_users:
+        type: integer
+    type: object
+  entity.TenantStatus:
+    enum:
+    - active
+    - suspended
+    - cancelled
+    type: string
+    x-enum-varnames:
+    - TenantStatusActive
+    - TenantStatusSuspended
+    - TenantStatusCancelled
   entity.Tool:
     properties:
       _meta:
@@ -2595,6 +2677,16 @@ definitions:
     - TransitionConditionContains
     - TransitionConditionRegex
     - TransitionConditionEntity
+  entity.UserStatus:
+    enum:
+    - active
+    - inactive
+    - suspended
+    type: string
+    x-enum-varnames:
+    - UserStatusActive
+    - UserStatusInactive
+    - UserStatusSuspended
   entity.VRENodeConfig:
     properties:
       caption:
@@ -2726,9 +2818,30 @@ definitions:
       reason:
         type: string
     type: object
+  handlers.CreateAdminTenantRequest:
+    properties:
+      name:
+        maxLength: 255
+        type: string
+      settings:
+        additionalProperties:
+          type: string
+        type: object
+      slug:
+        maxLength: 100
+        type: string
+    required:
+    - name
+    - slug
+    type: object
   handlers.CreateBotRequest:
     properties:
       custom_api_key:
+        type: string
+      custom_api_style:
+        description: |-
+          CustomAPIStyle selects the OpenAI-compatible request shape
+          ("chat_completions" | "responses"); empty = legacy chat_completions.
         type: string
       custom_base_url:
         description: Custom provider (provider == "custom")
@@ -2741,6 +2854,12 @@ definitions:
         type: string
       provider:
         description: openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen
+        type: string
+      provider_api_key:
+        description: |-
+          ProviderAPIKey is the optional per-bot credential override for the
+          bot's provider. Not accepted for custom, which authenticates with
+          custom_api_key.
         type: string
       system_prompt:
         type: string
@@ -2896,6 +3015,21 @@ definitions:
     required:
     - name
     - type
+    type: object
+  handlers.CreatePlatformOwnerRequest:
+    properties:
+      email:
+        format: email
+        type: string
+      name:
+        type: string
+      password:
+        minLength: 8
+        type: string
+    required:
+    - email
+    - name
+    - password
     type: object
   handlers.CreateTemplateRequest:
     properties:
@@ -3110,6 +3244,30 @@ definitions:
       total_pages:
         type: integer
     type: object
+  handlers.OwnerPasswordRequest:
+    properties:
+      password:
+        minLength: 8
+        type: string
+    required:
+    - password
+    type: object
+  handlers.OwnerPasswordResponse:
+    properties:
+      message:
+        type: string
+    type: object
+  handlers.OwnerStatusRequest:
+    properties:
+      status:
+        allOf:
+        - $ref: '#/definitions/entity.UserStatus'
+        enum:
+        - active
+        - inactive
+    required:
+    - status
+    type: object
   handlers.PaginatedPagination:
     properties:
       page:
@@ -3272,14 +3430,39 @@ definitions:
       is_typing:
         type: boolean
     type: object
+  handlers.UpdateAdminTenantRequest:
+    properties:
+      name:
+        maxLength: 255
+        type: string
+      settings:
+        additionalProperties:
+          type: string
+        type: object
+      status:
+        allOf:
+        - $ref: '#/definitions/entity.TenantStatus'
+        enum:
+        - active
+        - suspended
+        - cancelled
+    type: object
   handlers.UpdateBotConfigRequest:
     properties:
+      clear_provider_api_key:
+        description: ClearProviderAPIKey explicitly removes the stored override.
+        type: boolean
       confidence_threshold:
         type: number
       context_window_size:
         type: integer
       custom_api_key:
         description: 'CustomAPIKey: empty or "__redacted__" preserves the stored token.'
+        type: string
+      custom_api_style:
+        description: |-
+          CustomAPIStyle selects the OpenAI-compatible request shape
+          ("chat_completions" | "responses"); nil keeps the stored value.
         type: string
       custom_base_url:
         type: string
@@ -3294,6 +3477,10 @@ definitions:
       max_tokens:
         type: integer
       model:
+        type: string
+      provider_api_key:
+        description: 'ProviderAPIKey: empty or "__redacted__" preserves the stored
+          override.'
         type: string
       system_prompt:
         type: string
@@ -3310,8 +3497,21 @@ definitions:
     type: object
   handlers.UpdateBotRequest:
     properties:
+      clear_provider_api_key:
+        description: ClearProviderAPIKey explicitly removes the stored override.
+        type: boolean
       custom_api_key:
         description: 'CustomAPIKey: empty or "__redacted__" preserves the stored token.'
+        type: string
+      custom_api_key_revision:
+        description: |-
+          CustomAPIKeyRevision echoes the revision of the stored credential loaded
+          with the bot; when set, a mismatch rejects the write with a conflict.
+        type: integer
+      custom_api_style:
+        description: |-
+          CustomAPIStyle selects the OpenAI-compatible request shape
+          ("chat_completions" | "responses"); nil keeps the stored value.
         type: string
       custom_base_url:
         description: Custom provider (provider == "custom")
@@ -3324,7 +3524,20 @@ definitions:
         type: string
       name:
         type: string
+      original_custom_api_style:
+        type: string
+      original_custom_base_url:
+        description: |-
+          OriginalCustomBaseURL and OriginalCustomAPIStyle carry the raw loaded
+          endpoint settings the caller's probe was bound to. When present, a
+          concurrent stored URL/style change rejects the write with a conflict;
+          omitted, the guard stays off.
+        type: string
       provider:
+        type: string
+      provider_api_key:
+        description: 'ProviderAPIKey: empty or "__redacted__" preserves the stored
+          override.'
         type: string
       system_prompt:
         type: string
@@ -3444,8 +3657,16 @@ definitions:
       name:
         type: string
       role:
+        enum:
+        - agent
+        - supervisor
+        - admin
         type: string
       status:
+        enum:
+        - active
+        - inactive
+        - suspended
         type: string
     type: object
   handlers.UploadAttachmentResponse:
@@ -3901,6 +4122,427 @@ info:
   title: Linktor API
   version: "1.0"
 paths:
+  /admin/tenants:
+    get:
+      parameters:
+      - default: 1
+        description: Page
+        in: query
+        minimum: 1
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        maximum: 100
+        minimum: 1
+        name: page_size
+        type: integer
+      - description: Status
+        enum:
+        - active
+        - suspended
+        - cancelled
+        in: query
+        name: status
+        type: string
+      - description: Literal case-insensitive name or slug
+        in: query
+        name: q
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/entity.Tenant'
+                  type: array
+                meta:
+                  $ref: '#/definitions/handlers.MetaResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: List tenants for platform super_admin
+      tags:
+      - admin-tenants
+    post:
+      consumes:
+      - application/json
+      description: Platform super_admin only. Lowercase slug with single hyphens;
+        plan is forbidden.
+      parameters:
+      - description: Tenant
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.CreateAdminTenantRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/entity.Tenant'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Create a free active tenant
+      tags:
+      - admin-tenants
+  /admin/tenants/{id}:
+    get:
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/entity.Tenant'
+              type: object
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Get a tenant for platform super_admin
+      tags:
+      - admin-tenants
+    put:
+      consumes:
+      - application/json
+      description: Omitted fields stay unchanged. Settings replace the entire map.
+        Slug, plan and limits are forbidden.
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Partial update
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.UpdateAdminTenantRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/entity.Tenant'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Update, suspend or reactivate a tenant as platform super_admin
+      tags:
+      - admin-tenants
+  /admin/tenants/{id}/owner:
+    get:
+      description: Returns the owner of a tenant, including inactive owners
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Get tenant owner
+      tags:
+      - platform
+    post:
+      consumes:
+      - application/json
+      description: Creates the initial owner for a tenant; tenant_id and role in the
+        body are ignored
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Initial owner
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.CreatePlatformOwnerRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "402":
+          description: Payment Required
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Create tenant owner
+      tags:
+      - platform
+  /admin/tenants/{id}/owner/password:
+    put:
+      consumes:
+      - application/json
+      description: Sets a new owner password without the current one
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: New password
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.OwnerPasswordRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.OwnerPasswordResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Reset tenant owner password
+      tags:
+      - platform
+  /admin/tenants/{id}/owner/status:
+    put:
+      consumes:
+      - application/json
+      description: Toggles the owner login status; role in the body is ignored
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Owner status
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.OwnerStatusRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Activate or deactivate tenant owner
+      tags:
+      - platform
   /ai/custom-models:
     post:
       consumes:

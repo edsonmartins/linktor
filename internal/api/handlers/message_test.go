@@ -34,8 +34,10 @@ func setupMessageHandler() (
 	channelRepo := testutil.NewMockChannelRepository()
 	contactRepo := testutil.NewMockContactRepository()
 	producer := testutil.NewMockProducer()
+	tenants := testutil.NewMockTenantRepository()
+	tenants.Tenants["tenant-1"] = &entity.Tenant{ID: "tenant-1", Status: "active"}
 
-	svc := service.NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := service.NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, tenants)
 	handler := NewMessageHandler(svc)
 
 	return handler, msgRepo, convRepo, channelRepo, contactRepo, producer

@@ -13,6 +13,8 @@ import {
 import { cn } from '@/lib/utils'
 import { queryKeys } from '@/lib/query'
 import { api } from '@/lib/api'
+import { isSuperAdmin } from '@/lib/rbac'
+import { useUser } from '@/stores/auth-store'
 import type { Channel, LogsResponse, LogLevel, LogSource } from '@/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -56,6 +58,9 @@ export function ChannelLogsViewer() {
   const t = useTranslations('observability')
   const tCommon = useTranslations('common')
 
+  const user = useUser()
+  const isPlatform = isSuperAdmin(user?.role)
+
   const [level, setLevel] = useState<LogLevel | ''>('')
   const [source, setSource] = useState<LogSource | ''>('')
   const [channelId, setChannelId] = useState<string>('')
@@ -65,6 +70,7 @@ export function ChannelLogsViewer() {
   const { data: channels } = useQuery({
     queryKey: queryKeys.channels.list(),
     queryFn: () => api.get<Channel[]>('/channels'),
+    enabled: !isPlatform && !!user,
   })
 
   const queryParams: Record<string, string> = {
@@ -152,25 +158,27 @@ export function ChannelLogsViewer() {
             </SelectContent>
           </Select>
 
-          <Select
-            value={channelId || 'all'}
-            onValueChange={(v) => {
-              setChannelId(v === 'all' ? '' : v)
-              setOffset(0)
-            }}
-          >
-            <SelectTrigger className="w-[200px]">
-              <SelectValue placeholder={t('channel')} />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{t('allChannels')}</SelectItem>
-              {channels?.map((channel) => (
-                <SelectItem key={channel.id} value={channel.id}>
-                  {channel.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {!isPlatform && (
+            <Select
+              value={channelId || 'all'}
+              onValueChange={(v) => {
+                setChannelId(v === 'all' ? '' : v)
+                setOffset(0)
+              }}
+            >
+              <SelectTrigger className="w-[200px]">
+                <SelectValue placeholder={t('channel')} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t('allChannels')}</SelectItem>
+                {channels?.map((channel) => (
+                  <SelectItem key={channel.id} value={channel.id}>
+                    {channel.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
         </div>
       </CardHeader>
 

@@ -47,12 +47,15 @@ func (r *ObservabilityRepository) GetLogs(ctx context.Context, filter entity.Mes
 	baseQuery := `
 		FROM message_logs ml
 		LEFT JOIN channels ch ON ch.id = ml.channel_id
-		WHERE ml.tenant_id = $1
-		  AND ml.created_at >= $2
-		  AND ml.created_at <= $3
+		WHERE ml.created_at >= $1
+		  AND ml.created_at <= $2
 	`
-	args := []interface{}{filter.TenantID, filter.StartDate, filter.EndDate}
-	argIdx := 4
+	args := []interface{}{filter.StartDate, filter.EndDate}
+	if filter.TenantID != "" {
+		baseQuery += ` AND ml.tenant_id = $3`
+		args = append(args, filter.TenantID)
+	}
+	argIdx := len(args) + 1
 
 	if filter.ChannelID != "" {
 		baseQuery += ` AND ml.channel_id = $` + string(rune('0'+argIdx))
@@ -203,7 +206,7 @@ func (r *ObservabilityRepository) GetSystemStats(ctx context.Context, filter ent
 			COUNT(*) FILTER (WHERE connection_status = 'connected') as connected,
 			COUNT(*) FILTER (WHERE connection_status != 'connected') as disconnected
 		FROM channels
-		WHERE tenant_id = $1
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid)
 	`
 	var channelStats entity.ChannelStats
 	if err := r.db.Pool.QueryRow(ctx, channelQuery, filter.TenantID).Scan(
@@ -221,7 +224,7 @@ func (r *ObservabilityRepository) GetSystemStats(ctx context.Context, filter ent
 			COUNT(*) FILTER (WHERE status = 'resolved' AND resolved_at >= NOW() - INTERVAL '24 hours') as resolved_today,
 			COUNT(*) FILTER (WHERE status = 'pending') as pending
 		FROM conversations
-		WHERE tenant_id = $1
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid)
 	`
 	var convStats entity.ConversationStats
 	if err := r.db.Pool.QueryRow(ctx, convQuery, filter.TenantID).Scan(
@@ -235,11 +238,11 @@ func (r *ObservabilityRepository) GetSystemStats(ctx context.Context, filter ent
 	// Get response time stats
 	rtQuery := `
 		SELECT
-			COALESCE(AVG(EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0) as avg_ms,
-			COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0) as p95_ms,
-			COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0) as p99_ms
+			COALESCE(AVG(EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0)::bigint AS avg_ms,
+			COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0)::bigint AS p95_ms,
+			COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (first_reply_at - created_at)) * 1000), 0)::bigint AS p99_ms
 		FROM conversations
-		WHERE tenant_id = $1
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid)
 		  AND first_reply_at IS NOT NULL
 		  AND created_at >= NOW() - INTERVAL '24 hours'
 	`
@@ -249,8 +252,7 @@ func (r *ObservabilityRepository) GetSystemStats(ctx context.Context, filter ent
 		&rtStats.P95Ms,
 		&rtStats.P99Ms,
 	); err != nil {
-		// Ignore errors for percentile calculation if no data
-		rtStats = entity.ResponseTimeStats{}
+		return nil, err
 	}
 
 	return &entity.SystemStats{
@@ -280,8 +282,8 @@ func (r *ObservabilityRepository) GetMessageStats(ctx context.Context, tenantID 
 		SELECT COUNT(*)
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.tenant_id = $1
-		  AND m.created_at >= NOW() - $2::INTERVAL
+		WHERE ($1::text = '' OR c.tenant_id = NULLIF($1::text, '')::uuid)
+		  AND m.created_at >= NOW() - $2::text::interval
 	`
 	var total int64
 	if err := r.db.Pool.QueryRow(ctx, totalQuery, tenantID, interval).Scan(&total); err != nil {
@@ -295,7 +297,7 @@ func (r *ObservabilityRepository) GetMessageStats(ctx context.Context, tenantID 
 			COUNT(*) as count
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.tenant_id = $1
+		WHERE ($1::text = '' OR c.tenant_id = NULLIF($1::text, '')::uuid)
 		  AND m.created_at >= NOW() - INTERVAL '24 hours'
 		GROUP BY DATE_TRUNC('hour', m.created_at)
 		ORDER BY hour
@@ -314,6 +316,9 @@ func (r *ObservabilityRepository) GetMessageStats(ctx context.Context, tenantID 
 		}
 		perHour = append(perHour, hc)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Get messages by channel
 	byChannelQuery := `
@@ -325,8 +330,8 @@ func (r *ObservabilityRepository) GetMessageStats(ctx context.Context, tenantID 
 		FROM channels ch
 		LEFT JOIN conversations c ON c.channel_id = ch.id
 		LEFT JOIN messages m ON m.conversation_id = c.id
-			AND m.created_at >= NOW() - $2::INTERVAL
-		WHERE ch.tenant_id = $1
+			AND m.created_at >= NOW() - $2::text::interval
+		WHERE ($1::text = '' OR ch.tenant_id = NULLIF($1::text, '')::uuid)
 		GROUP BY ch.id, ch.name, ch.type
 		ORDER BY count DESC
 	`
@@ -344,6 +349,9 @@ func (r *ObservabilityRepository) GetMessageStats(ctx context.Context, tenantID 
 		}
 		byChannel = append(byChannel, cc)
 	}
+	if err := channelRows.Err(); err != nil {
+		return nil, err
+	}
 
 	return &entity.MessageStats{
 		Total:     total,
@@ -359,7 +367,7 @@ func (r *ObservabilityRepository) GetErrorStats(ctx context.Context, tenantID st
 			COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '1 hour') as last_hour,
 			COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') as last_24h
 		FROM message_logs
-		WHERE tenant_id = $1 AND level = 'error'
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid) AND level = 'error'
 	`
 	var stats entity.ErrorStats
 	if err := r.db.Pool.QueryRow(ctx, query, tenantID).Scan(&stats.LastHour, &stats.Last24h); err != nil {
@@ -370,7 +378,7 @@ func (r *ObservabilityRepository) GetErrorStats(ctx context.Context, tenantID st
 	bySourceQuery := `
 		SELECT source, COUNT(*) as count
 		FROM message_logs
-		WHERE tenant_id = $1
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid)
 		  AND level = 'error'
 		  AND created_at >= NOW() - INTERVAL '24 hours'
 		GROUP BY source
@@ -397,8 +405,8 @@ func (r *ObservabilityRepository) GetErrorStats(ctx context.Context, tenantID st
 func (r *ObservabilityRepository) CleanupOldLogs(ctx context.Context, tenantID string, retentionDays int) (int64, error) {
 	query := `
 		DELETE FROM message_logs
-		WHERE tenant_id = $1
-		  AND created_at < NOW() - ($2 || ' days')::INTERVAL
+		WHERE ($1::text = '' OR tenant_id = NULLIF($1::text, '')::uuid)
+		  AND created_at < NOW() - make_interval(days => $2::int)
 	`
 	result, err := r.db.Pool.Exec(ctx, query, tenantID, retentionDays)
 	if err != nil {

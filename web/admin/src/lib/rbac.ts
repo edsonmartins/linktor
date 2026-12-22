@@ -3,18 +3,25 @@
  * surface features the API will reject with 403.
  *
  * Source of truth is the backend: routes guarded by RequireRole("admin","owner")
- * are admin-only (users/team, roles, audit logs, observability, api keys,
- * tenant + operational settings updates). Everything else is available to all
- * authenticated roles. Keep this list in sync with cmd/server/main.go.
+ * are admin-only (users/team, roles, audit logs, sandbox allowlist). Routes
+ * guarded by RequireRole("super_admin") are platform-only (tenants,
+ * observability) and closed to every tenant role; the platform role has no
+ * tenant and cannot access tenant routes either. Keep this list in sync with
+ * cmd/server/main.go.
  */
 
-export type Role = 'owner' | 'admin' | 'supervisor' | 'agent' | string
+export type Role = 'super_admin' | 'owner' | 'admin' | 'supervisor' | 'agent' | string
 
 const ADMIN_ROLES = new Set(['owner', 'admin'])
 
-/** Roles that may manage users, roles, audit logs, observability, etc. */
+/** Roles that may manage users, roles, audit logs, etc. */
 export function isAdmin(role: Role | undefined | null): boolean {
   return !!role && ADMIN_ROLES.has(role)
+}
+
+/** Platform role (no tenant): manages tenants and platform observability. */
+export function isSuperAdmin(role: Role | undefined | null): boolean {
+  return role === 'super_admin'
 }
 
 /**
@@ -26,9 +33,11 @@ export const ADMIN_ONLY_ROUTES = [
   '/users',
   '/roles',
   '/audit-logs',
-  '/observability',
   '/sandbox-allowlist',
 ] as const
+
+/** Routes that require super_admin; tenant roles are denied without API calls. */
+export const PLATFORM_ONLY_ROUTES = ['/tenants', '/observability'] as const
 
 export function isAdminOnlyRoute(pathname: string): boolean {
   return ADMIN_ONLY_ROUTES.some(
@@ -36,7 +45,15 @@ export function isAdminOnlyRoute(pathname: string): boolean {
   )
 }
 
+export function isPlatformOnlyRoute(pathname: string): boolean {
+  return PLATFORM_ONLY_ROUTES.some(
+    (route) => pathname === route || pathname.startsWith(`${route}/`)
+  )
+}
+
 export function canAccessRoute(pathname: string, role: Role | undefined | null): boolean {
+  if (isPlatformOnlyRoute(pathname)) return isSuperAdmin(role)
+  if (isSuperAdmin(role)) return false
   if (isAdminOnlyRoute(pathname)) return isAdmin(role)
   return true
 }

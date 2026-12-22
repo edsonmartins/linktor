@@ -4,6 +4,13 @@
  */
 
 import { getApiBaseUrl, WEBHOOK_BASE_URL } from './runtime-config'
+import type {
+  CreateTenantInput,
+  CreateTenantOwnerInput,
+  Tenant,
+  TenantOwner,
+  UpdateTenantInput,
+} from '@/types'
 
 // Flag to prevent multiple simultaneous refresh attempts
 let isRefreshing = false
@@ -285,6 +292,27 @@ export const api = {
 
   getEnvelope: <T>(endpoint: string, params?: Record<string, string>) =>
     requestEnvelope<T>(endpoint, { method: 'GET', params }),
+}
+
+/**
+ * Platform tenant management (spec 02) and tenant owner provisioning (spec 05).
+ * super_admin only; every route lives under /admin/tenants.
+ */
+export const tenantsApi = {
+  list: (params: Record<string, string>) =>
+    api.getEnvelope<Tenant[]>('/admin/tenants', params),
+  get: (id: string) => api.get<Tenant>(`/admin/tenants/${id}`),
+  create: (input: CreateTenantInput) => api.post<Tenant>('/admin/tenants', input),
+  update: (id: string, input: UpdateTenantInput) =>
+    api.put<Tenant>(`/admin/tenants/${id}`, input),
+  getOwner: (tenantId: string) =>
+    api.get<TenantOwner>(`/admin/tenants/${tenantId}/owner`),
+  createOwner: (tenantId: string, input: CreateTenantOwnerInput) =>
+    api.post<TenantOwner>(`/admin/tenants/${tenantId}/owner`, input),
+  resetOwnerPassword: (tenantId: string, password: string) =>
+    api.put<{ message?: string }>(`/admin/tenants/${tenantId}/owner/password`, { password }),
+  setOwnerStatus: (tenantId: string, status: 'active' | 'inactive') =>
+    api.put<TenantOwner>(`/admin/tenants/${tenantId}/owner/status`, { status }),
 }
 
 export { tokenStorage, ApiError, getApiBaseUrl, WEBHOOK_BASE_URL }

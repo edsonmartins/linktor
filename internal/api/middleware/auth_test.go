@@ -33,12 +33,14 @@ func newTestAuthMiddleware(t *testing.T) (*AuthMiddleware, *service.LoginResult)
 	}
 	userRepo.Users[user.ID] = user
 
+	tenants := testutil.NewMockTenantRepository()
+	tenants.Tenants[user.TenantID] = &entity.Tenant{ID: user.TenantID, Status: "active"}
 	authService := service.NewAuthService(userRepo, &config.JWTConfig{
 		Secret:          "test-secret-key-for-jwt-signing",
 		AccessTokenTTL:  15,
 		RefreshTokenTTL: 168,
 		Issuer:          "linktor-test",
-	})
+	}, tenants)
 
 	loginResult, err := authService.Login(t.Context(), "admin@test.com", "password123")
 	require.NoError(t, err)

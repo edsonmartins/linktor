@@ -1,9 +1,15 @@
 package handlers
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -60,9 +66,79 @@ func TestNewWebSocketHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	hub := NewAgentHub()
-	handler := NewWebSocketHandler(hub, "test-jwt-secret")
+	handler := NewWebSocketHandler(hub)
 
 	require.NotNil(t, handler)
 	assert.Equal(t, hub, handler.hub)
-	assert.Equal(t, "test-jwt-secret", handler.jwtSecret)
+}
+
+func TestWebSocketHandler_UsesContextIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	hub := NewAgentHub()
+	go hub.Run()
+
+	h := NewWebSocketHandler(hub)
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(middleware.UserIDKey, "user-1")
+		c.Set(middleware.TenantIDKey, "tenant-1")
+		c.Set(middleware.UserEmailKey, "agent@test.org")
+		c.Next()
+	})
+	r.GET("/ws", h.HandleConnection)
+
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws?token=ignored", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	defer conn.Close()
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+
+	var msg WSMessage
+	require.NoError(t, conn.ReadJSON(&msg))
+	require.Equal(t, WSEventConnected, msg.Type)
+
+	payload, ok := msg.Payload.(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "user-1", payload["user_id"])
+	require.Equal(t, "tenant-1", payload["tenant_id"])
+}
+
+func TestWebSocketHandler_RequiresContextIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewWebSocketHandler(NewAgentHub())
+
+	r := gin.New()
+	r.GET("/ws", h.HandleConnection)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ws?token=x", nil))
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestWebSocketHandler_RejectsAPIKeyRole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewWebSocketHandler(NewAgentHub())
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(middleware.UserIDKey, "apikey:key-1")
+		c.Set(middleware.TenantIDKey, "tenant-1")
+		c.Set(middleware.UserRoleKey, middleware.APIKeyRole)
+		c.Next()
+	})
+	r.GET("/ws", h.HandleConnection)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
 }

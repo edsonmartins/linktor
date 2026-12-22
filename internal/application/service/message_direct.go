@@ -149,6 +149,9 @@ func (s *MessageService) SendDirect(ctx context.Context, input *DirectSendInput)
 	if err != nil || channel == nil || channel.TenantID != input.TenantID {
 		return nil, errors.New(errors.ErrCodeChannelNotFound, "channel not found")
 	}
+	if err := s.access.Require(ctx, channel.TenantID); err != nil {
+		return nil, err
+	}
 	if !channel.IsEnabled() {
 		return nil, errors.New(errors.ErrCodeChannelDisconnected, "channel is not enabled")
 	}

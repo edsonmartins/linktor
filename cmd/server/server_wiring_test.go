@@ -142,12 +142,14 @@ func v7swAuth(t *testing.T) (*service.AuthService, string) {
 		PasswordHash: string(hash), Name: "Admin", Role: entity.UserRoleAdmin, Status: entity.UserStatusActive,
 	}
 	userRepo.Users[user.ID] = user
+	tenantRepo := testutil.NewMockTenantRepository()
+	tenantRepo.Tenants["tenant-1"] = &entity.Tenant{ID: "tenant-1", Status: entity.TenantStatusActive}
 	authService := service.NewAuthService(userRepo, &config.JWTConfig{
 		Secret:          "test-secret-key-for-jwt-signing",
 		AccessTokenTTL:  15,
 		RefreshTokenTTL: 168,
 		Issuer:          "linktor-test",
-	})
+	}, tenantRepo)
 	login, err := authService.Login(t.Context(), "admin@test.com", "password123")
 	require.NoError(t, err)
 	return authService, login.AccessToken

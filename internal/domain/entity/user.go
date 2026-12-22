@@ -12,6 +12,9 @@ const (
 	UserRoleSupervisor UserRole = "supervisor"
 	UserRoleAdmin      UserRole = "admin"
 	UserRoleOwner      UserRole = "owner"
+	// UserRoleSuperAdmin is a platform-level role, not a tenant role: it has no
+	// tenant privileges and is intentionally absent from SystemRoleNames().
+	UserRoleSuperAdmin UserRole = "super_admin"
 )
 
 // UserStatus represents a user's status
@@ -26,7 +29,7 @@ const (
 // User represents a system user
 type User struct {
 	ID           string     `json:"id"`
-	TenantID     string     `json:"tenant_id"`
+	TenantID     string     `json:"tenant_id"` // Empty for platform users.
 	Email        string     `json:"email"`
 	PasswordHash string     `json:"-"`
 	Name         string     `json:"name"`

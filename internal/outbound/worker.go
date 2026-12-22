@@ -37,6 +37,13 @@ type ChannelLogger interface {
 	Error(ctx context.Context, tenantID, channelID, message string, metadata map[string]string)
 }
 
+// TenantActiveChecker reports whether a tenant may still send outbound
+// messages. Optional dependency of Worker: a nil checker keeps legacy behavior
+// (every tenant may send).
+type TenantActiveChecker interface {
+	IsTenantActive(ctx context.Context, tenantID string) (bool, error)
+}
+
 // DeliveryTracker persists per-attachment delivery progress and returns the
 // full ordered progress so a redelivery can skip resolved items while keeping
 // the original caption owner and accumulated message outcome.
@@ -54,19 +61,24 @@ type DeliveryTracker interface {
 // redelivery; returning nil acks it. PermanentError results are recorded and
 // acked so they are not retried.
 type Worker struct {
-	subscriber   Subscriber
-	publisher    StatusPublisher
-	resolver     *Resolver
-	campaignRepo repository.CampaignRepository // optional; nil disables campaign tracking
-	limiter      *channelLimiter
-	logs         ChannelLogger       // optional; nil disables channel activity logging
-	signMediaURL func(string) string // optional; nil sends media URLs as stored
-	tracker      DeliveryTracker     // optional; nil disables durable per-unit progress
+	subscriber    Subscriber
+	publisher     StatusPublisher
+	resolver      *Resolver
+	campaignRepo  repository.CampaignRepository // optional; nil disables campaign tracking
+	limiter       *channelLimiter
+	logs          ChannelLogger       // optional; nil disables channel activity logging
+	signMediaURL  func(string) string // optional; nil sends media URLs as stored
+	tracker       DeliveryTracker     // optional; nil disables durable per-unit progress
+	tenantChecker TenantActiveChecker // optional; nil allows every tenant (legacy)
 }
 
 // SetChannelLogger attaches a ChannelLogger that records delivery activity to
 // the observability log store. Optional; if never set, channel logging is off.
 func (w *Worker) SetChannelLogger(l ChannelLogger) { w.logs = l }
+
+// SetTenantChecker attaches the tenant activity checker consulted before each
+// delivery. Optional; nil keeps legacy behavior (no tenant check).
+func (w *Worker) SetTenantChecker(c TenantActiveChecker) { w.tenantChecker = c }
 
 // SetMediaURLSigner signs our own media-proxy URLs before they are handed to a
 // provider, which fetches them without any session. Optional; the stored
@@ -166,26 +178,11 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 	}
 
 	msg := translate(raw)
+
 	caps := plugin.DeliveryCapabilitiesFor(raw.ChannelType)
-	if len(raw.Attachments) > 0 && caps == nil {
-		omitted := len(raw.Attachments) - 1
-		if omitted < 0 {
-			omitted = 0
-		}
-		logger.Warn("outbound: capability desconhecida; fallback legado envia somente o primeiro anexo",
-			zap.String("channel_type", raw.ChannelType),
-			zap.String("message_id", msg.ID),
-			zap.Int("attachments", len(raw.Attachments)),
-			zap.Int("omitted_attachments", omitted))
-		w.logActivity(ctx, entity.LogLevelWarn, raw, msg,
-			fmt.Sprintf("Capability desconhecida para %s: fallback legado envia somente o primeiro anexo (%d omitido(s))", raw.ChannelType, omitted))
-	}
 
 	trackable := w.tracker != nil && msg.CampaignRecipientID == "" &&
 		len(raw.Attachments) > 0 && caps != nil && allAttachmentIDsPresent(raw.Attachments)
-	if len(raw.Attachments) > 0 && w.tracker != nil && msg.CampaignRecipientID == "" && !trackable && caps != nil {
-		logger.Warn("outbound: payload sem id de anexo; progresso por unidade desabilitado")
-	}
 	var progress []entity.AttachmentDeliveryProgress
 	if trackable {
 		loaded, err := w.tracker.AttachmentDeliveryProgress(ctx, raw.ID)
@@ -205,9 +202,43 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 		if trackable {
 			// Nothing pending: close the message from the accumulated persisted
 			// progress (e.g. previous attempt persisted units but failed to publish).
+			// Runs before the tenant guard so an already-delivered message keeps its
+			// sent outcome if the tenant is suspended before the retry.
 			return w.finalizeFromProgress(ctx, raw, msg, progress, "", start)
 		}
 		return nil
+	}
+
+	// R3: a message queued while the tenant was active must not be delivered
+	// after suspension. Runs after persisted progress is planned so completed
+	// units are never resent and only pending units are blocked. A checker error
+	// NAKs for retry; an inactive tenant is a permanent block (ack) — campaigns
+	// update the recipient and still publish the failure.
+	if w.tenantChecker != nil {
+		ok, err := w.tenantChecker.IsTenantActive(ctx, raw.TenantID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return w.blockPending(ctx, raw, msg, trackable, units, progress, "tenant_inactive", "Tenant is inactive", start)
+		}
+	}
+
+	if len(raw.Attachments) > 0 && caps == nil {
+		omitted := len(raw.Attachments) - 1
+		if omitted < 0 {
+			omitted = 0
+		}
+		logger.Warn("outbound: capability desconhecida; fallback legado envia somente o primeiro anexo",
+			zap.String("channel_type", raw.ChannelType),
+			zap.String("message_id", msg.ID),
+			zap.Int("attachments", len(raw.Attachments)),
+			zap.Int("omitted_attachments", omitted))
+		w.logActivity(ctx, entity.LogLevelWarn, raw, msg,
+			fmt.Sprintf("Capability desconhecida para %s: fallback legado envia somente o primeiro anexo (%d omitido(s))", raw.ChannelType, omitted))
+	}
+	if len(raw.Attachments) > 0 && w.tracker != nil && msg.CampaignRecipientID == "" && !trackable && caps != nil {
+		logger.Warn("outbound: payload sem id de anexo; progresso por unidade desabilitado")
 	}
 
 	if len(raw.Attachments) > 0 && caps != nil {
@@ -244,6 +275,20 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 			logger.Warn("outbound: falha ao publicar status failed de " + msg.ID + ": " + rerr.Error())
 		}
 		return nil
+	}
+
+	// The sender is resolved by channel ID alone, so enforce that the channel
+	// belongs to the message's tenant before any unit is delivered. TenantOf
+	// reads the channel repository, not the sender cache, so a cached sender
+	// cannot bypass the ownership check.
+	if w.tenantChecker != nil {
+		owner, err := w.resolver.TenantOf(ctx, raw.ChannelID)
+		if err != nil {
+			return err
+		}
+		if owner != raw.TenantID {
+			return w.blockPending(ctx, raw, msg, trackable, units, progress, "channel_tenant_mismatch", "Channel does not belong to tenant", start)
+		}
 	}
 
 	var failures []unitFailure
@@ -387,6 +432,31 @@ func (w *Worker) HandleDeadLetter(ctx context.Context, dead *nats.DLQMessage) er
 		ErrorMessage: reason,
 		Timestamp:    time.Now(),
 	})
+}
+
+// blockPending permanently blocks the pending units of a message on a tenant
+// policy (inactive tenant or channel owned by another tenant). Units already
+// resolved in persisted progress keep their outcome; only pending ones are
+// marked failed. Returns nil (ack) unless persisting the block fails.
+func (w *Worker) blockPending(ctx context.Context, raw *nats.OutboundMessage, msg *Message, trackable bool, units []DeliveryUnit, progress []entity.AttachmentDeliveryProgress, reason, detail string, start time.Time) error {
+	w.logBlocked(ctx, raw, msg, reason, detail)
+	if trackable {
+		for _, u := range units {
+			ids := u.progressIDs()
+			if err := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, detail); err != nil {
+				logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + err.Error())
+				return err
+			}
+			progress = markProgress(progress, ids, "failed", "", detail)
+		}
+		return w.finalizeFromProgress(ctx, raw, msg, progress, reason, start)
+	}
+	if msg.CampaignRecipientID != "" && w.campaignRepo != nil {
+		if err := w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientFailed, "", reason); err != nil {
+			return err
+		}
+	}
+	return w.publishStatus(ctx, raw, "failed", detail, "", reason)
 }
 
 func (w *Worker) finalizeFromProgress(ctx context.Context, raw *nats.OutboundMessage, msg *Message, progress []entity.AttachmentDeliveryProgress, blockedReason string, start time.Time) error {

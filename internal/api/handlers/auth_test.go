@@ -30,7 +30,8 @@ func setupAuthTest(t *testing.T) (*AuthHandler, *testutil.MockUserRepository, *t
 		Issuer:          "test",
 	}
 
-	authService := service.NewAuthService(userRepo, jwtCfg)
+	tenantRepo.Tenants["tenant-1"] = &entity.Tenant{ID: "tenant-1", Status: "active"}
+	authService := service.NewAuthService(userRepo, jwtCfg, tenantRepo)
 	userService := service.NewUserService(userRepo, tenantRepo)
 	handler := NewAuthHandler(authService, userService, AuthCookieConfig{
 		Secure:        false,
@@ -290,6 +291,55 @@ func TestLogin_SetsHttpOnlyCookies(t *testing.T) {
 	assert.True(t, access.HttpOnly, "access_token cookie must be HttpOnly")
 	assert.True(t, refresh.HttpOnly, "refresh_token cookie must be HttpOnly")
 	assert.NotEmpty(t, access.Value)
+}
+
+// TestInactiveCookies verifies that a suspended tenant blocks both login and
+// refresh with 403 FORBIDDEN, and that refresh errors clear the auth cookies.
+func TestInactiveCookies(t *testing.T) {
+	handler, userRepo, tenantRepo := setupAuthTest(t)
+	user := createTestUser(t)
+	userRepo.Users[user.ID] = user
+
+	login := func() *httptest.ResponseRecorder {
+		w, c := newTestContext(http.MethodPost, "/auth/login", LoginRequest{Email: user.Email, Password: "password123"})
+		handler.Login(c)
+		return w
+	}
+
+	w := login()
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	token := resp.Data.(map[string]interface{})["refresh_token"].(string)
+
+	tenant := tenantRepo.Tenants[user.TenantID]
+	tenant.Status = "suspended"
+
+	// Login of an inactive tenant is refused before any cookie is issued.
+	w = login()
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Empty(t, w.Result().Cookies())
+
+	refresh := func() *httptest.ResponseRecorder {
+		w, c := newTestContext(http.MethodPost, "/auth/refresh", RefreshRequest{RefreshToken: token})
+		handler.RefreshToken(c)
+		return w
+	}
+
+	// Refresh of an inactive tenant also fails with 403 and drops the cookies.
+	w = refresh()
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "FORBIDDEN")
+	require.Len(t, w.Result().Cookies(), 2)
+	for _, cookie := range w.Result().Cookies() {
+		require.Negative(t, cookie.MaxAge)
+		require.Empty(t, cookie.Value)
+	}
+
+	// Reactivating the tenant restores both flows.
+	tenant.Status = "active"
+	require.Equal(t, http.StatusOK, refresh().Code)
+	require.Equal(t, http.StatusOK, login().Code)
 }
 
 func TestLogout_ClearsCookies(t *testing.T) {

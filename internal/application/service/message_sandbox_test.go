@@ -33,7 +33,7 @@ func setupSandboxMessageTest(env entity.ChannelEnvironment) (*MessageService, *t
 		Status: entity.ConversationStatusOpen,
 	}
 
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, nil)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, nil, activeTenants("tenant1"))
 	svc.SetSandboxAllowlist(allowlist)
 	return svc, msgRepo, allowlist
 }

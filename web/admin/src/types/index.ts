@@ -9,6 +9,9 @@ export interface Timestamps {
   updated_at: string
 }
 
+// Platform + tenant roles (mirrors internal/domain/entity/user.go).
+export type UserRole = 'super_admin' | 'owner' | 'admin' | 'supervisor' | 'agent'
+
 // User
 export interface User {
   id: string
@@ -23,16 +26,48 @@ export interface User {
 }
 
 // Tenant
+export type TenantStatus = 'active' | 'suspended' | 'cancelled'
+
 export interface Tenant {
   id: string
   name: string
   slug: string
   plan: 'free' | 'starter' | 'professional' | 'enterprise'
-  status: 'active' | 'suspended' | 'cancelled'
+  status: TenantStatus
   settings: Record<string, unknown>
   limits: TenantLimits
   created_at: string
   updated_at: string
+}
+
+export interface CreateTenantInput {
+  name: string
+  slug: string
+  settings?: Record<string, string>
+}
+
+export interface UpdateTenantInput {
+  name?: string
+  status?: TenantStatus
+  settings?: Record<string, string>
+}
+
+export interface TenantOwner {
+  id: string
+  tenant_id: string
+  name: string
+  email: string
+  role: 'owner'
+  status: 'active' | 'inactive' | 'suspended'
+  avatar_url?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface CreateTenantOwnerInput {
+  name: string
+  email: string
+  password: string
 }
 
 export interface TenantLimits {

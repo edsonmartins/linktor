@@ -8,6 +8,7 @@ import (
 
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func setupMessageTest() *MessageService {
 		Status: entity.ConversationStatusOpen,
 	}
 
-	return NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, nil) // nil producer for unit tests
+	return NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, nil, activeTenants("tenant1", "t1")) // nil producer for unit tests
 }
 
 func TestMessageService_ListPage_EmptyConversation(t *testing.T) {
@@ -120,7 +121,7 @@ func TestMessageService_Send_EmailRespondeNaThread(t *testing.T) {
 		CreatedAt:  time.Now(),
 	}
 
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 	_, err := svc.Send(context.Background(), &SendMessageInput{
 		ConversationID: "conv", SenderType: "user", ContentType: "text", Content: "Segue a proposta.",
 	})
@@ -190,7 +191,7 @@ func TestMessageService_SendReaction_ResolvesRecipientFromIdentities(t *testing.
 		ID: "msg1", ConversationID: "conv1", ExternalID: "WA-EXTERNAL-1",
 	}
 
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 
 	err := svc.SendReaction(context.Background(), "conv1", "msg1", "👍", "user1")
 	assert.NoError(t, err)
@@ -222,7 +223,7 @@ func TestMessageService_SendReaction_SkipsDeliveryWithoutExternalID(t *testing.T
 	}
 	msgRepo.Messages["msg1"] = &entity.Message{ID: "msg1", ConversationID: "conv1"}
 
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 
 	assert.NoError(t, svc.SendReaction(context.Background(), "conv1", "msg1", "👍", "user1"))
 	assert.Empty(t, producer.OutboundMessages)
@@ -240,7 +241,7 @@ func TestMessageService_Send_RejectsUnsupportedAttachment(t *testing.T) {
 		ID: "conv1", TenantID: "tenant1", ContactID: "contact1", ChannelID: "channel1",
 		Status: entity.ConversationStatusOpen,
 	}
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 
 	_, err := svc.Send(context.Background(), &SendMessageInput{
 		ConversationID: "conv1",
@@ -282,7 +283,7 @@ func TestMessageService_Send_SetsAttachmentPositionsAndOutboundIDs(t *testing.T)
 		ID: "conv1", TenantID: "tenant1", ContactID: "contact1", ChannelID: "channel1",
 		Status: entity.ConversationStatusOpen,
 	}
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 
 	msg, err := svc.Send(context.Background(), &SendMessageInput{
 		ConversationID: "conv1",
@@ -318,7 +319,7 @@ func TestMessageService_SendDirect_RejectsAttachmentBeforePersisting(t *testing.
 		ID: "channel1", TenantID: "tenant1", Type: entity.ChannelType("whatsapp_remote"),
 		Enabled: true, ConnectionStatus: entity.ConnectionStatusConnected,
 	}
-	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer)
+	svc := NewMessageService(msgRepo, convRepo, channelRepo, contactRepo, producer, activeTenants("tenant1", "t1"))
 
 	_, err := svc.SendDirect(context.Background(), &DirectSendInput{
 		TenantID:    "tenant1",
@@ -335,4 +336,61 @@ func TestMessageService_SendDirect_RejectsAttachmentBeforePersisting(t *testing.
 	assert.Empty(t, msgRepo.Messages)
 	assert.Empty(t, producer.OutboundMessages)
 	assert.Empty(t, contactRepo.Contacts)
+}
+
+func TestTenantSend(t *testing.T) {
+	for _, mode := range []string{"conversation", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			s := setupMessageTest()
+			tenants, pub := activeTenants("tenant1"), testutil.NewMockProducer()
+			s.access = TenantAccess{Repo: tenants}
+			s.producer = pub
+			ch := s.channelRepo.(*testutil.MockChannelRepository).Channels["channel1"]
+			ch.Enabled = true
+			ch.ConnectionStatus = entity.ConnectionStatusConnected
+			ch.Environment = entity.ChannelEnvironmentProduction
+			msgs := s.messageRepo.(*testutil.MockMessageRepository)
+			msgs.Messages["old"] = &entity.Message{ID: "old", Content: "preservar"}
+			contacts := s.contactRepo.(*testutil.MockContactRepository)
+			convs := s.conversationRepo.(*testutil.MockConversationRepository)
+			attempt := func() error {
+				if mode == "direct" {
+					_, e := s.SendDirect(t.Context(), &DirectSendInput{TenantID: "tenant1", ChannelID: ch.ID, To: "+5511888887777", Content: "oi"})
+					return e
+				}
+				_, e := s.Send(t.Context(), &SendMessageInput{ConversationID: "conv1", Content: "oi", SenderType: "user", SenderID: "u"})
+				return e
+			}
+			tenant := tenants.Tenants["tenant1"]
+			for _, st := range []entity.TenantStatus{"suspended", "cancelled"} {
+				tenant.Status = st
+				err := attempt()
+				require.Error(t, err)
+				ae := apperrors.GetAppError(err)
+				require.NotNil(t, ae)
+				require.Equal(t, 403, ae.StatusCode)
+				require.Equal(t, apperrors.ErrCodeForbidden, ae.Code)
+				require.Equal(t, "Tenant is inactive", ae.Message)
+			}
+			tenants.ReturnError = apperrors.Internal("db")
+			require.Equal(t, 500, apperrors.GetAppError(attempt()).StatusCode)
+			tenants.ReturnError = apperrors.New(apperrors.ErrCodeTenantNotFound, "missing")
+			require.Equal(t, 403, apperrors.GetAppError(attempt()).StatusCode)
+			require.Len(t, msgs.Messages, 1)
+			require.Equal(t, "preservar", msgs.Messages["old"].Content)
+			require.Empty(t, msgs.Attachments)
+			require.Empty(t, msgs.OutboxEvents)
+			require.Len(t, contacts.Contacts, 1)
+			require.Len(t, convs.Conversations, 1)
+			require.Empty(t, contacts.OutboxEvents)
+			require.Empty(t, convs.OutboxEvents)
+			require.Empty(t, pub.OutboundMessages)
+			require.Empty(t, pub.Events)
+			tenants.ReturnError = nil
+			tenant.Status = "active"
+			require.NoError(t, attempt())
+			require.Len(t, msgs.Messages, 2)
+			require.Len(t, pub.OutboundMessages, 1)
+		})
+	}
 }

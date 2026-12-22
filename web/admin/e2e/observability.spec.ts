@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { setupAuth } from './helpers'
+import { setupSuperAdminAuth } from './helpers'
 
 async function mockObservabilityEndpoints(page: import('@playwright/test').Page) {
   // Mock specific observability endpoints first (Playwright matches routes in registration order)
@@ -56,7 +56,7 @@ async function mockObservabilityEndpoints(page: import('@playwright/test').Page)
 
 test.describe('Observability Page', () => {
   test.beforeEach(async ({ page }) => {
-    await setupAuth(page)
+    await setupSuperAdminAuth(page)
     await mockObservabilityEndpoints(page)
   })
 

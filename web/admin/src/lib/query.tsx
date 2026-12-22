@@ -290,6 +290,14 @@ export const queryKeys = {
     list: (filters: Record<string, unknown>) =>
       [...queryKeys.audit.all, 'list', filters] as const,
   },
+  // Platform tenants (specs 02/05)
+  tenants: {
+    all: ['tenants'] as const,
+    lists: () => [...queryKeys.tenants.all, 'list'] as const,
+    list: (filters: Record<string, unknown>) =>
+      [...queryKeys.tenants.lists(), filters] as const,
+    owner: (tenantId: string) => [...queryKeys.tenants.all, 'owner', tenantId] as const,
+  },
   sandboxAllowlist: {
     all: ['sandbox-allowlist'] as const,
     list: () => [...queryKeys.sandboxAllowlist.all, 'list'] as const,

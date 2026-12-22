@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -234,16 +233,14 @@ func (h *AgentHub) GetOnlineUsers(tenantID string) []string {
 
 // WebSocketHandler handles agent WebSocket connections
 type WebSocketHandler struct {
-	hub       *AgentHub
-	jwtSecret string
-	upgrader  websocket.Upgrader
+	hub      *AgentHub
+	upgrader websocket.Upgrader
 }
 
 // NewWebSocketHandler creates a new WebSocket handler
-func NewWebSocketHandler(hub *AgentHub, jwtSecret string) *WebSocketHandler {
+func NewWebSocketHandler(hub *AgentHub) *WebSocketHandler {
 	return &WebSocketHandler{
-		hub:       hub,
-		jwtSecret: jwtSecret,
+		hub: hub,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -256,35 +253,11 @@ func NewWebSocketHandler(hub *AgentHub, jwtSecret string) *WebSocketHandler {
 
 // HandleConnection handles WebSocket upgrade and connection
 func (h *WebSocketHandler) HandleConnection(c *gin.Context) {
-	// Token comes from the query param (legacy/CLI) or the HttpOnly
-	// access_token cookie the browser sends with the WS handshake.
-	token := c.Query("token")
-	if token == "" {
-		if cookie, err := c.Cookie("access_token"); err == nil {
-			token = cookie
-		}
-	}
-	if token == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing token"})
-		return
-	}
-
-	// Parse and validate JWT
-	claims := jwt.MapClaims{}
-	_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (interface{}, error) {
-		return []byte(h.jwtSecret), nil
-	})
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-		return
-	}
-
-	userID, _ := claims["user_id"].(string)
-	tenantID, _ := claims["tenant_id"].(string)
-	email, _ := claims["email"].(string)
-
-	if userID == "" || tenantID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token claims"})
+	userID := middleware.GetUserID(c)
+	tenantID := middleware.GetTenantID(c)
+	email := middleware.GetUserEmail(c)
+	if userID == "" || tenantID == "" || middleware.GetUserRole(c) == middleware.APIKeyRole {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "user session required"})
 		return
 	}
 

@@ -144,7 +144,8 @@
       "service": "Service",
       "automation": "Channels & automation",
       "insights": "Insights",
-      "admin": "Administration"
+      "admin": "Administration",
+      "platform": "Platform"
     },
     "dashboard": "Dashboard",
     "conversations": "Conversations",
@@ -165,7 +166,8 @@
     "roles": "Roles",
     "operations": "Operations",
     "audit": "Audit Log",
-    "sandboxAllowlist": "Test Allowlist"
+    "sandboxAllowlist": "Test Allowlist",
+    "tenants": "Tenants"
   },
   "auth": {
     "login": "Login",
@@ -2333,6 +2335,115 @@
     "removed": "Recipient removed",
     "removedDesc": "{recipient} no longer receives on sandbox channels.",
     "scopedTo": "Channel: {channel}"
+  },
+  "tenants": {
+    "title": "Tenants",
+    "subtitle": "Manage platform tenants and their owners.",
+    "newTenant": "New tenant",
+    "editTenant": "Edit tenant",
+    "searchPlaceholder": "Search by name or slug",
+    "filterByStatus": "Filter by status",
+    "filter": {
+      "all": "All statuses",
+      "active": "Active",
+      "inactive": "Inactive",
+      "cancelled": "Cancelled"
+    },
+    "columns": {
+      "name": "Name",
+      "slug": "Slug",
+      "plan": "Plan",
+      "status": "Status",
+      "createdAt": "Created at",
+      "actions": "Actions"
+    },
+    "status": {
+      "active": "Active",
+      "suspended": "Suspended",
+      "cancelled": "Cancelled"
+    },
+    "actions": {
+      "edit": "Edit",
+      "deactivate": "Deactivate",
+      "reactivate": "Reactivate"
+    },
+    "deactivateTitle": "Deactivate tenant",
+    "deactivateConfirm": "Deactivate tenant \"{name}\"? Its users will lose access; no data is deleted.",
+    "reactivateTitle": "Reactivate tenant",
+    "reactivateConfirm": "Reactivate tenant \"{name}\"?",
+    "empty": "No tenants found",
+    "emptyHint": "Create the first tenant to get started.",
+    "loadError": "Could not load tenants.",
+    "retry": "Retry",
+    "accessDenied": "Access denied",
+    "accessDeniedDescription": "You do not have permission to manage tenants.",
+    "toast": {
+      "created": "Tenant created",
+      "updated": "Tenant updated",
+      "deactivated": "Tenant deactivated",
+      "reactivated": "Tenant reactivated"
+    },
+    "form": {
+      "name": "Name",
+      "namePlaceholder": "Company name",
+      "slug": "Slug",
+      "slugPlaceholder": "company-name",
+      "slugHint": "Lowercase letters, numbers and hyphens",
+      "slugImmutable": "The slug cannot be changed after creation",
+      "status": "Status",
+      "settings": "Settings",
+      "settingsHint": "Optional key/value pairs",
+      "settingKey": "Key",
+      "settingValue": "Value",
+      "addSetting": "Add setting",
+      "removeSetting": "Remove",
+      "save": "Save",
+      "saving": "Saving...",
+      "errors": {
+        "nameRequired": "Name is required",
+        "slugInvalid": "Use lowercase letters, numbers and hyphens only",
+        "slugTaken": "This slug is already in use",
+        "notFound": "Tenant not found",
+        "forbidden": "Access denied",
+        "generic": "Something went wrong"
+      }
+    },
+    "owner": {
+      "title": "Owner",
+      "noOwner": "This tenant has no owner yet",
+      "createOwner": "Create owner",
+      "creating": "Creating...",
+      "name": "Owner name",
+      "email": "Owner email",
+      "password": "Initial password",
+      "passwordHint": "At least 8 characters",
+      "resetPassword": "Reset password",
+      "resetPasswordTitle": "Reset owner password",
+      "newPassword": "New password",
+      "resetPasswordSuccess": "Owner password updated",
+      "deactivate": "Deactivate",
+      "reactivate": "Reactivate",
+      "deactivateTitle": "Deactivate owner",
+      "deactivateConfirm": "Deactivate the owner \"{name}\"?",
+      "reactivateTitle": "Reactivate owner",
+      "reactivateConfirm": "Reactivate the owner \"{name}\"?",
+      "created": "Owner created",
+      "deactivated": "Owner deactivated",
+      "reactivated": "Owner reactivated",
+      "loadError": "Could not load owner.",
+      "statusActive": "Active",
+      "statusInactive": "Inactive",
+      "errors": {
+        "nameRequired": "Name is required",
+        "emailInvalid": "Enter a valid email",
+        "passwordMin": "Password must be at least 8 characters",
+        "alreadyHasOwner": "This tenant already has an owner",
+        "emailInUse": "This email is already in use",
+        "notFound": "Owner not found",
+        "forbidden": "Access denied",
+        "generic": "Something went wrong"
+      }
+    }
   },
   "messageFailure": {
     "title": "Delivery failed",
