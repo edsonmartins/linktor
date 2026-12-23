@@ -98,7 +98,7 @@ async function mockValidate(page: Page, captures: Body[], savedBaseUrl?: string)
   await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
     const body = JSON.parse(route.request().postData() ?? '{}') as Body
     captures.push(body)
-    if (backendWouldReject(String(body.base_url ?? ''))) {
+    if ('base_url' in body && backendWouldReject(String(body.base_url))) {
       await fulfillJson(route, { success: false, error: { code: '400', message: 'invalid base_url' } }, 400)
       return
     }
