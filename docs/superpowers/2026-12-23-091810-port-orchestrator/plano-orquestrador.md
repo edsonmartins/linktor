@@ -3,8 +3,8 @@
 > Coordena a execução (F3) e a abertura/revisão dos PRs (F4) das 14 contribuições do fork
 > `LeonardoDiasRR/linktor` para o repositório pai `edsonmartins/linktor`, conforme a spec-mãe
 > `docs/superpowers/2026-12-22-200949-port-workflow/spec-port-workflow.md` (branch local não
-> publicada `spec/port-workflow`). A F2 fecha com `APROVADO` do `revisor-senior` neste arquivo;
-> nenhum passo da F3 começa sem ele.
+> publicada `spec/port-workflow`). A F2 fecha com `APROVADO` do revisor designado
+> (`revisor-senior`; fallback `revisor-pleno`) neste arquivo; nenhum passo da F3 começa sem ele.
 
 **Spec-mãe:** `docs/superpowers/2026-12-22-200949-port-workflow/spec-port-workflow.md` (branch `spec/port-workflow`)
 **Repositório pai (PRs):** `edsonmartins/linktor` · base `main` · head `LeonardoDiasRR:<branch>`
@@ -41,7 +41,7 @@ SHAs** (os SHAs se deslocam na F3a).
 
 ## Estado verificado (snapshot 2026-12-23)
 
-- **14 branches no fork** (`git ls-remote origin`), todas com plano commitado. Cinco pontas
+- **14 branches da cadeia no fork** (`git ls-remote origin`; o fork tem 53 branches ao todo), todas com plano commitado. Cinco pontas
   locais estão 1 commit à frente do origin e serão pushadas na F3a: `feat/table-actions-upstream`
   (`a081bd49`, print), `feat/ui-tenant-to-organization-upstream` (`76765d09`, print),
   `feat/tenant-owner-edit-upstream` (`75fbdd0a`, print), `feat/owner-chip-name-row-upstream`
@@ -82,13 +82,17 @@ SHAs** (os SHAs se deslocam na F3a).
 
 ## F3a — Pass bottom-up de docs/prints e rebase da cadeia
 
-Pré-condições: F1/F2 aprovados; worktree limpo; `git fetch origin` e `git fetch upstream`;
-`upstream/main` conferido (`673fa89f`; se tiver avançado, o PR 1 é rebased sobre o novo
-`upstream/main` e a F3d valida tudo). Conferir `git worktree list --porcelain`: branches da cadeia
-em checkout em outros worktrees (worktree principal, `pr2-ac3`, `pr14-test`) precisam ser
-liberadas antes do rebase (`git -C <worktree> switch --detach`, sem descartar mudanças, ou
-remover worktree auxiliar limpo); `git switch`/`git rebase` falha se a branch já está em checkout
-em outra worktree. Manter as outras worktrees fora das branches da cadeia durante F3a/F3d.
+Pré-condições: F1/F2 aprovados; PR 6 corrigido (4 testes E2E de `max_tokens`) re-aprovado pelo
+`revisor-pleno` (fallback `revisor-senior`) — gate F0/spec §7.1; worktree limpo; `git fetch origin`
+e `git fetch upstream`; `upstream/main` conferido (`673fa89f`; se tiver avançado, o PR 1 é rebased
+sobre o novo `upstream/main` e a F3d valida tudo). Conferir `git worktree list --porcelain` e
+liberar as branches da cadeia em checkout em outros worktrees antes de qualquer `switch`/`rebase`
+(`git -C <worktree> switch --detach`, sem descartar mudanças, ou remover o worktree auxiliar
+limpo): no snapshot o worktree principal está em `feat/platform-header-polish-upstream` (PR 13),
+`.worktrees/pr14-test` em `feat/owner-chip-name-row-upstream` (PR 14) e, se existir,
+`.worktrees/pr2-ac3` na branch do PR 2; `git switch`/`git rebase` falha se a branch já está em
+checkout em outra worktree. Manter as outras worktrees fora das branches da cadeia durante
+F3a/F3d.
 
 1. **Pass de prints 10–14 (serial; um build/container admin por vez):**
    - Para cada PR visual, se o PNG já estiver commitado na branch, conferir o visual contra a
@@ -103,8 +107,8 @@ em outra worktree. Manter as outras worktrees fora das branches da cadeia durant
    - Em cada branch: capturar o print, `code-review-graph update` e
      `git commit -s -m "docs(admin): print ..."` (só o PNG, PT + DCO). Sem print sintético nem
      placeholder.
-   - PR 14 Task 1 (`2b86a8f5`) muda código (`tenant-form-dialog.tsx`) além do e2e: exige
-     `APROVADO` do `revisor-pleno` antes do push (fallback `revisor-senior`).
+   - PR 14 Task 1 (`2b86a8f5`) muda código (`tenant-form-dialog.tsx`) além do e2e: o commit já
+     existe; o que falta é `APROVADO` do `revisor-pleno` antes do push (fallback `revisor-senior`).
    - **Bloqueio:** se o Docker Desktop/stack não estiver disponível, os prints ainda ausentes
      (13–14 no snapshot) não podem ser capturados e a F3a não fecha (não há force-push parcial).
      Revalidar `docker info`/`docker ps` antes de começar; o print do PR 5 fica para a F3b.
@@ -146,12 +150,20 @@ PR 14, limpa.
 
 - **Plano aprovado:** `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/plano-bot-view-models-tokendraft.md`
   (spec na mesma pasta; 10 tasks; escopo só `web/admin/**`; backend Go intocado).
-- **Protocolo:** controller despacha `dev-junior` por task (fallback `dev-pleno`), um subagente
-  novo por task, quando os `Depends on:` da task estão aprovados/commitados e os arquivos livres.
-  Cada task deixa as mudanças sem commit; `revisor-pleno` revisa (fallback `revisor-senior`); em
-  `REJEITADO`, ciclo `dev-pleno` → `dev-senior` → reescrita em subtasks; só após `APROVADO` o
-  controller commita apenas os arquivos da task (`code-review-graph update` antes; `git commit -s`,
-  PT conventional).
+- **Typo de referência no plano do PR 5:** o "PR 7" citado no Contexto do plano (`4aaea0ea`,
+  modal de teste) é o **PR 8** (`fix/bot-test-response-upstream`, #158); o PR 7
+  (`fix/custom-endpoint-error-detail-upstream`, #167) é backend-only. Ler "PR 7" como PR 8 e não
+  citar #167 em vez de #158 no body do PR 5.
+- **Protocolo (`subagent-driven-development` + plano do PR 5):** controller despacha `dev-junior`
+  por task (fallback `dev-pleno`), um subagente novo por task, quando os `Depends on:` da task
+  estão aprovados/commitados e os arquivos livres. O implementador deixa as mudanças sem commit; ao
+  retorno, o controller commita primeiro apenas os arquivos da task (`code-review-graph update`
+  antes; `git commit -s`, PT conventional; registrar `BASE` e `HEAD`), sem esperar revisão.
+  `revisor-pleno` (fallback `revisor-senior`) revisa o intervalo commitado `BASE..HEAD` (spec
+  compliance + qualidade). Em `REJEITADO`, cada rodada de fix gera um commit próprio (`FIX_BASE` =
+  `HEAD` anterior; novo `HEAD_FIX`) e o re-review é escopado só em `FIX_BASE..HEAD_FIX`; o ciclo de
+  correção segue `dev-pleno` → `dev-senior` → reescrita em subtasks. A task só é considerada
+  aprovada/`complete` com a revisão limpa do intervalo commitado, e só então libera dependentes.
 - **Grafo do plano:** Task 1 `[]` — obrigatória primeiro, com baseline vermelho contra a
   implementação atual (nenhuma outra task é despachada antes de aprovada/commitada); Tasks 2, 3,
   4, 7 `[1]`; Task 5 `[1,3,4]`; Task 6 `[1,2]`; Task 8 `[6]`; Tasks 9 e 10 `[4,7,8]` (entre si,
@@ -165,7 +177,7 @@ PR 14, limpa.
   `NEXT_PUBLIC_WS_URL='ws://localhost:8081/api/v1/ws'`.
 - **Invariantes:** sem dependências novas; i18n nos três locales; nunca reintroduzir default
   `responses` (PR 6 fixou `DEFAULT_CUSTOM_API_STYLE = 'chat_completions'`); preservar `tokenDraft`
-  (#159), `max_tokens` 64000 (PR 6), modal de teste (PR 7); `web/admin/e2e/settings.spec.ts`
+  (#159), `max_tokens` 64000 (PR 6), modal de teste (PR 8); `web/admin/e2e/settings.spec.ts`
   inalterado.
 - **Gate final (controller, após Tasks 1–10 aprovadas/commitadas):**
   - `cd web/admin; npx tsc --noEmit` → exit 0
@@ -181,23 +193,32 @@ PR 14, limpa.
   PR 5 (`feat/owner-chip-name-row-upstream..feat/bot-view-models-upstream`) → `APROVADO` antes da
   F4; em `REJEITADO`, ciclo de correção.
 - **Print do PR 5:** após o gate aprovado, capturar `docs/screenshots/bot-view-models.png` (tela de
-  criar/editar bot com os campos de IA unificados e `[Ver modelos]`; mesmo login `127.0.0.1:3000`),
-  `code-review-graph update` + `git commit -s` só do PNG, e push fast-forward
-  `git push origin feat/bot-view-models-upstream`.
+  criar/editar bot com os campos de IA unificados e `[Ver modelos]`). A UI da branch 5 deve ser
+  servida por rebuild/restart do admin com a branch 5
+  (`NEXT_PUBLIC_API_URL=http://127.0.0.1:8081/api/v1`) ou pelo dev server `http://127.0.0.1:3100`
+  com a API em `127.0.0.1:8081` — não presumir `127.0.0.1:3000`, que serve o último build (PR 14);
+  login `superadmin@demo.com` / `superadmin123`. Em seguida `code-review-graph update` +
+  `git commit -s` só do PNG, e push fast-forward `git push origin feat/bot-view-models-upstream`.
 
 ## F3c — Commit do plano orquestrador (branch do topo)
 
-- Este arquivo já é commitado em `feat/bot-view-models-upstream` sobre `5f23dc77` (F2, DCO),
-  conforme instrução do goal — o rebase da F3a o carrega junto com os docs do PR 5. Mensagem
-  `docs(port): plano orquestrador do port workflow (14 PRs)`.
-- A F3c confere, após a F3b, que o arquivo está commitado no topo da branch 5 (e pushado). Se o
-  `revisor-senior` pediu ajustes na F2, os commits de correção entram aqui
-  (`code-review-graph update`; `git commit -s`; PT) e a branch 5 é pushada. Nenhum outro arquivo.
+- Este arquivo é commitado em `feat/bot-view-models-upstream` antes da F3a (sobre `5f23dc77`,
+  F2, DCO), incluindo as correções pedidas na F2 (`revisor-senior`; fallback `revisor-pleno`):
+  `code-review-graph update`; `git commit -s`; PT; mensagem
+  `docs(port): plano orquestrador do port workflow (14 PRs)`. O rebase da F3a o carrega junto com
+  os docs do PR 5. Nenhum outro arquivo.
+- A F3c, após a F3b, apenas confere que o arquivo está commitado e pushado no topo da branch 5.
 
 ## F3d — Verificação final por branch
 
-Serial, uma branch por vez na worktree única (livre em outros worktrees — ver F3a), na ordem da
-cadeia (`1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5`), com a árvore limpa:
+Serial, uma branch por vez na worktree única, na ordem da cadeia
+(`1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5`), com a árvore limpa. Antes de começar (e sempre
+que trocar de branch), conferir `git worktree list --porcelain` e liberar qualquer branch da cadeia
+em checkout em outro worktree (`git -C <worktree> switch --detach` ou remover worktree auxiliar
+limpo): no snapshot o worktree principal está em `feat/platform-header-polish-upstream` (PR 13),
+`.worktrees/pr14-test` em `feat/owner-chip-name-row-upstream` (PR 14) e, se existir,
+`.worktrees/pr2-ac3` na branch do PR 2; `git switch` falha se a branch já está em checkout em outra
+worktree.
 
 - `go vet ./...` → exit 0, sem saída.
 - `go build ./...` → exit 0.
@@ -212,9 +233,26 @@ cadeia (`1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5`), com a árvore limpa:
   12, 13, 14 e 5 (PRs 2, 3, 7 e 9 não tocam o admin). `node_modules` instalado uma vez.
 - Integridade por branch: DCO em todos os commits (`git log --format='%B' upstream/main..<branch>`
   com `Signed-off-by:`), ancestralidade da cadeia (`git merge-base --is-ancestor <branch_anterior>
-  <branch>`), #146/#149/#159/#160/#161 preservados (`git merge-base --is-ancestor 673fa89f <branch>`),
-  plano e prints presentes.
-- Registrar a matriz (branch, tip, vet/build/test/tsc, skips observados) para os bodies.
+  <branch>`) e de `upstream/main` (`git merge-base --is-ancestor 673fa89f <branch>` — só prova que
+  o commit base é ancestral, não ausência de revert), plano e prints presentes.
+- **Sem revert de #146/#149/#159/#160/#161 (checagem concreta antes da F4):** em cada branch,
+  conferir contra `673fa89f` que os arquivos/contratos das 5 contribuições permanecem
+  (`git diff --name-status 673fa89f..<branch> -- <caminhos>` sem `D`/reversão nesses caminhos; a
+  única mudança legítima posterior neles é a dos PRs da cadeia) e que os testes de contrato
+  continuam presentes e verdes (registrar na matriz F3d):
+  - #146: `internal/api/middleware/ratelimit.go`, `ratelimit_config_test.go`,
+    `internal/infrastructure/config/config.go` — `go test ./internal/api/middleware/... ./internal/infrastructure/config/...`;
+  - #149: `internal/adapters/ai/{modelcatalog,opencode,openrouter,upstreamerr}`,
+    `internal/adapters/ai/openai/{client_test.go,custom_provider_test.go}`,
+    `cmd/server/dedicated_providers_test.go` — `go test ./internal/adapters/ai/...`;
+  - #159: `internal/adapters/ai/custombody`, `internal/adapters/ai/openai/{custom_responses_test.go,responses_test.go}`,
+    `internal/api/handlers/{ai_validate_style_test.go,bot_custom_style_probe_test.go,bot_custom_style_requests_test.go,probe_parity_test.go,resolve_custom_discovery_test.go}`,
+    `internal/application/service/custom_api_style_*_test.go` — `go test ./internal/adapters/ai/... ./internal/api/handlers/... ./internal/application/service/...`;
+  - #160: `internal/api/handlers/message.go`/`message_test.go`, `internal/application/service/message.go`,
+    `internal/outbound/{worker.go,dead_letter_test.go}` — `go test ./internal/api/handlers/... ./internal/outbound/...`;
+  - #161: `internal/application/service/channel.go`/`channel_media_test.go` — `go test ./internal/application/service/...`.
+- Registrar a matriz (branch, tip, vet/build/test/tsc, skips observados, checagem de não-revert
+  dos #146/#149/#159/#160/#161) para os bodies.
 - Falha = regressão: corrigir na branch via ciclo de desenvolvimento (commit DCO), refazer o
   rebase bottom-up das branches acima, `git push --force-with-lease`, reexecutar a F3d nas branches
   afetadas. Falha só na branch 5 (topo): corrigir e repetir os checks dela. F3d verde é
@@ -222,12 +260,16 @@ cadeia (`1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5`), com a árvore limpa:
 
 ## F4 — Criação e revisão dos 14 PRs no pai
 
-Pré-condições: F3d verde; PR 5 consolidado aprovado pelo `revisor-pleno`; `gh auth status` ok
+Pré-condições: F3d verde; PR 6 corrigido re-aprovado pelo `revisor-pleno` (fallback
+`revisor-senior`); PR 5 consolidado aprovado pelo `revisor-pleno`; `gh auth status` ok
 (`LeonardoDiasRR`, escopo `repo`); heads do fork = tips locais; nenhum PR aberto para esses heads.
 
-1. **Bodies** (rascunhos locais, não commitados nas branches), no template de PR do pai
-   (`.github/pull_request_template.md`, seção `O PR` do `CONTRIBUTING.md`) a partir das seções
-   `PR`/`Pendente` de cada plano aprovado + resultados reais da F3d:
+1. **Bodies** (rascunhos locais em `pr-bodies/`, fora do repo e não commitados nas branches), no
+   template de PR do pai (`.github/pull_request_template.md`, seção `O PR` do `CONTRIBUTING.md`) a
+   partir das seções `PR`/`Pendente` de cada plano aprovado + resultados reais da F3d (o plano do
+   PR 5 não tem seções `PR`/`Pendente`: montar o body do PR 5 a partir de
+   `Objetivo`/`Arquitetura`/`Decisões`/`Testes` do plano do PR 5 + o rascunho reconciliado
+   `pr-bodies/pr-05.md` + resultados da F3d):
 
    ```md
    Depende de: #<PR anterior> — merge antes
@@ -247,7 +289,7 @@ Pré-condições: F3d verde; PR 5 consolidado aprovado pelo `revisor-pleno`; `gh
      `Depende de: nenhuma (base da cadeia)`), mantendo também as dependências funcionais/issue
      descritas no plano (ex.: PR 4 depende dos PRs 1–3; PR 8 depende do PR 7; PR 10 depende do PR 4
      e da stack 1–4/6–9; PR 14 depende dos PRs 12 e 13; PR 5 depende do PR 14 na stack e consome
-     PR 6/PR 7). Issues: PR 1 #163, 2 #165, 3 #162, 4 #164, 6 #168, 7 #167, 8 #158, 9 #169, 10
+     PR 6/PR 8). Issues: PR 1 #163, 2 #165, 3 #162, 4 #164, 6 #168, 7 #167, 8 #158, 9 #169, 10
      #174, 11 #173, 12 #172, 13 #170, 14 #171, 5 #166.
    - Prints: substituir qualquer placeholder por URL absoluta do fork
      `![...](https://raw.githubusercontent.com/LeonardoDiasRR/linktor/<branch>/docs/screenshots/<arquivo>.png)`
@@ -256,13 +298,17 @@ Pré-condições: F3d verde; PR 5 consolidado aprovado pelo `revisor-pleno`; `gh
    - Checklist fiel ao template: marcar só o verificado na F3d; no item `make test`, explicar a
      equivalência (local com os 3 skips de Windows; job `backend` do CI em Linux sem skips) em vez
      de afirmar o `make test` literal no Windows.
-   - Rascunhos locais existentes (fora do repo) devem ser reconciliados antes de abrir cada PR:
-     no `pr-05.md`, trocar a branch citada (`feat/bot-view-models-tokendraft-upstream` →
-     `feat/bot-view-models-upstream`), o caminho do plano (`plan-05-bot-view-models-tokendraft.md`
-     → `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/plano-bot-view-models-tokendraft.md`)
-     e o print (`bot-model-fields.png` → `bot-view-models.png`); nos PRs 4/6/8/10/11 marcar prints e
-     docs já commitados; em todos, marcar só o que foi efetivamente verificado na F3d e deixar o
-     CI pendente até o resultado real.
+   - Rascunhos locais existentes (fora do repo, em `pr-bodies/`) devem ser reconciliados antes de
+     abrir cada PR: no `pr-bodies/pr-05.md`, trocar a branch citada
+     (`feat/bot-view-models-tokendraft-upstream` → `feat/bot-view-models-upstream`), o caminho do
+     plano (`plan-05-bot-view-models-tokendraft.md` →
+     `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/plano-bot-view-models-tokendraft.md`)
+     e o print (`bot-model-fields.png` → `docs/screenshots/bot-view-models.png`, inclusive a URL raw
+     na branch `feat/bot-view-models-upstream`); nos PRs 4/6/8/10/11/12 marcar
+     prints e docs já commitados (o `pr-12.md` marca o print local `75fbdd0a` como pendente;
+     atualizar); nos PRs 13/14, marcar prints e docs commitados após a captura/push da F3a; em
+     todos, marcar só o que foi efetivamente verificado na F3d e deixar o CI pendente até o
+     resultado real.
 2. **Criação serial e ordenada:**
    `gh pr create --repo edsonmartins/linktor --base main --head LeonardoDiasRR:<branch> --title "<título PT do plano/commit>" --body-file <arquivo>`
    - Após cada criação: capturar número/URL; usar o número no body do PR seguinte; conferir na
@@ -291,7 +337,7 @@ Pré-condições: F3d verde; PR 5 consolidado aprovado pelo `revisor-pleno`; `gh
 | Captura de prints e builds do admin (F3a) | Serial | Um container/build admin e uma porta 3000; um branch por vez |
 | Rebase da cadeia e force-push (F3a) | Serial | Worktree única e histórico empilhado |
 | Tasks do PR 5 (F3b) | Paralelo permitido entre tasks independentes do grafo com arquivos livres | Worktree única; commits, `code-review-graph update` e gates são seriais |
-| Revisão `revisor-pleno` por task (F3b) | Paralela entre tasks prontas | Cada artefato tem um único revisor; não revisar enquanto o arquivo muda |
+| Revisão `revisor-pleno` por task (F3b) | Paralela entre tasks prontas | Cada artefato tem um único revisor; revisar o intervalo commitado (`BASE..HEAD`; re-review `FIX_BASE..HEAD_FIX`), não o worktree em movimento |
 | Gate final Playwright/build/dev server (F3b) | Serial | Um dev server manual (`:3100`) e um worktree |
 | Commit do orquestrador (F3c) | Serial | Branch do topo |
 | Checks `go vet/build/test` e `tsc` por branch (F3d) | Serial | Um worktree (`git switch`); evitar concorrência de cache/testes |
@@ -304,15 +350,17 @@ Pré-condições: F3d verde; PR 5 consolidado aprovado pelo `revisor-pleno`; `gh
 
 | Artefato | Gate | Revisor | Fallback | Momento |
 |---|---|---|---|---|
+| PR 6 corrigido (F0: 4 testes E2E de `max_tokens`) | `APROVADO` | `revisor-pleno` | `revisor-senior` | Antes da F3a (spec §7.1) |
 | 14 planos individuais (F1 completa) | `APROVADO` | `revisor-senior` | `revisor-pleno` | Antes da F3a |
 | Plano orquestrador (F2, este arquivo) | `APROVADO` | `revisor-senior` (`reviewing-plans`) | `revisor-pleno` | Antes da F3a |
-| Código do PR 14 Task 1 (F3a) e das tasks do PR 5 (F3b) | `APROVADO` por task | `revisor-pleno` | `revisor-senior` | Antes de cada commit |
+| Código do PR 14 Task 1 (F3a) e das tasks do PR 5 (F3b) | `APROVADO` por task | `revisor-pleno` | `revisor-senior` | Antes do push (PR 14 Task 1, F3a) / após o commit da task, revisão de `BASE..HEAD` (tasks do PR 5, F3b) |
 | Diff consolidado do PR 5 | `APROVADO` | `revisor-pleno` (`requesting-code-review`) | `revisor-senior` | Antes da F4 |
 | Cada PR no pai (F4) | `APROVADO` | `revisor-senior` | `revisor-pleno` | Após abertura, antes do merge |
 
 Ciclo de correção (qualquer gate): `REJEITADO` → dispatch `dev-pleno` para corrigir e reenviar ao
-mesmo revisor; 2ª rejeição consecutiva → `dev-senior`; 3ª rejeição consecutiva → `dev-junior`
-reescreve o plano original em subtasks de responsabilidade única e o ciclo recomeça. Fallbacks de
+mesmo revisor; 2ª rejeição consecutiva → `dev-senior`; 3ª rejeição consecutiva → `dev-pleno`
+reescreve o plano original em subtasks de responsabilidade única (fallback `dev-junior` se
+indisponível) e o ciclo recomeça. Fallbacks de
 disponibilidade (AGENTS.md): `revisor-senior` ↔ `revisor-pleno`; `dev-senior` indisponível →
 `dev-pleno`; `dev-junior` → `dev-pleno`; `dev-pleno` no plano → `dev-junior`. Nada avança sem
 `APROVADO` do revisor designado.
@@ -329,16 +377,17 @@ disponibilidade (AGENTS.md): `revisor-senior` ↔ `revisor-pleno`; `dev-senior` 
 | Falhas de teste pré-existentes de Windows mascararem regressão | Só os 3 skips conhecidos; registrar baseline e resultados por branch; suíte sem filtro é CI Linux |
 | PRs empilhados sobre `main` mostram diff acumulado | Revisor avalia o incremento `<branch predecessora>..<branch>`; body traz `Depende de: #X — merge antes`; merges por squash em ordem |
 | PR 14 Task 1 altera `tenant-form-dialog.tsx` (código) | Gate `revisor-pleno` antes do push da F3a |
-| Branch da cadeia presa em checkout de outro worktree (principal, `pr2-ac3`, `pr14-test`) | Liberar com `git -C <worktree> switch --detach` (ou remover worktree limpo) antes de F3a/F3d; conferir `git worktree list --porcelain`; worktree única para switch/rebase |
+| Branch da cadeia presa em checkout de outro worktree (principal no PR 13, `pr14-test` no PR 14, `pr2-ac3` no PR 2 se existir) | Liberar com `git -C <worktree> switch --detach` (ou remover worktree limpo) antes de F3a/F3d; conferir `git worktree list --porcelain`; worktree única para switch/rebase |
 | Arquivos locais não rastreados entrarem em commit | Commit somente do arquivo previsto em cada passo (plano/print/arquivo da task); `git status` limpo antes de cada rebase |
 
 ## Critérios de sucesso
 
-- [ ] F1 (14 planos `APROVADO`) e F2 (este plano `APROVADO` pelo `revisor-senior`) confirmados.
+- [ ] PR 6 corrigido (4 testes E2E de `max_tokens`) re-aprovado pelo `revisor-pleno` (fallback `revisor-senior`) — gate F0/spec §7.1.
+- [ ] F1 (14 planos `APROVADO`) e F2 (este plano `APROVADO` pelo revisor designado — `revisor-senior`; fallback `revisor-pleno`) confirmados.
 - [ ] F3a: prints 10–14 commitados e pushados (10–12 já locais; 13–14 capturados; 4/6/8 preservados), e2e do PR 14 revisado, cadeia rebased bottom-up e push único `--force-with-lease`, tudo com DCO.
 - [ ] F3b: PR 5 implementado nas Tasks 1–10 (TDD/subagent-driven), gate final verde, diff consolidado aprovado pelo `revisor-pleno`, print `bot-view-models.png` commitado e branch 5 pushada.
 - [ ] F3c: `plano-orquestrador.md` commitado no topo da branch 5 com DCO.
-- [ ] F3d: 14 branches verdes (`go vet`, `go build`, `go test` com os 3 skips de Windows; `tsc` nos 10 branches que tocam o admin), cadeia íntegra e sem revert de #146/#149/#159/#160/#161.
+- [ ] F3d: 14 branches verdes (`go vet`, `go build`, `go test` com os 3 skips de Windows; `tsc` nos 10 branches que tocam o admin), cadeia íntegra e checagem concreta de não-revert de #146/#149/#159/#160/#161 (contratos/testes contra `673fa89f`) registrada na matriz.
 - [ ] F4: 14 PRs abertos no pai na ordem, base `main`/head `LeonardoDiasRR:<branch>`, bodies no template com `Depende de: #X — merge antes`, issues e prints renderizando, URLs reportadas, CI registrado e `APROVADO` do `revisor-senior` em cada PR.
 
 ## Decisões registradas
@@ -349,3 +398,7 @@ disponibilidade (AGENTS.md): `revisor-senior` ↔ `revisor-pleno`; `dev-senior` 
 - Revisão de PR por incremento (`<branch predecessora>..<branch>`), já que a base de todos é `main`.
 - Nome do print do PR 5 definido aqui: `docs/screenshots/bot-view-models.png`.
 - Branches duplicadas fora da cadeia (`ai-dedicated-providers-upstream`, `bot-custom-api-style-upstream`) ignoradas.
+- Tasks do PR 5 (F3b): refinamento frente à spec §5 ("implementação do PR 5: worktree único") —
+  tasks independentes do grafo `Depends on:` do plano do PR 5 podem rodar em paralelo quando os
+  arquivos estão livres, mas commits (`code-review-graph update`, `git commit -s`), gates e o dev
+  server são seriais (worktree única, um dev server).
