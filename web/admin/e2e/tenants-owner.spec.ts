@@ -236,4 +236,51 @@ test.describe('Tenant owner management', () => {
 
     await expectOwnerLayout(dialog, 'Inactive')
   })
+
+  test('truncates a long owner name without pushing the status chip out of the row', async ({ page }) => {
+    const longName =
+      'Maria Aparecida de Oliveira Albuquerque dos Santos Ferreira Nascimento Silva'
+    await mockTenantsBackend(page, {
+      tenants: [makeTenant({ id: 't-1', name: 'Acme Corp', slug: 'acme' })],
+      owners: {
+        't-1': makeOwner({ tenant_id: 't-1', name: longName, email: 'maria@empresa.com' }),
+      },
+    })
+
+    const dialog = await openEditDialog(page)
+    const ownerSection = dialog.getByRole('region', { name: 'Owner' })
+    const name = ownerSection.getByText(longName, { exact: true })
+    const chip = ownerSection.getByText('Active', { exact: true })
+    const nameRow = chip.locator('xpath=..')
+
+    await dialog.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
+    })
+
+    const nameBox = await boxOf(name)
+    const chipBox = await boxOf(chip)
+    const rowBox = await boxOf(nameRow)
+
+    const textStyle = await name.evaluate((el) => {
+      const style = getComputedStyle(el)
+      return {
+        overflow: style.overflow,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+        truncated: el.scrollWidth > el.clientWidth,
+      }
+    })
+    expect(textStyle).toEqual({
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+      truncated: true,
+    })
+
+    const centerY = (box: { y: number; height: number }) => box.y + box.height / 2
+    const right = (box: { x: number; width: number }) => box.x + box.width
+    expect(Math.abs(centerY(chipBox) - centerY(nameBox))).toBeLessThanOrEqual(2)
+    expect(chipBox.x).toBeGreaterThanOrEqual(right(nameBox))
+    expect(Math.abs(right(chipBox) - right(rowBox))).toBeLessThanOrEqual(2)
+  })
 })
