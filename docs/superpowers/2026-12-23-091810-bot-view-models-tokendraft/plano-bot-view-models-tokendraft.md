@@ -43,7 +43,7 @@ console.log("TSC "+file+" OK");
 ```
 
 - **Build:** `npm run build` exige `NEXT_PUBLIC_API_URL` e `NEXT_PUBLIC_WS_URL` (ver `web/admin/next.config.ts:assertBuildTimeEnv`). Em PowerShell, a partir da raiz: `$env:NEXT_PUBLIC_API_URL='http://localhost:8081/api/v1'; $env:NEXT_PUBLIC_WS_URL='ws://localhost:8081/api/v1/ws'` antes de `cd web/admin; npm run build`.
-- **Playwright:** em `web/admin`, `npx playwright test <arquivo> -g "<regex>"`. O `webServer` sobe `npm run dev` na porta 3000 (`reuseExistingServer` local).
+- **Playwright:** a porta 3000 está ocupada por Docker neste host. Em `web/admin` (no worktree isolado), o controller sobe **uma vez** o dev server manual e o mantém rodando até o gate final: `npx next dev -p 3100` (conferir `http://localhost:3100` → `200`). Todos os comandos rodam com `npx playwright test -c playwright.local.config.ts <arquivos/opções>` — o `playwright.local.config.ts` versionado usa `baseURL: 'http://localhost:3100'` e `webServer: undefined` (não sobe servidor; roda headed com `headless: false` e `slowMo: 700`), então o Playwright reutiliza o servidor manual.
 - **Commits (controller only):** o implementador deixa as mudanças sem commit; o agente principal commita somente o arquivo de `Files:` de cada task aprovada. Antes de cada `git commit`, o agente principal roda `code-review-graph update` no root — isso NÃO é passo do implementador e não aparece nas tasks de código. Commits em PT + DCO (`git commit -s`).
 - **Idioma:** plano e relatórios em pt-BR; código, comentários e chaves i18n seguem o estilo do repositório.
 
@@ -59,12 +59,13 @@ console.log("TSC "+file+" OK");
 1. **Base do e2e combinado (Task 1):** partir do arquivo do fork #42 (`25d6efd2`) e aplicar as adaptações explícitas da Task 1: (a) `backendWouldReject` rejeita esquema não-http(s) (como no arquivo da cadeia); (b) default de criação/conversão passa a Chat Completions (PR 6) nos testes de criação, conversão e stale; (c) adiciona as regressões exclusivas da cadeia (max_tokens, refetch equivalente, refetch de provedor, URLs inválidas bloqueando salvar). O resto do arquivo do fork permanece (testes de View models, toast/fallback, stale, clear/tokenless, snapshots/409, revisão, normalização).
 2. **`tokenDraft` + `clearDraft` (R2):** o clear pendente é um draft vinculado a `{ provider, destination, kind }`; `clearProviderToken`/`clearCustomToken` são derivados e só valem quando o vínculo casa com o render atual. O efeito existente de descarte passa a limpar `tokenDraft` e `clearDraft` em `[activeProvider, tokenDestination]`.
 3. **Reset síncrono no refetch (R2):** `lastDestination` (`{ provider, baseUrlKey }`) + `destinationRefetched` + `useLayoutEffect` limpa `tokenDraft`, `clearDraft` e `discovery.clearDiscovery()` quando um refetch muda o provedor (com `selectedProvider === null`) ou a URL salva do custom (sem `config.custom_base_url` preenchido). Isso preserva o baseline do probe quando o usuário editou URL/estilo explicitamente e atende o clique imediato em [Ver modelos] logo após o refetch.
-4. **`__redacted__` universal (R2):** `typedToken` (`token.trim() === '__redacted__' ? '' : token.trim()`) substitui `customToken` e `token.trim()` em probe, gating, save e cancelamento de clear; `handleTokenChange` só cancela clear com `typedToken` não vazio.
+4. **`__redacted__` universal (R2):** `typedToken` (`token.trim() === '__redacted__' ? '' : token.trim()`) substitui `customToken` e `token.trim()` em probe, gating, save e cancelamento de clear; `handleTokenChange` só cancela clear com `typedToken` não vazio. Na criação (`CreateBotDialog`), o mesmo `typedToken` derivado é usado em `handleViewModels`, `buildCreatePayload` e `missingCredential`; no hook, `input.token` também é normalizado (`__redacted__` ⇒ vazio) antes de montar `api_key`. `__redacted__` nunca viaja como `api_key`/`custom_api_key`/`provider_api_key`.
 5. **Sem toast de sucesso (R3):** sucesso do [Ver modelos] não emite toast; `tokenAccepted`/`tokenRejected` ficam restritos a `AIProvidersSettings`. Os testes que antes esperavam `tokenAccepted` passam a assertar a lista/ausência de toast.
 6. **Erro público ou fallback (R4):** `backendErrorMessage` lê `error.message`/`message` de `ApiError.data`; nunca usa `ApiError.message` sintetizado; fallback `bots.modelsFetchErrorHint`.
 7. **Ciclo de vida da descoberta:** `clearDiscovery()` invalida geração, limpa modelos e chama `onClear`; `invalidateDiscovery()` invalida geração/libera in-flight/desliga loading sem limpar lista nem chamar `onClear`; cleanup de unmount invalida sem setState; `CreateBotDialog` chama `clearDiscovery()` quando `open` vira `false`; `resetModelDraft` chama `invalidateDiscovery()` ao salvar.
 8. **Placeholder único do token:** `settings.aiProviders.tokenPlaceholderSet` ("type to set/update") nas duas telas via `BotModelFields`; chaves `bots.providerTokenOptional`, `bots.detail.customBaseUrl`, `bots.detail.customApiKeyKeepPlaceholder`, `bots.detail.customTokenless`, `bots.detail.aiProvider`, `bots.detail.model` removidas das três locales.
 9. **ProviderTokenField:** `onValidate?`/`validating?` opcionais; label string única; remove `optional`, `optionalLabel`, `disabled`, `validateDisabled` e a badge; `AIProvidersSettings` inalterada e coberta por `e2e/ai-providers-settings.spec.ts` (novo, baseline verde).
+10. **Gating do Test Bot × URL inválida:** o teste herdado do fork `editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save` digita `https://api.exemplo.com/v1?trace=1` e espera `Test Bot` habilitado. O gating da cadeia coloca `customUrlValid` em `canSaveModel` (`Test Bot` usa `disabled={!canSaveModel}`); na Task 10 `customUrlValid` passa para `canSave` (`canSaveModel = validModel && !missingCredential`; `canSave = canSaveModel && customUrlValid && !styleNeedsValidation`): o Save continua bloqueado com URL inválida e `Test Bot` testa o bot persistido e permanece habilitado. O teste da Task 1 é mantido sem alterar as duas asserções de `Test Bot`.
 
 ## Estrutura de arquivos
 
@@ -89,7 +90,7 @@ console.log("TSC "+file+" OK");
 | **R2** — `tokenDraft` + `clearDraft`, switch removido, semântica do token vazio, token digitado vence só se efetivo, não-custom `clear_provider_api_key`, refetch descarta drafts/descoberta | 1, 9, 10 | Task 1: e2e de tokenless/clear/`__redacted__`/refetch/URL nova/token digitado/omissão de `bot_id`/ausência do switch; Tasks 9/10: blocos `create dialog`/`edit detail` verdes |
 | **R3** — [Ver modelos] única ação, request, sucesso/edição/snapshots, limpeza, stale, ciclo de vida | 1, 7, 8, 9, 10 | Task 7: `Test-TaskTypes` + probe; Tasks 9/10: e2e de listagem só após clique, loading/duplo clique, seleção, snapshots/gating, fechamento/salvar; Gate: suíte completa |
 | **R4** — erros em toast, fallback, stale sem toast, i18n e remoção de órfãs | 1, 3, 4, 5, 7 | Tasks 3/4/5: probes das chaves/remoção/paridade; Task 7: toast/título/descrição; Task 1/9/10: toast com mensagem do backend e fallback |
-| **Testes** — `bots-custom.spec.ts` combinado, `ai-providers-settings.spec.ts`, `settings.spec.ts` inalterado, build, suíte completa | 1, 2, 6, 9, 10, Gate | TDD (`Test-TaskTypes`, Playwright por task); Gate: `npx playwright test e2e/bots-custom.spec.ts e2e/ai-providers-settings.spec.ts e2e/settings.spec.ts`, `git diff --exit-code 626b27ac -- web/admin/e2e/settings.spec.ts`, `npm run build`, suíte completa, paridade dos locales |
+| **Testes** — `bots-custom.spec.ts` combinado, `ai-providers-settings.spec.ts`, `settings.spec.ts` inalterado, build, suíte completa | 1, 2, 6, 9, 10, Gate | TDD (`Test-TaskTypes`, Playwright por task com `-c playwright.local.config.ts` contra o dev server manual em :3100); Gate: `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts e2e/ai-providers-settings.spec.ts e2e/settings.spec.ts`, `git diff --exit-code 626b27ac -- web/admin/e2e/settings.spec.ts`, `npm run build`, suíte completa, paridade dos locales |
 
 ---
 
@@ -104,7 +105,7 @@ console.log("TSC "+file+" OK");
 **Files:**
 - Modify: `web/admin/e2e/bots-custom.spec.ts`
 
-**Verify:** na raiz do worktree, `Test-TaskTypes 'e2e/bots-custom.spec.ts'` — esperado `TSC e2e/bots-custom.spec.ts OK`. Em `web/admin`, `npx playwright test e2e/bots-custom.spec.ts --max-failures=1` — **esperado FALHAR (vermelho)**: o botão `View models` ainda não existe, o switch ainda está na edição, há auto-load e o default de criação ainda é Chat Completions (o teste de conversão espera sem nota de legado).
+**Verify:** na raiz do worktree, `Test-TaskTypes 'e2e/bots-custom.spec.ts'` — esperado `TSC e2e/bots-custom.spec.ts OK`. Em `web/admin` (servidor manual em `http://localhost:3100` ativo), `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts --max-failures=1` — **esperado FALHAR (vermelho)**: o botão `View models` ainda não existe, o switch ainda está na edição, há auto-load e o default de criação ainda é Chat Completions (o teste de conversão espera sem nota de legado).
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/e2e/bots-custom.spec.ts` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
@@ -121,6 +122,8 @@ cmd /c "git show 25d6efd2:web/admin/e2e/bots-custom.spec.ts > web/admin/e2e/bots
 ```
 
 O arquivo resultante tem 50 blocos `test(...)` + os 8 casos parametrizados de normalização (criação + edição + normalização) já no vocabulário [View models] e com os helpers `mockValidate`, `mockBotDetail(page, bot, caps)`, `openBotDetail(page)`, `detailUrlInput`, `detailTokenInput`, `viewModelsButton`, `saveChangesButton`, `settle`, `selectModel`, `mockBotsList`.
+
+O teste herdado `editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save` (URL inválida `https://api.exemplo.com/v1?trace=1`, espera `Test Bot` habilitado) é mantido **sem alterar as duas asserções de `Test Bot`**: a Task 10 move `customUrlValid` de `canSaveModel` para `canSave` (Decisão 10), de modo que o Save permanece bloqueado com URL inválida e `Test Bot` (que testa o bot persistido) continua habilitado (`disabled={!canSaveModel}`).
 
 - [ ] **Step 2: Fazer `backendWouldReject` rejeitar esquema não-http(s)**
 
@@ -478,12 +481,46 @@ Logo após o teste `partial save sends style with URL/token in the first PUT and
     })
 ```
 
-- [ ] **Step 8: Rodar as verificações**
+- [ ] **Step 8: Adicionar a regressão de `__redacted__` na criação (R2)**
+
+No bloco `describe('create dialog', ...)`, logo após o teste `creates a custom bot without a token as an endpoint without authentication`, inserir:
+
+```ts
+    test('treats the redaction marker as an empty credential on create', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot Custom Redacted')
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await dialog.getByPlaceholder('type to set/update').fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_style: 'chat_completions',
+      })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await selectModel(page, modelTrigger(dialog))
+      await dialog.getByRole('button', { name: 'Create Bot' }).click()
+      await expect.poll(() => created).toHaveLength(1)
+      expect(created[0]).toMatchObject({
+        provider: 'custom',
+        custom_api_key: '',
+        custom_api_style: 'chat_completions',
+      })
+    })
+```
+
+- [ ] **Step 9: Rodar as verificações**
 
 Run (na raiz): `Test-TaskTypes 'e2e/bots-custom.spec.ts'`
 Expected: `TSC e2e/bots-custom.spec.ts OK`.
 
-Run (em `web/admin`): `npx playwright test e2e/bots-custom.spec.ts --max-failures=1`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts --max-failures=1`
 Expected: FALHAR (vermelho) — o botão `View models` ainda não existe na implementação atual (e há auto-load/switch/[Validar]).
 
 ---
@@ -499,7 +536,7 @@ Expected: FALHAR (vermelho) — o botão `View models` ainda não existe na impl
 **Files:**
 - Create: `web/admin/e2e/ai-providers-settings.spec.ts`
 
-**Verify:** na raiz, `Test-TaskTypes 'e2e/ai-providers-settings.spec.ts'` — esperado `TSC e2e/ai-providers-settings.spec.ts OK`; em `web/admin`, `npx playwright test e2e/ai-providers-settings.spec.ts` — esperado PASS (baseline verde: o [Validar] de `AIProvidersSettings` já funciona com o `ProviderTokenField` atual).
+**Verify:** na raiz, `Test-TaskTypes 'e2e/ai-providers-settings.spec.ts'` — esperado `TSC e2e/ai-providers-settings.spec.ts OK`; em `web/admin` (com o dev server manual em `http://localhost:3100` ativo), `npx playwright test -c playwright.local.config.ts e2e/ai-providers-settings.spec.ts` — esperado PASS (baseline verde: o [Validar] de `AIProvidersSettings` já funciona com o `ProviderTokenField` atual).
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/e2e/ai-providers-settings.spec.ts` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
@@ -585,7 +622,7 @@ test.describe('AI providers settings — Validate action', () => {
 Run (na raiz): `Test-TaskTypes 'e2e/ai-providers-settings.spec.ts'`
 Expected: `TSC e2e/ai-providers-settings.spec.ts OK`.
 
-Run (em `web/admin`): `npx playwright test e2e/ai-providers-settings.spec.ts`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/ai-providers-settings.spec.ts`
 Expected: PASS (1 teste).
 
 ---
@@ -818,13 +855,24 @@ Expected: `LOCALE_ES_OK`.
 **Files:**
 - Create: `web/admin/src/hooks/use-bot-model-discovery.ts`
 
-**Verify:** na raiz, `Test-TaskTypes 'src/hooks/use-bot-model-discovery.ts'` — esperado `TSC src/hooks/use-bot-model-discovery.ts OK`; em `web/admin`, `node -e "const s=require('fs').readFileSync('src/hooks/use-bot-model-discovery.ts','utf8');for(const n of ['useBotModelDiscovery','discoverModels','clearDiscovery','invalidateDiscovery','useEffect','modelsFetchFailed','modelsFetchErrorHint','tokenless','chat_completions','inFlightRef'])if(!s.includes(n)){console.error('missing '+n);process.exit(1)}if(s.includes(\"'responses'\")){console.error('old responses fallback');process.exit(1)}console.log('DISCOVERY_HOOK_OK')"` — esperado `DISCOVERY_HOOK_OK`.
+**Verify:** na raiz, `Test-TaskTypes 'src/hooks/use-bot-model-discovery.ts'` — esperado `TSC src/hooks/use-bot-model-discovery.ts OK`; em `web/admin` (PowerShell; here-string para não depender do quoting de aspas duplas no `node -e`), rodar:
+
+```powershell
+@'
+const s=require('fs').readFileSync('src/hooks/use-bot-model-discovery.ts','utf8')
+for(const n of ['useBotModelDiscovery','discoverModels','clearDiscovery','invalidateDiscovery','useEffect','modelsFetchFailed','modelsFetchErrorHint','tokenless','chat_completions','inFlightRef','__redacted__'])if(!s.includes(n)){console.error('missing '+n);process.exit(1)}
+if(s.includes("'responses'")){console.error('old responses fallback');process.exit(1)}
+console.log('DISCOVERY_HOOK_OK')
+'@ | node -
+```
+
+— esperado `DISCOVERY_HOOK_OK`.
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/src/hooks/use-bot-model-discovery.ts` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
 **Interfaces:**
 - Consumes: `api.post`, `ApiError` (`@/lib/api`), `useToast` (`@/hooks/use-toast`), `useTranslations('bots')` (chaves das Tasks 3–5), tipos `AIProvider`, `AIProviderValidateResponse`, `CustomAPIStyle` (`@/types`).
-- Produces: `useBotModelDiscovery(options?)` retornando `{ models: string[], loading: boolean, discoverModels(input: BotModelDiscoveryInput): Promise<void>, clearDiscovery(): void, invalidateDiscovery(): void }`; `BotModelDiscoveryInput = { provider; token; botId?; baseUrl?; apiStyle?; tokenless? }`; `BotModelDiscoveryOptions = { onSuccess?(models); onError?(); onClear?() }`. Body: `api_key` quando token trim não vazio; custom sempre `base_url` (trim) e `api_style` (fallback `'chat_completions'`), `bot_id` quando presente, `tokenless: true` quando `tokenless && !api_key`; não-custom envia `bot_id` somente quando presente e sem token digitado. Sucesso sem toast; falha limpa modelos, chama `onError` e emite toast `variant: 'error'` com título `modelsFetchFailed` e descrição = `error.message`/`message` do envelope (`err.data`) ou `modelsFetchErrorHint`. Respostas de geração antiga não alteram estado/loading nem emitem toast. `invalidateDiscovery` incrementa a geração, libera o in-flight e zera o loading sem limpar a lista nem chamar `onClear`; `clearDiscovery` delega a `invalidateDiscovery` e também limpa modelos e chama `onClear`; o `useEffect` de cleanup no unmount incrementa a geração e libera o in-flight (sem setState).
+- Produces: `useBotModelDiscovery(options?)` retornando `{ models: string[], loading: boolean, discoverModels(input: BotModelDiscoveryInput): Promise<void>, clearDiscovery(): void, invalidateDiscovery(): void }`; `BotModelDiscoveryInput = { provider; token; botId?; baseUrl?; apiStyle?; tokenless? }`; `BotModelDiscoveryOptions = { onSuccess?(models); onError?(); onClear?() }`. Body: `api_key` quando o token efetivo (trim; `__redacted__` ⇒ vazio) não for vazio; custom sempre `base_url` (trim) e `api_style` (fallback `'chat_completions'`), `bot_id` quando presente, `tokenless: true` quando `tokenless && !api_key`; não-custom envia `bot_id` somente quando presente e sem token digitado. Sucesso sem toast; falha limpa modelos, chama `onError` e emite toast `variant: 'error'` com título `modelsFetchFailed` e descrição = `error.message`/`message` do envelope (`err.data`) ou `modelsFetchErrorHint`. Respostas de geração antiga não alteram estado/loading nem emitem toast. `invalidateDiscovery` incrementa a geração, libera o in-flight e zera o loading sem limpar a lista nem chamar `onClear`; `clearDiscovery` delega a `invalidateDiscovery` e também limpa modelos e chama `onClear`; o `useEffect` de cleanup no unmount incrementa a geração e libera o in-flight (sem setState).
 
 - [ ] **Step 1: Criar o arquivo** com o conteúdo completo:
 
@@ -839,7 +887,7 @@ import type { AIProvider, AIProviderValidateResponse, CustomAPIStyle } from '@/t
 
 export interface BotModelDiscoveryInput {
   provider: AIProvider
-  /** Raw typed token; trimmed here. Empty means stored/global credential. */
+  /** Raw typed token; trimmed here and the redaction marker treated as empty. Empty means stored/global credential. */
   token: string
   /** Edit only: bot being edited. Custom always sends it; others only without a typed token. */
   botId?: string
@@ -926,7 +974,10 @@ export function useBotModelDiscovery(options: BotModelDiscoveryOptions = {}): Bo
     // flight cannot rebase the probe snapshots on newer persisted values.
     const { onSuccess, onError } = optionsRef.current
     const body: Record<string, string | boolean> = {}
-    const typedToken = input.token.trim()
+    const trimmedToken = input.token.trim()
+    // The backend PUT treats the reserved redaction marker as "keep the
+    // stored token"; never send it as a literal credential (any provider).
+    const typedToken = trimmedToken === '__redacted__' ? '' : trimmedToken
     if (typedToken) body.api_key = typedToken
     if (input.provider === 'custom') {
       body.base_url = (input.baseUrl ?? '').trim()
@@ -971,7 +1022,7 @@ export function useBotModelDiscovery(options: BotModelDiscoveryOptions = {}): Bo
 Run (na raiz): `Test-TaskTypes 'src/hooks/use-bot-model-discovery.ts'`
 Expected: `TSC src/hooks/use-bot-model-discovery.ts OK`.
 
-Run (em `web/admin`): o probe `node -e ...` do **Verify**.
+Run (em `web/admin`): o probe (here-string PowerShell) do **Verify**.
 Expected: `DISCOVERY_HOOK_OK`.
 
 ---
@@ -987,7 +1038,7 @@ Expected: `DISCOVERY_HOOK_OK`.
 **Files:**
 - Modify: `web/admin/src/components/provider-token-field.tsx`
 
-**Verify:** na raiz, `Test-TaskTypes 'src/components/provider-token-field.tsx'` — esperado `TSC src/components/provider-token-field.tsx OK`; em `web/admin`, `node -e "const s=require('fs').readFileSync('src/components/provider-token-field.tsx','utf8');for(const bad of ['optionalLabel','Badge','validateDisabled','disabled']){if(s.includes(bad)){console.error('leftover '+bad);process.exit(1)}}if(!s.includes('onValidate?')){console.error('onValidate not optional');process.exit(1)}if(!s.includes('validating?')){console.error('validating not optional');process.exit(1)}console.log('TOKEN_FIELD_OK')"` — esperado `TOKEN_FIELD_OK`; em `web/admin`, `npx playwright test e2e/ai-providers-settings.spec.ts` — esperado PASS (o [Validate] da configuração de provedores continua funcionando após a mudança).
+**Verify:** na raiz, `Test-TaskTypes 'src/components/provider-token-field.tsx'` — esperado `TSC src/components/provider-token-field.tsx OK`; em `web/admin`, `node -e "const s=require('fs').readFileSync('src/components/provider-token-field.tsx','utf8');for(const bad of ['optionalLabel','Badge','validateDisabled','disabled']){if(s.includes(bad)){console.error('leftover '+bad);process.exit(1)}}if(!s.includes('onValidate?')){console.error('onValidate not optional');process.exit(1)}if(!s.includes('validating?')){console.error('validating not optional');process.exit(1)}console.log('TOKEN_FIELD_OK')"` — esperado `TOKEN_FIELD_OK`; em `web/admin` (com o dev server manual em `http://localhost:3100` ativo), `npx playwright test -c playwright.local.config.ts e2e/ai-providers-settings.spec.ts` — esperado PASS (o [Validate] da configuração de provedores continua funcionando após a mudança).
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/src/components/provider-token-field.tsx` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
@@ -1097,7 +1148,7 @@ Expected: `TSC src/components/provider-token-field.tsx OK`.
 Run (em `web/admin`): o probe `node -e ...` do **Verify**.
 Expected: `TOKEN_FIELD_OK`.
 
-Run (em `web/admin`): `npx playwright test e2e/ai-providers-settings.spec.ts`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/ai-providers-settings.spec.ts`
 Expected: PASS (a Task 2 já está commitada; o botão `Validate` da tela de configurações permanece funcional).
 
 ---
@@ -1300,17 +1351,17 @@ Expected: `BOT_MODEL_FIELDS_OK`.
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/page.tsx`
 
-**Verify:** na raiz, `Test-TaskTypes 'src/app/(dashboard)/bots/page.tsx'` — esperado `TSC src/app/(dashboard)/bots/page.tsx OK`; em `web/admin`, `npx playwright test e2e/bots-custom.spec.ts -g "create dialog"` — esperado PASS (todos os testes de `create dialog`).
+**Verify:** na raiz, `Test-TaskTypes 'src/app/(dashboard)/bots/page.tsx'` — esperado `TSC src/app/(dashboard)/bots/page.tsx OK`; em `web/admin` (com o dev server manual em `http://localhost:3100` ativo), `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "create dialog"` — esperado PASS (todos os testes de `create dialog`).
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/src/app/(dashboard)/bots/page.tsx` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
 **Interfaces:**
 - Consumes: `useBotModelDiscovery` e `BotModelFields` (Tasks 7 e 8); locale en (Task 4); `DEFAULT_CUSTOM_API_STYLE` existente (`'chat_completions'`).
-- Produces: `CreateBotDialog` sem auto-load, sem `handleValidate`/[Validar], sem toast de sucesso; token vazio no custom mantém o payload atual (`custom_api_key: ''` = endpoint sem autenticação); `canSubmit` usa `discovery.models`; `useEffect` de fechamento (`!open`) chama `discovery.clearDiscovery()`, invalidando requisição pendente e limpando a lista (o componente não desmonta ao fechar); default do estilo continua `DEFAULT_CUSTOM_API_STYLE`.
+- Produces: `CreateBotDialog` sem auto-load, sem `handleValidate`/[Validar], sem toast de sucesso; token vazio no custom mantém o payload atual (`custom_api_key: ''` = endpoint sem autenticação); `typedToken` derivado (`token.trim() === '__redacted__' ? '' : token.trim()`) usado em `handleViewModels` (probe), `buildCreatePayload` e `missingCredential` — `__redacted__` nunca viaja como `api_key`/`custom_api_key`/`provider_api_key` (R2/R3); `canSubmit` usa `discovery.models`; `useEffect` de fechamento (`!open`) chama `discovery.clearDiscovery()`, invalidando requisição pendente e limpando a lista (o componente não desmonta ao fechar); default do estilo continua `DEFAULT_CUSTOM_API_STYLE`.
 
 - [ ] **Step 1: Baseline**
 
-Run (em `web/admin`): `npx playwright test e2e/bots-custom.spec.ts -g "create dialog" --max-failures=1`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "create dialog" --max-failures=1`
 Expected: FALHAR (o modal ainda tem [Validar] e auto-load).
 
 - [ ] **Step 2: Ajustar imports**
@@ -1337,6 +1388,9 @@ Dentro de `CreateBotDialog`, substituir todo o bloco entre `const tSettingsAi = 
   // Write-only per-bot token: never prefilled; empty means "no override"
   // (non-custom) or "endpoint without authentication" (custom).
   const [token, setToken] = useState('')
+  // The backend PUT treats the reserved redaction marker as "keep the stored
+  // token"; never probe, gate or save it as a literal credential.
+  const typedToken = token.trim() === '__redacted__' ? '' : token.trim()
 
   const discovery = useBotModelDiscovery({
     onSuccess: (list) => {
@@ -1388,14 +1442,14 @@ Dentro de `CreateBotDialog`, substituir todo o bloco entre `const tSettingsAi = 
   const handleViewModels = () => {
     void discovery.discoverModels({
       provider: formData.provider,
-      token,
+      token: typedToken,
       baseUrl: formData.custom_base_url,
       apiStyle: formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE,
     })
   }
 ```
 
-- [ ] **Step 4: Ajustar `createMutation`, `canSubmit` e o JSX**
+- [ ] **Step 4: Ajustar `createMutation`, `buildCreatePayload`, `missingCredential`, `canSubmit` e o JSX**
 
 No `onSuccess` de `createMutation`, substituir:
 
@@ -1412,6 +1466,22 @@ por:
 ```tsx
       discovery.clearDiscovery()
       setToken('')
+```
+
+Em `buildCreatePayload`, remover a linha local `const typedToken = token.trim()` (passa a usar o `typedToken` derivado no componente, com `__redacted__` ⇒ vazio):
+
+```tsx
+  const buildCreatePayload = (): CreateBotInput => {
+    const payload: CreateBotInput = {
+```
+
+Em `missingCredential`, trocar `!token.trim()` por `!typedToken`:
+
+```tsx
+  const missingCredential =
+    selectedProvider?.credential_policy === 'required' &&
+    !selectedProvider?.configured &&
+    !typedToken
 ```
 
 Em `canSubmit`, trocar:
@@ -1452,7 +1522,7 @@ No JSX (dentro de `<div className="grid gap-4 py-4">` do `<DialogContent>`), sub
 Run (na raiz): `Test-TaskTypes 'src/app/(dashboard)/bots/page.tsx'`
 Expected: `TSC src/app/(dashboard)/bots/page.tsx OK`.
 
-Run (em `web/admin`): `npx playwright test e2e/bots-custom.spec.ts -g "create dialog"`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "create dialog"`
 Expected: PASS.
 
 ---
@@ -1464,17 +1534,17 @@ Expected: PASS.
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx`
 
-**Verify:** na raiz, `Test-TaskTypes 'src/app/(dashboard)/bots/[id]/page.tsx'` — esperado `TSC src/app/(dashboard)/bots/[id]/page.tsx OK`; em `web/admin`, `npx playwright test e2e/bots-custom.spec.ts -g "edit detail|normalization parity"` — esperado PASS.
+**Verify:** na raiz, `Test-TaskTypes 'src/app/(dashboard)/bots/[id]/page.tsx'` — esperado `TSC src/app/(dashboard)/bots/[id]/page.tsx OK`; em `web/admin` (com o dev server manual em `http://localhost:3100` ativo), `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "edit detail|normalization parity"` — esperado PASS.
 
 **Commit (controller only):** o implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` após o retorno do implementador. Antes do commit o controlador roda `code-review-graph update`. Commit em PT + DCO (`git commit -s`).
 
 **Interfaces:**
 - Consumes: `useBotModelDiscovery` (incluindo `invalidateDiscovery`), `BotModelFields` (Tasks 7 e 8), `tokenDraft` do #159, `CustomApiStyleField`/`ProviderTokenField` via `BotModelFields`, locale en (Task 4).
-- Produces: página sem `useEffect` de auto-load, sem `handleValidate`/[Validar] e sem switch "Endpoint sem autenticação"; `tokenDraft` preservado (`{provider, destination, value}`); `clearDraft` (`{provider, destination, kind: 'provider' | 'custom'}`) com `clearProviderToken`/`clearCustomToken` derivados; `typedToken` (`__redacted__` → vazio em qualquer provedor); `customTokenless` derivado `activeProvider === 'custom' && !typedToken && (clearCustomToken || customDestinationChanged)`; `lastDestination` + `useLayoutEffect` limpando drafts/descoberta quando um refetch muda provedor ou URL salva do custom; botão "Limpar token do bot" só quando aplicável (`savedCustomToken && !customTokenless && !customDestinationChanged`); `handleViewModels` envia `botId` (sempre no custom; não-custom só sem token digitado e sem clear pendente), `base_url`/`api_style`/`tokenless` no custom; save inalterado em estrutura (usa `typedToken`, `customTokenless` derivado e snapshots/revisão); `onSuccess` do hook atualiza `selectedModel` e, no custom, `pendingStyleValidation`/`validatedProbeKey`/`probeSnapshots` com os valores do clique; `resetModelDraft` chama `discovery.invalidateDiscovery()` e zera os drafts; `customApiStyleLegacyNote` só para bot originalmente `custom` sem estilo persistido; default de estilo preserva `chat_completions` do pai.
+- Produces: página sem `useEffect` de auto-load, sem `handleValidate`/[Validar] e sem switch "Endpoint sem autenticação"; `tokenDraft` preservado (`{provider, destination, value}`); `clearDraft` (`{provider, destination, kind: 'provider' | 'custom'}`) com `clearProviderToken`/`clearCustomToken` derivados; `typedToken` (`__redacted__` → vazio em qualquer provedor); `customTokenless` derivado `activeProvider === 'custom' && !typedToken && (clearCustomToken || customDestinationChanged)`; `lastDestination` + `useLayoutEffect` limpando drafts/descoberta quando um refetch muda provedor ou URL salva do custom; botão "Limpar token do bot" só quando aplicável (`savedCustomToken && !customTokenless && !customDestinationChanged`); `handleViewModels` envia `botId` (sempre no custom; não-custom só sem token digitado e sem clear pendente), `base_url`/`api_style`/`tokenless` no custom; save inalterado em estrutura (usa `typedToken`, `customTokenless` derivado e snapshots/revisão); `onSuccess` do hook atualiza `selectedModel` e, no custom, `pendingStyleValidation`/`validatedProbeKey`/`probeSnapshots` com os valores do clique; `resetModelDraft` chama `discovery.invalidateDiscovery()` e zera os drafts; `customApiStyleLegacyNote` só para bot originalmente `custom` sem estilo persistido; `customUrlValid` move de `canSaveModel` para `canSave` (`canSaveModel = validModel && !missingCredential`; `canSave = canSaveModel && customUrlValid && !styleNeedsValidation`) — Save continua bloqueado com URL inválida e `Test Bot` (`disabled={!canSaveModel}`) permanece habilitado (teste herdado do fork na Task 1); default de estilo preserva `chat_completions` do pai.
 
 - [ ] **Step 1: Baseline**
 
-Run (em `web/admin`): `npx playwright test e2e/bots-custom.spec.ts -g "edit detail|normalization parity" --max-failures=1`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "edit detail|normalization parity" --max-failures=1`
 Expected: FALHAR (ainda há [Validar], switch e auto-load).
 
 - [ ] **Step 2: Ajustar imports**
@@ -1686,6 +1756,24 @@ por:
   }
 ```
 
+6. Em `canSaveModel`/`canSave`, mover `customUrlValid` para `canSave` — mantém o Save bloqueado com URL inválida em rascunho e o `Test Bot` habilitado (ele testa o bot persistido; o teste herdado do fork na Task 1 espera `Test Bot` habilitado com `https://api.exemplo.com/v1?trace=1`). Trocar:
+
+```tsx
+  const customUrlValid = activeProvider !== 'custom' || currentCustomBaseUrl !== ''
+  const canSaveModel = validModel && !missingCredential && customUrlValid
+  // Validation gating blocks saving only; Test Bot tests the persisted bot.
+  const canSave = canSaveModel && !styleNeedsValidation
+```
+
+por:
+
+```tsx
+  const customUrlValid = activeProvider !== 'custom' || currentCustomBaseUrl !== ''
+  const canSaveModel = validModel && !missingCredential
+  // Validation gating blocks saving only; Test Bot tests the persisted bot.
+  const canSave = canSaveModel && customUrlValid && !styleNeedsValidation
+```
+
 - [ ] **Step 6: Atualizar `handleSave` para `typedToken`**
 
 No `handleSave` (bloco do provider `custom` e do não-custom), trocar:
@@ -1855,7 +1943,7 @@ Em `TabsContent value="general"`, substituir o bloco JSX que vai do `<div classN
 Run (na raiz): `Test-TaskTypes 'src/app/(dashboard)/bots/[id]/page.tsx'`
 Expected: `TSC src/app/(dashboard)/bots/[id]/page.tsx OK`.
 
-Run (em `web/admin`): `npx playwright test e2e/bots-custom.spec.ts -g "edit detail|normalization parity"`
+Run (em `web/admin`, com o dev server manual em `http://localhost:3100` ativo): `npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts -g "edit detail|normalization parity"`
 Expected: PASS.
 
 ---
@@ -1873,15 +1961,15 @@ Expected: PASS.
 
 ## Testes
 
-- `web/admin/e2e/bots-custom.spec.ts` (Task 1, baseline vermelho contra o código atual): base do fork #42 adaptada — criação (labels obrigatório/opcional, ausência de badge/Validate, [Ver models] ao lado do Modelo, sem auto-load, payload custom com/sem token, default Chat Completions, troca de estilo limpa lista, seleção mantida só se listada, loading/duplo clique, toast com `invalid base_url`/fallback, resposta obsoleta ignorada, fechamento do modal invalidando requisição pendente) e edição (sem auto-load nem `/ai/custom-models`, `bot_id`/`api_key`/`tokenless`/`base_url`/`api_style`, URL nova + token vazio → `tokenless`, URL igual + token vazio → `bot_id` + revisão, "Remove bot token" → `tokenless`, espaços/`__redacted__` mantêm clear e token efetivo cancela, não-custom com `bot_id`/`clear_provider_api_key`/cancelamento/omissão com clear, marcador nunca vira `api_key`, ausência do switch, modelo salvo ofertado, falha limpa lista/seleção, toast com mensagem do backend, salvar invalida requisição pendente, snapshots/409, refetch que limpa token/clear/descoberta, reconversão, conversão com default Chat Completions sem nota de legado, lista vazia, re-bloqueio de save, parcial, revisão obsoleta, normalização) + regressões da cadeia (max_tokens zero/ausente/positivo e limpar/digitar/salvar, refetch equivalente preservando token, refetch de provedor descartando token, URLs inválidas com toast e bloqueando salvar).
+- `web/admin/e2e/bots-custom.spec.ts` (Task 1, baseline vermelho contra o código atual): base do fork #42 adaptada — criação (labels obrigatório/opcional, ausência de badge/Validate, [Ver models] ao lado do Modelo, sem auto-load, payload custom com/sem token, `__redacted__` na criação tratado como credencial vazia — sem `api_key` no probe e `custom_api_key: ''` no create —, default Chat Completions, troca de estilo limpa lista, seleção mantida só se listada, loading/duplo clique, toast com `invalid base_url`/fallback, resposta obsoleta ignorada, fechamento do modal invalidando requisição pendente) e edição (sem auto-load nem `/ai/custom-models`, `bot_id`/`api_key`/`tokenless`/`base_url`/`api_style`, URL nova + token vazio → `tokenless`, URL igual + token vazio → `bot_id` + revisão, "Remove bot token" → `tokenless`, espaços/`__redacted__` mantêm clear e token efetivo cancela, não-custom com `bot_id`/`clear_provider_api_key`/cancelamento/omissão com clear, marcador nunca vira `api_key`, ausência do switch, modelo salvo ofertado, falha limpa lista/seleção, toast com mensagem do backend, salvar invalida requisição pendente, snapshots/409, refetch que limpa token/clear/descoberta, reconversão, conversão com default Chat Completions sem nota de legado, lista vazia, re-bloqueio de save, parcial, revisão obsoleta, normalização) + regressões da cadeia (max_tokens zero/ausente/positivo e limpar/digitar/salvar, refetch equivalente preservando token, refetch de provedor descartando token, URLs inválidas com toast e bloqueando salvar — o teste herdado `editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save` mantém `Test Bot` habilitado com URL inválida, pois a Task 10 move `customUrlValid` para `canSave`).
 - `web/admin/e2e/ai-providers-settings.spec.ts` (Task 2): baseline verde antes da Task 6; reexecutado na Task 6 e no gate.
 - `web/admin/e2e/settings.spec.ts` inalterado e passando; `web/admin/e2e/bots.spec.ts` não editado.
 - Gate final (controller, após as Tasks 1–10 aprovadas e commitadas, com `code-review-graph update` antes de cada commit):
   - `cd web/admin; npx tsc --noEmit` — exit 0;
   - `$env:NEXT_PUBLIC_API_URL='http://localhost:8081/api/v1'; $env:NEXT_PUBLIC_WS_URL='ws://localhost:8081/api/v1/ws'; cd web/admin; npm run build` — exit 0;
-  - `cd web/admin; npx playwright test e2e/bots-custom.spec.ts e2e/ai-providers-settings.spec.ts e2e/settings.spec.ts` — todos verdes;
+  - `cd web/admin; npx playwright test -c playwright.local.config.ts e2e/bots-custom.spec.ts e2e/ai-providers-settings.spec.ts e2e/settings.spec.ts` (dev server manual em :3100 ativo) — todos verdes;
   - `git diff --exit-code 626b27ac -- web/admin/e2e/settings.spec.ts` (na raiz) — exit 0 (arquivo inalterado);
-  - `cd web/admin; npx playwright test` — suíte completa verde;
+  - `cd web/admin; npx playwright test -c playwright.local.config.ts` (dev server manual em :3100 ativo) — suíte completa verde;
   - paridade recursiva das chaves de `bots` em pt-BR/en/es (mesmo probe da Task 5) e presença das 4 chaves novas nos três locales;
   - checks Go inalterados (sem mudança em Go): `go vet ./...`, `go build ./...`, `go test ./...` (skips de Windows pré-existentes documentados).
 
