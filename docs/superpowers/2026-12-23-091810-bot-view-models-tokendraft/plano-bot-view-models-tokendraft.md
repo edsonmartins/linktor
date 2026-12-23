@@ -481,7 +481,7 @@ Logo após o teste `partial save sends style with URL/token in the first PUT and
     })
 ```
 
-- [ ] **Step 8: Adicionar a regressão de `__redacted__` na criação (R2)**
+- [ ] **Step 8: Adicionar as regressões de `__redacted__` na criação (R2)**
 
 No bloco `describe('create dialog', ...)`, logo após o teste `creates a custom bot without a token as an endpoint without authentication`, inserir:
 
@@ -512,6 +512,61 @@ No bloco `describe('create dialog', ...)`, logo após o teste `creates a custom 
         custom_api_key: '',
         custom_api_style: 'chat_completions',
       })
+    })
+
+    test('treats the redaction marker as an empty credential on non-custom create', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot OpenAI Redacted')
+      await dialog.getByPlaceholder('type to set/update').fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      await selectModel(page, modelTrigger(dialog))
+      await dialog.getByRole('button', { name: 'Create Bot' }).click()
+      await expect.poll(() => created).toHaveLength(1)
+      expect(created[0]).toEqual({
+        name: 'Bot OpenAI Redacted',
+        type: 'customer_service',
+        provider: 'openai',
+        model: 'modelo-1',
+      })
+    })
+
+    test('non-custom redaction marker does not satisfy the required-credential gating on create', async ({ page }) => {
+      const discovery: Body[] = []
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/ai/providers', (route) =>
+        fulfillJson(route, {
+          success: true,
+          data: {
+            providers: PROVIDERS.map((provider) =>
+              provider.name === 'openai' ? { ...provider, configured: false, source: 'none' } : provider,
+            ),
+          },
+        }),
+      )
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot OpenAI Redacted')
+      const tokenInput = dialog.getByPlaceholder('type to set/update')
+      await tokenInput.fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
+
+      await tokenInput.fill('sk-real')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ api_key: 'sk-real' })
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeEnabled()
     })
 ```
 
@@ -861,6 +916,7 @@ Expected: `LOCALE_ES_OK`.
 @'
 const s=require('fs').readFileSync('src/hooks/use-bot-model-discovery.ts','utf8')
 for(const n of ['useBotModelDiscovery','discoverModels','clearDiscovery','invalidateDiscovery','useEffect','modelsFetchFailed','modelsFetchErrorHint','tokenless','chat_completions','inFlightRef','__redacted__'])if(!s.includes(n)){console.error('missing '+n);process.exit(1)}
+if(!/trimmedToken\s*===\s*'__redacted__'\s*\?\s*''\s*:\s*trimmedToken/.test(s)){console.error('missing redaction normalization');process.exit(1)}
 if(s.includes("'responses'")){console.error('old responses fallback');process.exit(1)}
 console.log('DISCOVERY_HOOK_OK')
 '@ | node -
@@ -1468,14 +1524,31 @@ por:
       setToken('')
 ```
 
-Em `buildCreatePayload`, remover a linha local `const typedToken = token.trim()` (passa a usar o `typedToken` derivado no componente, com `__redacted__` ⇒ vazio):
+Em `buildCreatePayload`, trocar (remove a linha local e passa a usar o `typedToken` derivado no componente, com `__redacted__` ⇒ vazio):
+
+```tsx
+  const buildCreatePayload = (): CreateBotInput => {
+    const typedToken = token.trim()
+    const payload: CreateBotInput = {
+```
+
+por:
 
 ```tsx
   const buildCreatePayload = (): CreateBotInput => {
     const payload: CreateBotInput = {
 ```
 
-Em `missingCredential`, trocar `!token.trim()` por `!typedToken`:
+Em `missingCredential`, trocar:
+
+```tsx
+  const missingCredential =
+    selectedProvider?.credential_policy === 'required' &&
+    !selectedProvider?.configured &&
+    !token.trim()
+```
+
+por:
 
 ```tsx
   const missingCredential =
@@ -1717,7 +1790,7 @@ Substituir todo o bloco entre `const savedCustomApiStyle: CustomAPIStyle =` e `v
   }, [bot, lastDestination, activeProvider, savedCustomBaseUrlKey, destinationRefetched])
 ```
 
-- [ ] **Step 5: Atualizar `modelOptions`, `validModel`, `canClearSavedToken`, `missingCredential` e remover o auto-load/reset**
+- [ ] **Step 5: Atualizar `modelOptions`, `validModel`, `canClearSavedToken`, `missingCredential`, `canSaveModel`/`canSave` e remover o auto-load/reset**
 
 1. Em `modelOptions` e `validModel`, trocar `models` por `discovery.models` (em `!discovery.models.includes(...)`, `[bot.model, ...discovery.models]`, `: discovery.models` e `discovery.models.includes(activeModel)`).
 2. Em `canClearSavedToken`, trocar:
@@ -1961,7 +2034,7 @@ Expected: PASS.
 
 ## Testes
 
-- `web/admin/e2e/bots-custom.spec.ts` (Task 1, baseline vermelho contra o código atual): base do fork #42 adaptada — criação (labels obrigatório/opcional, ausência de badge/Validate, [Ver models] ao lado do Modelo, sem auto-load, payload custom com/sem token, `__redacted__` na criação tratado como credencial vazia — sem `api_key` no probe e `custom_api_key: ''` no create —, default Chat Completions, troca de estilo limpa lista, seleção mantida só se listada, loading/duplo clique, toast com `invalid base_url`/fallback, resposta obsoleta ignorada, fechamento do modal invalidando requisição pendente) e edição (sem auto-load nem `/ai/custom-models`, `bot_id`/`api_key`/`tokenless`/`base_url`/`api_style`, URL nova + token vazio → `tokenless`, URL igual + token vazio → `bot_id` + revisão, "Remove bot token" → `tokenless`, espaços/`__redacted__` mantêm clear e token efetivo cancela, não-custom com `bot_id`/`clear_provider_api_key`/cancelamento/omissão com clear, marcador nunca vira `api_key`, ausência do switch, modelo salvo ofertado, falha limpa lista/seleção, toast com mensagem do backend, salvar invalida requisição pendente, snapshots/409, refetch que limpa token/clear/descoberta, reconversão, conversão com default Chat Completions sem nota de legado, lista vazia, re-bloqueio de save, parcial, revisão obsoleta, normalização) + regressões da cadeia (max_tokens zero/ausente/positivo e limpar/digitar/salvar, refetch equivalente preservando token, refetch de provedor descartando token, URLs inválidas com toast e bloqueando salvar — o teste herdado `editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save` mantém `Test Bot` habilitado com URL inválida, pois a Task 10 move `customUrlValid` para `canSave`).
+- `web/admin/e2e/bots-custom.spec.ts` (Task 1, baseline vermelho contra o código atual): base do fork #42 adaptada — criação (labels obrigatório/opcional, ausência de badge/Validate, [Ver models] ao lado do Modelo, sem auto-load, payload custom com/sem token, `__redacted__` na criação tratado como credencial vazia (custom: sem `api_key` no probe e `custom_api_key: ''` no create; não-custom: probe sem `api_key`, create sem `provider_api_key` e create bloqueado no gating de credencial obrigatória quando o provedor não está configurado), default Chat Completions, troca de estilo limpa lista, seleção mantida só se listada, loading/duplo clique, toast com `invalid base_url`/fallback, resposta obsoleta ignorada, fechamento do modal invalidando requisição pendente) e edição (sem auto-load nem `/ai/custom-models`, `bot_id`/`api_key`/`tokenless`/`base_url`/`api_style`, URL nova + token vazio → `tokenless`, URL igual + token vazio → `bot_id` + revisão, "Remove bot token" → `tokenless`, espaços/`__redacted__` mantêm clear e token efetivo cancela, não-custom com `bot_id`/`clear_provider_api_key`/cancelamento/omissão com clear, marcador nunca vira `api_key`, ausência do switch, modelo salvo ofertado, falha limpa lista/seleção, toast com mensagem do backend, salvar invalida requisição pendente, snapshots/409, refetch que limpa token/clear/descoberta, reconversão, conversão com default Chat Completions sem nota de legado, lista vazia, re-bloqueio de save, parcial, revisão obsoleta, normalização) + regressões da cadeia (max_tokens zero/ausente/positivo e limpar/digitar/salvar, refetch equivalente preservando token, refetch de provedor descartando token, URLs inválidas com toast e bloqueando salvar — o teste herdado `editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save` mantém `Test Bot` habilitado com URL inválida, pois a Task 10 move `customUrlValid` para `canSave`).
 - `web/admin/e2e/ai-providers-settings.spec.ts` (Task 2): baseline verde antes da Task 6; reexecutado na Task 6 e no gate.
 - `web/admin/e2e/settings.spec.ts` inalterado e passando; `web/admin/e2e/bots.spec.ts` não editado.
 - Gate final (controller, após as Tasks 1–10 aprovadas e commitadas, com `code-review-graph update` antes de cada commit):
