@@ -219,7 +219,7 @@ cliente, confira `senderType == "contact"`.
 
 > **Migração:** o campo único `content.media` foi removido; consumidores devem
 > ler `content.attachments[]` na ordem recebida (veja
-> [a nota de migração](https://github.com/LeonardoDiasRR/linktor/blob/main/docs/migrations/2026-12-17-webhook-content-attachments.md)).
+> [a nota de migração](https://github.com/edsonmartins/linktor/blob/main/docs/migrations/2026-12-17-webhook-content-attachments.md)).
 
 A URL é a referência durável da mídia e não carrega assinatura. Para baixar o arquivo, veja
 [Mídia](midia.md).
