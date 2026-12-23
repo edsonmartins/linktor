@@ -30,6 +30,8 @@ import (
 
 var v7intPNG = []byte("\x89PNG\r\n\x1a\npngdata")
 
+const v7intFallbackMessage = "fallback-v7int"
+
 type v7intMessageRepo struct {
 	repository.MessageRepository
 	mu          sync.Mutex
@@ -188,6 +190,7 @@ func (s *v7intStore) object(key string) ([]byte, bool) {
 
 type v7intFixture struct {
 	tenant   string
+	uc       *usecase.GenerateAIResponseUseCase
 	msgRepo  *v7intMessageRepo
 	store    *v7intStore
 	producer *testutil.MockProducer
@@ -195,9 +198,12 @@ type v7intFixture struct {
 	callback nats.BotResponseHandler
 	req      *nats.BotResponseRequest
 	body     func() string
+	requests func() int
 }
 
-func newV7intFixture(t *testing.T, style string, threshold float64, withInputAttachment bool) *v7intFixture {
+// newV7intFixture wires a custom bot to a fake inference server; respond4xx
+// makes the server reject every request with 400 instead of succeeding.
+func newV7intFixture(t *testing.T, style string, threshold float64, withInputAttachment, respond4xx bool) *v7intFixture {
 	t.Helper()
 	runID := uuid.NewString()
 	tenant := "tenant-" + runID
@@ -209,11 +215,17 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 
 	var bodyMu sync.Mutex
 	var captured string
+	requestCount := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		bodyMu.Lock()
 		captured = string(b)
+		requestCount++
 		bodyMu.Unlock()
+		if respond4xx {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		png := base64.StdEncoding.EncodeToString(v7intPNG)
 		switch r.URL.Path {
@@ -236,7 +248,7 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 	bot := &entity.Bot{
 		ID: botID, TenantID: tenant, Status: entity.BotStatusActive, Provider: entity.AIProviderCustom,
 		Model: "m", Channels: []string{channelID},
-		Config: entity.BotConfig{CustomBaseURL: srv.URL + "/v1/", CustomAPIKey: "sk-intg", CustomAPIStyle: style, ConfidenceThreshold: threshold},
+		Config: entity.BotConfig{CustomBaseURL: srv.URL + "/v1/", CustomAPIKey: "sk-intg", CustomAPIStyle: style, ConfidenceThreshold: threshold, FallbackMessage: v7intFallbackMessage},
 	}
 	var inputAttachments []*entity.MessageAttachment
 	if withInputAttachment {
@@ -258,13 +270,18 @@ func newV7intFixture(t *testing.T, style string, threshold float64, withInputAtt
 	sendUC := usecase.NewSendMessageUseCase(msgRepo, v7intConversationRepo{conv: conv}, v7intChannelRepo{ch: ch}, v7intContactRepo{contact: contact}, producer)
 
 	return &v7intFixture{
-		tenant: tenant, msgRepo: msgRepo, store: store, producer: producer, respRepo: respRepo,
+		tenant: tenant, uc: uc, msgRepo: msgRepo, store: store, producer: producer, respRepo: respRepo,
 		callback: botResponseCallback(uc, sendUC),
 		req:      &nats.BotResponseRequest{MessageID: msgID, ConversationID: convID, TenantID: tenant, ChannelID: channelID, BotID: botID, Content: ""},
 		body: func() string {
 			bodyMu.Lock()
 			defer bodyMu.Unlock()
 			return captured
+		},
+		requests: func() int {
+			bodyMu.Lock()
+			defer bodyMu.Unlock()
+			return requestCount
 		},
 	}
 }
@@ -320,7 +337,7 @@ func v7intDeliverViaJetStream(t *testing.T, endpoint string, callback nats.BotRe
 func TestGenerateAIResponse_Integration(t *testing.T) {
 	for _, style := range []string{entity.CustomAPIStyleChatCompletions, entity.CustomAPIStyleResponses} {
 		t.Run(style, func(t *testing.T) {
-			f := newV7intFixture(t, style, 0, true)
+			f := newV7intFixture(t, style, 0, true, false)
 			if endpoint := os.Getenv("AI_MULTIMODAL_TEST_NATS_URL"); endpoint != "" {
 				v7intDeliverViaJetStream(t, endpoint, f.callback, f.req)
 			} else {
@@ -387,7 +404,7 @@ func TestGenerateAIResponse_Integration(t *testing.T) {
 }
 
 func TestGenerateAIResponse_IntegrationEscalation(t *testing.T) {
-	f := newV7intFixture(t, entity.CustomAPIStyleResponses, 0.99, false)
+	f := newV7intFixture(t, entity.CustomAPIStyleResponses, 0.99, false, false)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	require.NoError(t, f.callback(ctx, f.req))
@@ -402,4 +419,37 @@ func TestGenerateAIResponse_IntegrationEscalation(t *testing.T) {
 	require.NotNil(t, audit)
 	_, hasOutput := audit.Prompt["output_attachments"]
 	assert.False(t, hasOutput, "escalated result must not reference output attachments")
+}
+
+func TestGenerateAIResponse_IntegrationRetryFailureEscalation(t *testing.T) {
+	f := newV7intFixture(t, entity.CustomAPIStyleResponses, 0, true, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Production entry point: the escalated result must not send anything.
+	require.NoError(t, f.callback(ctx, f.req))
+	assert.Equal(t, 2, f.requests(), "the text-only retry must fail too: exactly two POSTs")
+	assert.Zero(t, f.store.uploadCount(), "escalated result must not attempt any upload")
+	assert.Zero(t, f.store.objectCount())
+	assert.Empty(t, f.producer.OutboundMessages)
+	f.msgRepo.mu.Lock()
+	assert.Empty(t, f.msgRepo.created)
+	f.msgRepo.mu.Unlock()
+
+	// The failure path returns before the audit write and the response event,
+	// so the escalation contract is observed on a second run of the same
+	// failing endpoint.
+	out, err := f.uc.Execute(ctx, &usecase.GenerateAIResponseInput{
+		MessageID:      f.req.MessageID,
+		ConversationID: f.req.ConversationID,
+		TenantID:       f.req.TenantID,
+		ChannelID:      f.req.ChannelID,
+		Content:        f.req.Content,
+	})
+	require.NoError(t, err)
+	assert.True(t, out.ShouldEscalate, "the retry failure must escalate the conversation")
+	assert.Equal(t, v7intFallbackMessage, out.Response, "the escalation must carry the fallback message")
+
+	// Neither run writes an audit, so nothing references output attachments.
+	assert.Nil(t, f.respRepo.lastResponse(), "the failure path must not persist an audit")
 }
