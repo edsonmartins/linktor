@@ -300,11 +300,16 @@ Pré-condições: F3d verde; PR 6 corrigido re-aprovado pelo `revisor-pleno` (fa
      de afirmar o `make test` literal no Windows.
    - Rascunhos locais existentes (fora do repo, em `pr-bodies/`) devem ser reconciliados antes de
      abrir cada PR: no `pr-bodies/pr-05.md`, trocar a branch citada
-     (`feat/bot-view-models-tokendraft-upstream` → `feat/bot-view-models-upstream`), o caminho do
-     plano (`plan-05-bot-view-models-tokendraft.md` →
-     `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/plano-bot-view-models-tokendraft.md`)
-     e o print (`bot-model-fields.png` → `docs/screenshots/bot-view-models.png`, inclusive a URL raw
-     na branch `feat/bot-view-models-upstream`); nos PRs 4/6/8/10/11/12 marcar
+     (`feat/bot-view-models-tokendraft-upstream` → `feat/bot-view-models-upstream`), a pasta citada
+     (`docs/superpowers/2026-12-22-<hhmmss>-bot-view-models-tokendraft/` →
+     `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/`), o caminho do plano
+     (`plan-05-bot-view-models-tokendraft.md` →
+     `docs/superpowers/2026-12-23-091810-bot-view-models-tokendraft/plano-bot-view-models-tokendraft.md`),
+     o print (`bot-model-fields.png` → `docs/screenshots/bot-view-models.png`, inclusive a URL raw
+     na branch `feat/bot-view-models-upstream`) e corrigir a afirmação de que a branch "ainda não
+     existe (topo da cadeia, criado na F3b)" — a branch já existe (spec e plano commitados em
+     `5f23dc77` no snapshot); a implementação e os checks ficam para a F3b/F3d, com o checklist
+     ainda pendente; nos PRs 4/6/8/10/11/12 marcar
      prints e docs já commitados (o `pr-12.md` marca o print local `75fbdd0a` como pendente;
      atualizar); nos PRs 13/14, marcar prints e docs commitados após a captura/push da F3a; em
      todos, marcar só o que foi efetivamente verificado na F3d e deixar o CI pendente até o
