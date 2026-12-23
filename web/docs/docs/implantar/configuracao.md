@@ -132,6 +132,8 @@ procedimento completo está em [Backup e atualização](./backup-e-atualizacao.m
 |---|---|---|
 | `LINKTOR_SEED_DEMO` | vazio | `true` executa o seed também em `release`. Fora de `release` o seed sempre é tentado. |
 | `SEED_ADMIN_PASSWORD` | vazio | Senha de `admin@demo.com` e `agent@demo.com`. Vazia: senha aleatória, impressa uma vez no log. |
+| `SEED_SUPER_ADMIN_EMAIL` | vazio | E-mail do super admin da plataforma (perfil `super_admin`, fora de tenant; tela `/tenants`). Definido com a senha, o seed garante um único `super_admin` ativo (idempotente, mesmo com base populada); sem as duas, nada é criado (aviso no log). No Docker Compose local o `docker-compose.override.yml` as repassa do `.env` ao container. |
+| `SEED_SUPER_ADMIN_PASSWORD` | vazio | Senha do super admin da plataforma (mínimo 8 caracteres; validada no bootstrap). |
 | `SEED_RESET_DESTRUCTIVE` | vazio | `true` **apaga** mensagens, conversas, contatos, canais, usuários e tenants antes de recriar o seed. Só tem efeito quando a tabela `users` está vazia. Nunca use fora de desenvolvimento. |
 
 O seed só age quando a tabela `users` está vazia.
