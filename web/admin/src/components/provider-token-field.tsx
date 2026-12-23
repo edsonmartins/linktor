@@ -2,24 +2,19 @@
 
 import { useId } from 'react'
 import { useTranslations } from 'next-intl'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
 export interface ProviderTokenFieldProps {
   label: string
-  optionalLabel?: string
   value: string
   onValueChange: (value: string) => void
-  onValidate: () => void
-  validating: boolean
-  optional?: boolean
-  disabled?: boolean
-  // Keeps [Validar] clickable while the input stays disabled (edit page:
-  // tokenless custom discovery does not use the typed token). Defaults to
-  // `disabled` when omitted.
-  validateDisabled?: boolean
+  // Optional validation action: the [Validate] button renders only when
+  // `onValidate` is provided (AI providers settings). Bot forms validate
+  // through [View models] instead.
+  onValidate?: () => void
+  validating?: boolean
   placeholder: string
   statusText?: string
   savedTokenLabel?: string
@@ -36,14 +31,10 @@ export interface ProviderTokenFieldProps {
  */
 export function ProviderTokenField({
   label,
-  optionalLabel,
   value,
   onValueChange,
   onValidate,
   validating,
-  optional,
-  disabled,
-  validateDisabled,
   placeholder,
   statusText,
   savedTokenLabel,
@@ -55,12 +46,7 @@ export function ProviderTokenField({
 
   return (
     <div className="grid gap-2">
-      <div className="flex items-center gap-2">
-        <Label htmlFor={inputId}>{label}</Label>
-        {optional && optionalLabel && (
-          <Badge variant="outline">{optionalLabel}</Badge>
-        )}
-      </div>
+      <Label htmlFor={inputId}>{label}</Label>
       <div className="flex gap-2">
         <Input
           id={inputId}
@@ -68,17 +54,17 @@ export function ProviderTokenField({
           className="flex-1"
           value={value}
           placeholder={placeholder}
-          disabled={disabled}
           onChange={(e) => onValueChange(e.target.value)}
         />
-        <Button
-          type="button"
-          onClick={onValidate}
-          disabled={validateDisabled ?? disabled}
-          loading={validating}
-        >
-          {validating ? t('validating') : t('validate')}
-        </Button>
+        {onValidate && (
+          <Button
+            type="button"
+            onClick={onValidate}
+            loading={validating}
+          >
+            {validating ? t('validating') : t('validate')}
+          </Button>
+        )}
       </div>
       {(statusText || savedTokenLabel || onClearSavedToken) && (
         <div className="flex items-center gap-2">
