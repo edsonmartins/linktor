@@ -835,7 +835,7 @@ Envie a mídia por URL pública (ou enviada antes pelo Linktor — veja [Mídia]
 
 O texto vira a legenda. Na entrada, a Meta entrega só um identificador de mídia: o Linktor baixa o
 arquivo com o token do canal e o regrava no armazenamento de mídia, de modo que o evento já traz uma
-URL utilizável em `content.media.url`.
+URL utilizável em `content.attachments[].url`.
 
 ### Modelos de mensagem (templates) {#modelos}
 
@@ -923,7 +923,7 @@ Com `webhook_url` e `credentials.webhook_secret` definidos, cada evento do canal
 }
 ```
 
-Mídia chega em `data.message.content.media` (`url`, `mimeType`, `filename`, `size`, `caption`).
+Mídia chega em `data.message.content.attachments[]` (lista ordenada; cada item com `url`, `type`, `mimeType`, `filename`, `size`).
 
 ### Status de entrega e pricing {#status}
 

@@ -161,10 +161,15 @@ func (c *Client) PostMessage(ctx context.Context, channel, text string) (string,
 	return result.TS, nil
 }
 
-// UploadFile shares a file to a channel using Slack's external upload flow
-// (getUploadURLExternal → POST bytes → completeUploadExternal). initialComment
-// becomes the message text. Returns the new file id.
-func (c *Client) UploadFile(ctx context.Context, channelID, filename, initialComment string, data []byte) (string, error) {
+// FileRef identifies one uploaded file when sharing a multi-file upload.
+type FileRef struct {
+	ID    string
+	Title string
+}
+
+// UploadFileBytes reserves an upload URL, sends the bytes and returns the file
+// id without sharing it in a channel (use CompleteUploadExternal afterwards).
+func (c *Client) UploadFileBytes(ctx context.Context, filename string, data []byte) (string, error) {
 	uploadURL, fileID, err := c.getUploadURLExternal(ctx, filename, len(data))
 	if err != nil {
 		return "", err
@@ -172,10 +177,71 @@ func (c *Client) UploadFile(ctx context.Context, channelID, filename, initialCom
 	if err := c.postBytes(ctx, uploadURL, filename, data); err != nil {
 		return "", err
 	}
-	if err := c.completeUploadExternal(ctx, channelID, fileID, filename, initialComment); err != nil {
+	return fileID, nil
+}
+
+// UploadFile shares a file to a channel using Slack's external upload flow.
+// initialComment becomes the message text. Returns the new file id.
+func (c *Client) UploadFile(ctx context.Context, channelID, filename, initialComment string, data []byte) (string, error) {
+	fileID, err := c.UploadFileBytes(ctx, filename, data)
+	if err != nil {
+		return "", err
+	}
+	if err := c.CompleteUploadExternal(ctx, channelID, []FileRef{{ID: fileID, Title: filename}}, initialComment); err != nil {
 		return "", err
 	}
 	return fileID, nil
+}
+
+// CompleteUploadExternal finalizes one or more uploaded files and shares them
+// in channelID, optionally with an initial comment.
+func (c *Client) CompleteUploadExternal(ctx context.Context, channelID string, files []FileRef, initialComment string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("slack: no files to complete")
+	}
+	payload := map[string]interface{}{
+		"channel_id": channelID,
+	}
+	items := make([]map[string]string, 0, len(files))
+	for _, f := range files {
+		items = append(items, map[string]string{"id": f.ID, "title": f.Title})
+	}
+	payload["files"] = items
+	if initialComment != "" {
+		payload["initial_comment"] = initialComment
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiBase+"/files.completeUploadExternal", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Authorization", "Bearer "+c.botToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &apiError{Code: resp.StatusCode}
+	}
+
+	var result struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	if !result.OK {
+		return &apiError{Err: result.Error}
+	}
+	return nil
 }
 
 // getUploadURLExternal reserves an upload URL and file id for a file of length n.
@@ -244,49 +310,6 @@ func (c *Client) postBytes(ctx context.Context, uploadURL, filename string, data
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &apiError{Code: resp.StatusCode}
-	}
-	return nil
-}
-
-// completeUploadExternal finalizes the upload and shares the file to a channel.
-func (c *Client) completeUploadExternal(ctx context.Context, channelID, fileID, title, initialComment string) error {
-	payload := map[string]interface{}{
-		"files":      []map[string]string{{"id": fileID, "title": title}},
-		"channel_id": channelID,
-	}
-	if initialComment != "" {
-		payload["initial_comment"] = initialComment
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiBase+"/files.completeUploadExternal", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	req.Header.Set("Authorization", "Bearer "+c.botToken)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &apiError{Code: resp.StatusCode}
-	}
-
-	var result struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return err
-	}
-	if !result.OK {
-		return &apiError{Err: result.Error}
 	}
 	return nil
 }

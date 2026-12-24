@@ -523,11 +523,10 @@ func channelType(channel *entity.Channel, p eventPayload) string {
 }
 
 func buildContent(p eventPayload) MessageContent {
-	content := MessageContent{Text: p.str("content")}
-	if media := p.media(); media != nil {
-		content.Media = media
+	return MessageContent{
+		Text:        p.str("content"),
+		Attachments: p.attachments(),
 	}
-	return content
 }
 
 // inboundGroup builds the group block when the message came from a group
@@ -614,30 +613,37 @@ func (p eventPayload) str(key string) string {
 	return ""
 }
 
-// media extracts the first attachment (if any) from the payload's "attachments"
-// list. Attachments arrive as a JSON array of objects after NATS round-trip.
-func (p eventPayload) media() *MediaPayload {
+// attachments extracts the ordered attachment list from the payload's
+// "attachments" array (JSON-decoded maps). Entries without url are skipped.
+func (p eventPayload) attachments() []AttachmentPayload {
 	raw, ok := p["attachments"].([]interface{})
 	if !ok || len(raw) == 0 {
 		return nil
 	}
-	first, ok := raw[0].(map[string]interface{})
-	if !ok {
+	out := make([]AttachmentPayload, 0, len(raw))
+	for _, item := range raw {
+		first, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		att := eventPayload(first)
+		url := att.str("url")
+		if url == "" {
+			continue
+		}
+		payload := AttachmentPayload{
+			URL:      url,
+			Type:     att.str("type"),
+			MimeType: att.str("mime_type"),
+			Filename: att.str("filename"),
+		}
+		if size, ok := first["size_bytes"].(float64); ok {
+			payload.Size = int64(size)
+		}
+		out = append(out, payload)
+	}
+	if len(out) == 0 {
 		return nil
 	}
-	att := eventPayload(first)
-	url := att.str("url")
-	if url == "" {
-		return nil
-	}
-	media := &MediaPayload{
-		URL:      url,
-		MimeType: att.str("mime_type"),
-		Filename: att.str("filename"),
-		Caption:  att.str("caption"),
-	}
-	if size, ok := first["size_bytes"].(float64); ok {
-		media.Size = int64(size)
-	}
-	return media
+	return out
 }

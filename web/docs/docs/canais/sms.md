@@ -654,7 +654,7 @@ Twilio baixa a mídia dessa URL, que precisa ser pública. Mais opções em
 
 - `senderId` é o telefone de quem enviou; `metadata.externalId` é o `MessageSid` da Twilio. SMS não
   traz nome do remetente, então não há `senderName`.
-- Num MMS, `contentType` é `image` e `content.media` descreve a **primeira** mídia. As mídias da
+- Num MMS, `contentType` é `image` e `content.attachments[]` lista todas as mídias recebidas, na ordem. As mídias da
   Twilio ficam atrás de autenticação; o Linktor as baixa com o Account SID e o Auth Token e as
   re-hospeda no armazenamento do servidor.
 - O evento é entregue por `POST` no `webhook_url`, assinado com `credentials.webhook_secret`
@@ -669,7 +669,7 @@ Twilio baixa a mídia dessa URL, que precisa ser pública. Mais opções em
   consentimento e de opt-out do país de destino; a Twilio trata palavras como `STOP` por conta
   própria e passa a recusar envios para quem saiu.
 - **MMS recebido vira `image`**, qualquer que seja o tipo real do arquivo; o MIME verdadeiro vai em
-  `content.media.mimeType`.
+  `content.attachments[].mimeType`.
 - **Modelos e botões** não existem em SMS. Um envio de modelo sai como texto simples com os
   parâmetros concatenados.
 - **Erros da Twilio** no envio (número inválido, sem saldo, destino bloqueado) voltam como

@@ -227,3 +227,97 @@ func TestClassifyError(t *testing.T) {
 		t.Error("503 should be transient")
 	}
 }
+
+func TestCompleteUploadExternalSharesMultipleFiles(t *testing.T) {
+	var completed map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/files.completeUploadExternal") {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&completed)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient("xoxb-tok")
+	client.apiBase = srv.URL
+	err := client.CompleteUploadExternal(context.Background(), "C1", []FileRef{
+		{ID: "F1", Title: "1.png"},
+		{ID: "F2", Title: "2.png"},
+	}, "álbum")
+	if err != nil {
+		t.Fatalf("CompleteUploadExternal: %v", err)
+	}
+	files, ok := completed["files"].([]interface{})
+	if !ok || len(files) != 2 {
+		t.Fatalf("files = %#v", completed["files"])
+	}
+	first := files[0].(map[string]interface{})
+	second := files[1].(map[string]interface{})
+	if first["id"] != "F1" || second["id"] != "F2" || completed["initial_comment"] != "álbum" {
+		t.Fatalf("payload = %#v", completed)
+	}
+}
+
+func TestSenderMediaGroupUploadsAllFilesInOneExternalComplete(t *testing.T) {
+	uploads := 0
+	var completed map[string]interface{}
+	var postCalled bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/files.getUploadURLExternal"):
+			uploads++
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"ok":true,"upload_url":%q,"file_id":"F%d"}`, "http://"+r.Host+"/upload", uploads)
+		case r.URL.Path == "/upload":
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/files.completeUploadExternal"):
+			_ = json.NewDecoder(r.Body).Decode(&completed)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasPrefix(r.URL.Path, "/media/"):
+			_, _ = w.Write([]byte("bytes-" + r.URL.Path))
+		case strings.HasSuffix(r.URL.Path, "/chat.postMessage"):
+			postCalled = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s := &slackSender{client: &Client{botToken: "xoxb-tok", apiBase: srv.URL, httpClient: srv.Client()}}
+	rec, err := s.Send(context.Background(), &outbound.Message{
+		To: "C1",
+		Content: outbound.MediaGroup{Caption: "álbum", Items: []outbound.Media{
+			{Type: outbound.MediaImage, URL: srv.URL + "/media/1.png", Filename: "1.png"},
+			{Type: outbound.MediaImage, URL: srv.URL + "/media/2.png", Filename: "2.png"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if postCalled {
+		t.Fatal("group upload must not fall back to chat.postMessage")
+	}
+	if rec.ProviderMessageID != "F1" {
+		t.Fatalf("receipt = %q, want F1", rec.ProviderMessageID)
+	}
+	if uploads != 2 {
+		t.Fatalf("uploads = %d, want 2", uploads)
+	}
+	files, ok := completed["files"].([]interface{})
+	if !ok || len(files) != 2 {
+		t.Fatalf("completed files = %#v", completed["files"])
+	}
+	if files[0].(map[string]interface{})["id"] != "F1" || files[1].(map[string]interface{})["id"] != "F2" {
+		t.Fatalf("file order wrong: %#v", files)
+	}
+	if completed["initial_comment"] != "álbum" {
+		t.Fatalf("initial_comment = %v", completed["initial_comment"])
+	}
+}

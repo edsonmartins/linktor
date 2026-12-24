@@ -773,7 +773,7 @@ Mattermost é entregue ao seu sistema como `message.received`:
 | `data.message.metadata.senderName` | Nome de usuário de quem escreveu, sem o `@` |
 | `data.message.metadata.externalId` | Id do post no Mattermost |
 | `data.message.contentType` | `text`, ou `image` / `video` / `audio` / `document` quando há arquivo (pelo MIME) |
-| `data.message.content.media` | Presente quando há arquivo **e** o Linktor conseguiu hospedá-lo: `url`, `mimeType`, `filename`, `size`. Só o primeiro arquivo é enviado no evento |
+| `data.message.content.attachments[]` | Presente quando há arquivos **e** o Linktor conseguiu hospedá-los: lista ordenada com `url`, `type`, `mimeType`, `filename`, `size` |
 
 A entrega é assinada com `X-Linktor-Signature` e `X-Linktor-Timestamp`; como validar está em
 [Receber eventos](../api/receber-eventos.md). **Sem segredo de assinatura o Linktor não entrega

@@ -30,32 +30,12 @@ type Adapter struct {
 // NewAdapter creates a new SMS/Twilio adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeSMS,
-		Name:        "SMS (Twilio)",
-		Description: "SMS messaging via Twilio",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-			},
-			SupportsMedia:           true, // MMS
-			SupportsLocation:        false,
-			SupportsTemplates:       false,
-			SupportsInteractive:     false,
-			SupportsReadReceipts:    false,
-			SupportsTypingIndicator: false,
-			SupportsReactions:       false,
-			SupportsReplies:         false,
-			SupportsForwarding:      false,
-			MaxMessageLength:        1600,            // SMS segment limit
-			MaxMediaSize:            5 * 1024 * 1024, // 5MB for MMS
-			MaxAttachments:          10,              // MMS supports up to 10 media items
-			SupportedMediaTypes: []string{
-				"image/jpeg", "image/png", "image/gif",
-			},
-		},
+		Type:         plugin.ChannelTypeSMS,
+		Name:         "SMS (Twilio)",
+		Description:  "SMS messaging via Twilio",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeSMS)),
 	}
 
 	return &Adapter{

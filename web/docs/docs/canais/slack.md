@@ -774,7 +774,7 @@ Com **URL do Consumidor** e **Segredo de Assinatura** preenchidos, cada mensagem
 | `data.message.senderId` | Id do canal do Slack onde a mensagem foi escrita. É o valor a usar em `to` para responder |
 | `data.message.metadata.externalId` | O `ts` da mensagem no Slack |
 | `data.message.contentType` | `text`, ou `image` / `video` / `audio` / `document` quando há arquivo (pelo MIME) |
-| `data.message.content.media` | Presente quando há arquivo: `url`, `mimeType`, `filename`, `size`. Só o primeiro arquivo é enviado no evento |
+| `data.message.content.attachments[]` | Presente quando há arquivos: lista ordenada com `url`, `type`, `mimeType`, `filename`, `size` |
 
 O id do usuário do Slack que escreveu não faz parte do evento: no Slack, o contato do Linktor é o
 canal, não a pessoa.

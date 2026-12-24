@@ -87,7 +87,7 @@ func (suite *AdapterTestSuite) TestNewAdapter_HasCorrectCapabilities() {
 
 	// Check limits
 	assert.Equal(suite.T(), 65536, caps.MaxMessageLength)
-	assert.Equal(suite.T(), int64(100*1024*1024), caps.MaxMediaSize)
+	assert.Equal(suite.T(), int64(64*1024*1024), caps.MaxMediaSize)
 	assert.Equal(suite.T(), 1, caps.MaxAttachments)
 }
 

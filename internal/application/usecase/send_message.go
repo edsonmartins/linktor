@@ -10,6 +10,7 @@ import (
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
 	"github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/plugin"
 )
 
 // SendMessageInput represents input for sending a message
@@ -102,6 +103,22 @@ func (uc *SendMessageUseCase) Execute(ctx context.Context, input *SendMessageInp
 		return nil, errors.New(errors.ErrCodeChannelDisconnected, "channel is not active")
 	}
 
+	if caps := plugin.DeliveryCapabilitiesFor(string(channel.Type)); caps != nil {
+		bodyBytes := plugin.DeliveryBodyBytes(string(channel.Type), input.Content, input.Metadata["html_body"])
+		for i, att := range input.Attachments {
+			attBody := int64(0)
+			if i == 0 {
+				attBody = bodyBytes
+			}
+			if err := plugin.ValidateAttachment(caps, string(channel.Type), plugin.AttachmentInput{
+				URL: att.URL, Type: att.Type, MimeType: att.MimeType, Filename: att.Filename,
+				SizeBytes: att.SizeBytes, BodyBytes: attBody,
+			}); err != nil {
+				return nil, errors.Validation(err.Error())
+			}
+		}
+	}
+
 	// Get contact
 	contact, err := uc.contactRepo.FindByID(ctx, conversation.ContactID)
 	if err != nil {
@@ -149,18 +166,20 @@ func (uc *SendMessageUseCase) Execute(ctx context.Context, input *SendMessageInp
 	}
 
 	// Create attachments
-	for _, att := range input.Attachments {
+	for i, att := range input.Attachments {
 		attachment := &entity.MessageAttachment{
-			ID:           uuid.New().String(),
-			MessageID:    message.ID,
-			Type:         att.Type,
-			URL:          att.URL,
-			Filename:     att.Filename,
-			MimeType:     att.MimeType,
-			SizeBytes:    att.SizeBytes,
-			ThumbnailURL: att.ThumbnailURL,
-			Metadata:     make(map[string]string),
-			CreatedAt:    now,
+			ID:             uuid.New().String(),
+			MessageID:      message.ID,
+			Type:           att.Type,
+			URL:            att.URL,
+			Filename:       att.Filename,
+			MimeType:       att.MimeType,
+			SizeBytes:      att.SizeBytes,
+			ThumbnailURL:   att.ThumbnailURL,
+			Metadata:       make(map[string]string),
+			Position:       i,
+			DeliveryStatus: "pending",
+			CreatedAt:      now,
 		}
 		message.Attachments = append(message.Attachments, attachment)
 	}
@@ -244,6 +263,7 @@ func (uc *SendMessageUseCase) toNATSAttachments(attachments []*entity.MessageAtt
 	result := make([]nats.AttachmentData, 0, len(attachments))
 	for _, att := range attachments {
 		result = append(result, nats.AttachmentData{
+			ID:           att.ID,
 			Type:         att.Type,
 			URL:          att.URL,
 			Filename:     att.Filename,

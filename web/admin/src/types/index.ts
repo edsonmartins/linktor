@@ -276,11 +276,17 @@ export type MessageStatus =
 export interface MessageAttachment {
   id: string
   message_id: string
-  type: 'image' | 'video' | 'audio' | 'document'
+  type: string
   url: string
   filename?: string
   mime_type?: string
-  size?: number
+  size_bytes?: number
+  thumbnail_url?: string
+  metadata?: Record<string, string>
+  position: number
+  delivery_status?: 'pending' | 'sent' | 'failed'
+  delivery_external_id?: string
+  delivery_error?: string
   created_at: string
 }
 

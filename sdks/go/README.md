@@ -105,7 +105,7 @@ msg, _ := client.Conversations.SendText(ctx, "conv-id", "Hello!")
 
 // Send message with options
 msg, _ := client.Conversations.SendMessage(ctx, "conv-id", &types.SendMessageInput{
-    Text: "Hello!",
+    Content: "Hello!",
     Metadata: map[string]interface{}{"key": "value"},
 })
 
@@ -243,6 +243,13 @@ func main() {
     log.Fatal(http.ListenAndServe(":8080", nil))
 }
 ```
+
+### Message attachments (`message.received`)
+
+`data.message.content` carries `text` and, when the message has files, the
+ordered list `attachments[]` (`url`, `type`, `mimeType`, `filename`, `size`).
+`content.media` was removed in the multi-attachments contract; consumers must
+read `content.attachments[]` (see `../../docs/migrations/2026-12-17-webhook-content-attachments.md`).
 
 ### Manual Verification
 

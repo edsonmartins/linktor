@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -800,4 +801,49 @@ func TestDirectSend_AbandonedReservationIsReclaimed(t *testing.T) {
 	assert.NotEqual(t, "mensagem-que-nunca-existiu", id)
 	assert.Len(t, d.producer.OutboundMessages, 1)
 	assert.Equal(t, id, d.idempotency.Reservations[key], "a chave passa a proteger a nova mensagem")
+}
+
+// reserveSpy counts Reserve attempts so a rejection test can prove validation
+// ran before any reservation was made (Reservations empty also passes when a
+// reservation is released, so the counter is the only reliable signal).
+type reserveSpy struct {
+	*testutil.MockMessageIdempotencyRepository
+	calls int
+}
+
+func (s *reserveSpy) Reserve(ctx context.Context, tenantID, key, messageID string) (string, error) {
+	s.calls++
+	return s.MockMessageIdempotencyRepository.Reserve(ctx, tenantID, key, messageID)
+}
+
+func TestDirectSend_RejectsAttachmentOverChannelLimit(t *testing.T) {
+	d := setupDirectSend()
+	seedConnectedChannel(d.channels, "channel-1", "tenant-1", entity.ChannelTypeWhatsAppOfficial)
+	spy := &reserveSpy{MockMessageIdempotencyRepository: d.idempotency}
+	d.handler.messageService.SetIdempotencyStore(spy)
+
+	w, resp := postDirectSend(d, map[string]interface{}{
+		"channel_id":   "channel-1",
+		"to":           "+5511999999999",
+		"content_type": "image",
+		"metadata":     map[string]interface{}{"idempotency_key": "chave-rejeitada"},
+		"attachments": []map[string]interface{}{{
+			"url":        "https://arquivos.exemplo/foto.png",
+			"type":       "image",
+			"filename":   "foto.png",
+			"mime_type":  "image/png",
+			"size_bytes": 6 * 1024 * 1024,
+		}},
+	})
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.NotNil(t, resp.Error)
+	assert.Contains(t, resp.Error.Message, "foto.png")
+	assert.Contains(t, resp.Error.Message, "5 MB")
+	assert.Contains(t, resp.Error.Message, "WhatsApp Official")
+	assert.Empty(t, d.messages.Messages)
+	assert.Empty(t, d.producer.OutboundMessages)
+	assert.Empty(t, d.contacts.Contacts)
+	assert.Empty(t, d.convos.Conversations)
+	assert.Zero(t, spy.calls, "validação deve preceder até a tentativa de reserva de idempotência")
 }

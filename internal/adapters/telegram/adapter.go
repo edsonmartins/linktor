@@ -25,43 +25,12 @@ type Adapter struct {
 // NewAdapter creates a new Telegram adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeTelegram,
-		Name:        "Telegram",
-		Description: "Telegram Bot API integration",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeAudio,
-				plugin.ContentTypeDocument,
-				plugin.ContentTypeLocation,
-				plugin.ContentTypeContact,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        true,
-			SupportsTemplates:       false,
-			SupportsInteractive:     true, // Inline keyboards
-			SupportsReadReceipts:    false,
-			SupportsTypingIndicator: true,
-			SupportsReactions:       false,
-			SupportsReplies:         true,
-			SupportsForwarding:      false,
-			MaxMessageLength:        4096,
-			MaxMediaSize:            50 * 1024 * 1024, // 50MB for documents
-			MaxAttachments:          1,
-			SupportedMediaTypes: []string{
-				"image/jpeg", "image/png", "image/gif", "image/webp",
-				"video/mp4",
-				"audio/mpeg", "audio/ogg", "audio/mp4",
-				"application/pdf",
-				"application/zip",
-				"application/msword",
-				"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-			},
-		},
+		Type:         plugin.ChannelTypeTelegram,
+		Name:         "Telegram",
+		Description:  "Telegram Bot API integration",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeTelegram)),
 	}
 
 	return &Adapter{

@@ -95,6 +95,9 @@ func (s *GRPCServer) GetChannelInfo(ctx context.Context, _ *emptypb.Empty) (*Cha
 		caps.SupportsReadReceipts = info.Capabilities.SupportsReadReceipts
 		caps.MaxMessageLength = int32(info.Capabilities.MaxMessageLength)
 		caps.MaxMediaSize = info.Capabilities.MaxMediaSize
+		caps.MediaRules = info.Capabilities.MediaRules
+		caps.MaxTotalMediaSize = info.Capabilities.MaxTotalMediaSize
+		caps.MediaGroupRules = info.Capabilities.MediaGroupRules
 	}
 
 	return &ChannelInfoResponse{
@@ -226,6 +229,9 @@ func (c *GRPCClient) GetChannelInfo() *ChannelInfo {
 		caps.SupportsReadReceipts = resp.Capabilities.SupportsReadReceipts
 		caps.MaxMessageLength = int(resp.Capabilities.MaxMessageLength)
 		caps.MaxMediaSize = resp.Capabilities.MaxMediaSize
+		caps.MediaRules = resp.Capabilities.MediaRules
+		caps.MaxTotalMediaSize = resp.Capabilities.MaxTotalMediaSize
+		caps.MediaGroupRules = resp.Capabilities.MediaGroupRules
 	}
 
 	return &ChannelInfo{
@@ -300,6 +306,9 @@ type CapabilitiesResponse struct {
 	SupportsReadReceipts  bool
 	MaxMessageLength      int32
 	MaxMediaSize          int64
+	MediaRules            []MediaRule
+	MaxTotalMediaSize     int64
+	MediaGroupRules       []MediaGroupRule
 }
 
 // ChannelAdapterClient interface

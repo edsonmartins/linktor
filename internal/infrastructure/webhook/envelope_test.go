@@ -46,7 +46,7 @@ func TestInboundEnvelopeGolden(t *testing.T) {
 	}
 }
 
-func TestInboundEnvelopeWithMedia(t *testing.T) {
+func TestInboundEnvelopeWithAttachments(t *testing.T) {
 	env := &Envelope{
 		ID:        "evt_456",
 		Type:      TypeMessageReceived,
@@ -58,12 +58,10 @@ func TestInboundEnvelopeWithMedia(t *testing.T) {
 				Direction:   "inbound",
 				ContentType: "image",
 				Content: MessageContent{
-					Media: &MediaPayload{
-						URL:      "https://cdn/x.jpg",
-						MimeType: "image/jpeg",
-						Filename: "x.jpg",
-						Size:     1024,
-						Caption:  "look",
+					Text: "look",
+					Attachments: []AttachmentPayload{
+						{URL: "https://cdn/x.jpg", Type: "image", MimeType: "image/jpeg", Filename: "x.jpg", Size: 1024},
+						{URL: "https://cdn/y.pdf", Type: "document", MimeType: "application/pdf", Filename: "y.pdf"},
 					},
 				},
 				SenderType: "contact",
@@ -80,14 +78,50 @@ func TestInboundEnvelopeWithMedia(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 
-	// Verify the nested media object round-trips with the contract field names.
 	var decoded map[string]interface{}
 	if err := json.Unmarshal(got, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	media := decoded["data"].(map[string]interface{})["message"].(map[string]interface{})["content"].(map[string]interface{})["media"].(map[string]interface{})
-	if media["mimeType"] != "image/jpeg" || media["url"] != "https://cdn/x.jpg" {
-		t.Errorf("unexpected media payload: %v", media)
+	content := decoded["data"].(map[string]interface{})["message"].(map[string]interface{})["content"].(map[string]interface{})
+	if _, ok := content["media"]; ok {
+		t.Fatal("content.media must not exist in linktor-channel-v1")
+	}
+	atts, ok := content["attachments"].([]interface{})
+	if !ok || len(atts) != 2 {
+		t.Fatalf("attachments = %#v", content["attachments"])
+	}
+	first := atts[0].(map[string]interface{})
+	second := atts[1].(map[string]interface{})
+	if first["url"] != "https://cdn/x.jpg" || first["type"] != "image" || first["mimeType"] != "image/jpeg" || first["size"] != float64(1024) {
+		t.Errorf("unexpected first attachment: %v", first)
+	}
+	if second["url"] != "https://cdn/y.pdf" || second["type"] != "document" || second["mimeType"] != "application/pdf" {
+		t.Errorf("unexpected second attachment: %v", second)
+	}
+}
+
+func TestInboundEnvelopeWithoutAttachmentsOmitsAttachments(t *testing.T) {
+	env := &Envelope{
+		ID: "evt_457", Type: TypeMessageReceived, Timestamp: fixedTime, TenantID: "tenant_abc",
+		Data: InboundData{
+			Message: InboundMessagePayload{
+				ID: "msg_3", Direction: "inbound", ContentType: "text",
+				Content: MessageContent{Text: "oi"}, SenderType: "contact",
+			},
+			ConversationID: "conv_3", ContactID: "contact_3", ChannelID: "ch_3", ChannelType: "slack",
+		},
+	}
+	got, err := MarshalEnvelope(env)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	content := decoded["data"].(map[string]interface{})["message"].(map[string]interface{})["content"].(map[string]interface{})
+	if _, ok := content["attachments"]; ok {
+		t.Fatal("attachments must be omitted when empty")
 	}
 }
 

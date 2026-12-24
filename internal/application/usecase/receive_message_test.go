@@ -1011,3 +1011,41 @@ func TestReceiveMessage_NonReplyCarriesNoReplyToID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(f.messageRepo.OutboxEvents[0].Payload, &payload))
 	assert.Empty(t, payload["reply_to_id"])
 }
+
+func TestReceiveMessage_PersistsAttachmentPositionsAndOutboxPayloadOrder(t *testing.T) {
+	f := newReceiveMessageFixture()
+	channel := makeChannel("ch-1", "tenant-1")
+	f.channelRepo.Channels[channel.ID] = channel
+	inbound := makeInbound("ch-1", "tenant-1")
+	inbound.ExternalID = "ext-multi"
+	inbound.ContentType = "image"
+	inbound.Content = "album"
+	inbound.Attachments = []nats.AttachmentData{
+		{Type: "image", URL: "https://example.com/1.jpg", Filename: "1.jpg", MimeType: "image/jpeg", SizeBytes: 10},
+		{Type: "document", URL: "https://example.com/2.pdf", Filename: "2.pdf", MimeType: "application/pdf", SizeBytes: 20},
+	}
+
+	out, err := f.uc.Execute(context.Background(), inbound)
+	require.NoError(t, err)
+	require.Len(t, out.Message.Attachments, 2)
+	assert.Equal(t, 0, out.Message.Attachments[0].Position)
+	assert.Equal(t, 1, out.Message.Attachments[1].Position)
+
+	stored := f.messageRepo.Attachments[out.Message.ID]
+	require.Len(t, stored, 2)
+	assert.Equal(t, 0, stored[0].Position)
+	assert.Equal(t, 1, stored[1].Position)
+
+	require.Len(t, f.messageRepo.OutboxEvents, 1)
+	var payload map[string]interface{}
+	require.NoError(t, json.Unmarshal(f.messageRepo.OutboxEvents[0].Payload, &payload))
+	rawAtts, ok := payload["attachments"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, rawAtts, 2)
+	first := rawAtts[0].(map[string]interface{})
+	second := rawAtts[1].(map[string]interface{})
+	assert.Equal(t, "image", first["type"])
+	assert.Equal(t, "https://example.com/1.jpg", first["url"])
+	assert.Equal(t, "document", second["type"])
+	assert.Equal(t, "https://example.com/2.pdf", second["url"])
+}

@@ -32,53 +32,12 @@ type Adapter struct {
 // NewAdapter creates a new WhatsApp Official adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeWhatsAppOfficial,
-		Name:        "WhatsApp Business Cloud API",
-		Description: "Official WhatsApp Business Cloud API integration (Meta)",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeAudio,
-				plugin.ContentTypeDocument,
-				plugin.ContentTypeLocation,
-				plugin.ContentTypeContact,
-				plugin.ContentTypeTemplate,
-				plugin.ContentTypeInteractive,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        true,
-			SupportsTemplates:       true,
-			SupportsInteractive:     true,
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: false, // WhatsApp doesn't support typing indicators via API
-			SupportsReactions:       true,
-			SupportsReplies:         true,
-			SupportsForwarding:      false,
-			MaxMessageLength:        4096,
-			MaxMediaSize:            16 * 1024 * 1024, // 16MB for documents
-			MaxAttachments:          1,                // WhatsApp sends one media per message
-			SupportedMediaTypes: []string{
-				// Images
-				"image/jpeg", "image/png",
-				// Audio
-				"audio/aac", "audio/mp4", "audio/mpeg", "audio/amr", "audio/ogg",
-				// Video
-				"video/mp4", "video/3gp",
-				// Documents
-				"application/pdf",
-				"application/vnd.ms-powerpoint",
-				"application/msword",
-				"application/vnd.ms-excel",
-				"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-				"application/vnd.openxmlformats-officedocument.presentationml.presentation",
-				"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-				"text/plain",
-			},
-		},
+		Type:         plugin.ChannelTypeWhatsAppOfficial,
+		Name:         "WhatsApp Business Cloud API",
+		Description:  "Official WhatsApp Business Cloud API integration (Meta)",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWhatsAppOfficial)),
 	}
 
 	return &Adapter{

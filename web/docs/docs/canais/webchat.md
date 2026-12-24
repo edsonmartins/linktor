@@ -888,12 +888,15 @@ chega na sua aplicação assim (assinatura e headers em [Receber eventos](../api
       "direction": "inbound",
       "contentType": "image",
       "content": {
-        "media": {
-          "url": "https://linktor.suaempresa.com/media/webchat/CHANNEL_ID/3f6c0a52.jpg",
-          "mimeType": "image/jpeg",
-          "filename": "foto.jpg",
-          "size": 184320
-        }
+        "attachments": [
+          {
+            "url": "https://linktor.suaempresa.com/media/webchat/CHANNEL_ID/3f6c0a52.jpg",
+            "type": "image",
+            "mimeType": "image/jpeg",
+            "filename": "foto.jpg",
+            "size": 184320
+          }
+        ]
       },
       "senderId": "5b0e7c9a-41d2-4e8f-9a37-2c6d1f0b8e44",
       "senderType": "contact",
@@ -909,7 +912,7 @@ chega na sua aplicação assim (assinatura e headers em [Receber eventos](../api
 
 `senderId` é o id da sessão; `metadata.externalId` é o id que o widget deu à mensagem. A forma exata
 da URL de mídia depende do armazenamento configurado no servidor. Em mensagens de texto, o conteúdo
-vem em `content.text` e não há `media`.
+vem em `content.text` e não há `attachments`.
 
 ## Limites e particularidades
 

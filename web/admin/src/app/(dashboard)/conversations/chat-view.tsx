@@ -822,7 +822,7 @@ interface UploadedAttachment {
 
 interface ComposerProps {
   conversationId: string
-  onSend: (content: string, attachments: UploadedAttachment[]) => void
+  onSend: (content: string, attachments: UploadedAttachment[]) => Promise<void>
   onTyping: (isTyping: boolean) => void
   isSending: boolean
 }
@@ -838,13 +838,24 @@ function Composer({ conversationId, onSend, onTyping, isSending }: ComposerProps
 
   const canSend = (content.trim().length > 0 || attachments.length > 0) && !isSending && !uploading
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!canSend) return
     onTyping(false)
-    onSend(content.trim(), attachments)
-    setContent('')
-    setAttachments([])
+    const submittedContent = content.trim()
+    const submittedAttachments = attachments
+    try {
+      await onSend(submittedContent, submittedAttachments)
+      // Limpa apenas o que foi submetido; edições feitas enquanto o envio
+      // estava em voo permanecem no composer (anexos novos ficam; submetidos saem).
+      setContent((prev) => (prev.trim() === submittedContent ? '' : prev))
+      setAttachments((prev) =>
+        prev.filter((att) => !submittedAttachments.some((s) => s.url === att.url))
+      )
+    } catch {
+      // O toast global do React Query mostra error.message da API; o rascunho
+      // e os anexos ficam para o agente corrigir e reenviar.
+    }
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -1491,7 +1502,9 @@ export function ChatView({ conversationId }: ChatViewProps) {
 
       <Composer
         conversationId={conversationId}
-        onSend={(content, attachments) => sendMessage.mutate({ content, attachments })}
+        onSend={async (content, attachments) => {
+          await sendMessage.mutateAsync({ content, attachments })
+        }}
         onTyping={handleTyping}
         isSending={sendMessage.isPending}
       />

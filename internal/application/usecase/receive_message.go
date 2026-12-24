@@ -479,6 +479,7 @@ func attachmentsPayload(attachments []*entity.MessageAttachment) []map[string]in
 	for _, att := range attachments {
 		out = append(out, map[string]interface{}{
 			"url":        att.URL,
+			"type":       att.Type,
 			"mime_type":  att.MimeType,
 			"filename":   att.Filename,
 			"size_bytes": att.SizeBytes,

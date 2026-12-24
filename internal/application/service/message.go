@@ -10,6 +10,7 @@ import (
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
 	"github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/msgfy/linktor/pkg/plugin"
 )
 
 // SendMessageInput represents input for sending a message
@@ -173,6 +174,7 @@ func toOutboundAttachments(atts []*entity.MessageAttachment) []nats.AttachmentDa
 	out := make([]nats.AttachmentData, 0, len(atts))
 	for _, a := range atts {
 		out = append(out, nats.AttachmentData{
+			ID:           a.ID,
 			Type:         a.Type,
 			URL:          a.URL,
 			Filename:     a.Filename,
@@ -196,6 +198,29 @@ func deviceSessionDown(channel *entity.Channel) bool {
 	default:
 		return false
 	}
+}
+
+// validateOutboundAttachments rejects synchronous sends whose attachments
+// violate channel capabilities (URL/limit/MIME/type) before persistence/publish.
+func validateOutboundAttachments(channelType string, atts []MessageAttachmentInput, body, html string) error {
+	caps := plugin.DeliveryCapabilitiesFor(channelType)
+	if caps == nil {
+		return nil
+	}
+	bodyBytes := plugin.DeliveryBodyBytes(channelType, body, html)
+	for i, a := range atts {
+		attBody := int64(0)
+		if i == 0 {
+			attBody = bodyBytes
+		}
+		if err := plugin.ValidateAttachment(caps, channelType, plugin.AttachmentInput{
+			URL: a.URL, Type: a.Type, MimeType: a.MimeType, Filename: a.Filename,
+			SizeBytes: a.SizeBytes, BodyBytes: attBody,
+		}); err != nil {
+			return errors.Validation(err.Error())
+		}
+	}
+	return nil
 }
 
 // Send sends a new message
@@ -227,6 +252,9 @@ func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*en
 
 	if input.RequireConnection && deviceSessionDown(channel) {
 		return nil, errors.New(errors.ErrCodeChannelDisconnected, "channel is not connected")
+	}
+	if err := validateOutboundAttachments(string(channel.Type), input.Attachments, input.Content, input.Metadata["html_body"]); err != nil {
+		return nil, err
 	}
 
 	// Get contact for recipient ID
@@ -309,16 +337,18 @@ func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*en
 
 	// Persist attachments (best-effort per row; a failure fails the send so the
 	// caller can retry rather than silently dropping media).
-	for _, in := range input.Attachments {
+	for i, in := range input.Attachments {
 		att := &entity.MessageAttachment{
-			ID:        uuid.New().String(),
-			MessageID: message.ID,
-			Type:      in.Type,
-			Filename:  in.Filename,
-			MimeType:  in.MimeType,
-			SizeBytes: in.SizeBytes,
-			URL:       in.URL,
-			CreatedAt: now,
+			ID:             uuid.New().String(),
+			MessageID:      message.ID,
+			Type:           in.Type,
+			Filename:       in.Filename,
+			MimeType:       in.MimeType,
+			SizeBytes:      in.SizeBytes,
+			URL:            in.URL,
+			Position:       i,
+			DeliveryStatus: "pending",
+			CreatedAt:      now,
 		}
 		if err := s.messageRepo.CreateAttachment(ctx, att); err != nil {
 			return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to save attachment")

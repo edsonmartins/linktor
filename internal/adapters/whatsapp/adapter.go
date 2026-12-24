@@ -55,41 +55,12 @@ type Adapter struct {
 // NewAdapter creates a new WhatsApp unofficial adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeWhatsApp,
-		Name:        "WhatsApp (Unofficial)",
-		Description: "WhatsApp via whatsmeow multi-device protocol",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeImage,
-				plugin.ContentTypeVideo,
-				plugin.ContentTypeAudio,
-				plugin.ContentTypeDocument,
-				plugin.ContentTypeLocation,
-				plugin.ContentTypeContact,
-			},
-			SupportsMedia:           true,
-			SupportsLocation:        true,
-			SupportsTemplates:       false, // Not available in unofficial API
-			SupportsInteractive:     true,  // Native-flow buttons/lists (see interactive.go)
-			SupportsReadReceipts:    true,
-			SupportsTypingIndicator: true,
-			SupportsReactions:       true,
-			SupportsReplies:         true,
-			SupportsForwarding:      true, // Text forward via metadata is_forwarded (edit.go)
-			MaxMessageLength:        65536,
-			MaxMediaSize:            100 * 1024 * 1024, // 100MB
-			MaxAttachments:          1,
-			SupportedMediaTypes: []string{
-				"image/jpeg", "image/png", "image/webp",
-				"video/mp4", "video/3gpp",
-				"audio/aac", "audio/mp4", "audio/mpeg", "audio/amr", "audio/ogg",
-				"application/pdf", "application/msword",
-				"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-			},
-		},
+		Type:         plugin.ChannelTypeWhatsApp,
+		Name:         "WhatsApp (Unofficial)",
+		Description:  "WhatsApp via whatsmeow multi-device protocol",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeWhatsApp)),
 	}
 
 	return &Adapter{

@@ -668,7 +668,7 @@ canal com os headers `X-Linktor-Signature` e `X-Linktor-Timestamp` (assinatura H
 
 - `senderId` é o id numérico do usuário no Telegram; `metadata.externalId` é o `message_id` do
   Telegram; `metadata.senderName` é nome + sobrenome do perfil.
-- Em mensagens com mídia, `content.media` traz `url`, `mimeType`, `filename` e `size`. O Telegram
+- Em mensagens com mídia, `content.attachments[]` traz `url`, `type`, `mimeType`, `filename` e `size` por anexo. O Telegram
   entrega apenas um `file_id`; o Linktor baixa o arquivo (`getFile`) e o grava no armazenamento de
   mídia do servidor, e é essa URL que chega no evento.
 - **Figurinha** chega como `contentType: "image"` (`image/webp`), com o emoji correspondente no
@@ -705,7 +705,7 @@ canal com os headers `X-Linktor-Signature` e `X-Linktor-Timestamp` (assinatura H
 - **Formatação:** o texto é enviado sem `parse_mode`; Markdown e HTML aparecem literalmente.
 - **Tamanho de mídia:** os limites são os da Bot API pública — em geral, download de até 20 MB pelo
   bot (mídia recebida) e envio por URL de até 5 MB para fotos e 20 MB para os demais tipos. Quando o
-  download de um arquivo recebido falha, `content.media.url` traz só o `file_id` do Telegram, não uma
+  download de um arquivo recebido falha, `content.attachments[].url` traz só o `file_id` do Telegram, não uma
   URL.
 - **Status:** o Telegram não informa entrega nem leitura. Você recebe `message.sent` quando a Bot
   API aceita a mensagem e `message.failed` quando recusa; `message.delivered` e `message.read` não
@@ -725,7 +725,7 @@ canal com os headers `X-Linktor-Signature` e `X-Linktor-Timestamp` (assinatura H
 | Webhook responde `401 invalid secret token` | Webhook registrado manualmente com outro segredo | Não chame `setWebhook` por fora; refaça o **Conectar**. |
 | Envio termina em `message.failed` com `Forbidden` | O usuário nunca iniciou o bot ou o bloqueou | O contato precisa enviar `/start`. Não há como contornar. |
 | Envio falha com `invalid telegram chat_id` | `to` não é numérico (`@usuario`, telefone) | Use o `senderId` recebido no `message.received`. |
-| Mídia recebida com `content.media.url` que não é uma URL | Arquivo acima do limite de download da Bot API ou armazenamento de mídia indisponível | Verifique o armazenamento em [Observabilidade](../painel/observabilidade.md) e o tamanho do arquivo. |
+| Mídia recebida com `content.attachments[].url` que não é uma URL | Arquivo acima do limite de download da Bot API ou armazenamento de mídia indisponível | Verifique o armazenamento em [Observabilidade](../painel/observabilidade.md) e o tamanho do arquivo. |
 | O webhook é chamado, mas nada aparece no painel | Canal desconectado ou desabilitado: o recebimento é descartado (`channel is not active`) | Clique em **Conectar** e confira se o canal está habilitado. |
 | Nenhum evento chega na sua aplicação | Canal sem `webhook_url` ou sem `credentials.webhook_secret` | Sem segredo o Linktor descarta a entrega. Defina os dois pelo `PUT /channels/CHANNEL_ID`. |
 

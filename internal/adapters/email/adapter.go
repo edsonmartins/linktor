@@ -26,39 +26,12 @@ type Adapter struct {
 // NewAdapter creates a new Email adapter
 func NewAdapter() *Adapter {
 	info := &plugin.ChannelInfo{
-		Type:        plugin.ChannelTypeEmail,
-		Name:        "Email",
-		Description: "Email channel with multi-provider support (SMTP, SendGrid, Mailgun, SES, Postmark)",
-		Version:     "1.0.0",
-		Author:      "Linktor Team",
-		Capabilities: &plugin.ChannelCapabilities{
-			SupportedContentTypes: []plugin.ContentType{
-				plugin.ContentTypeText,
-				plugin.ContentTypeDocument,
-			},
-			SupportsMedia:           true, // Attachments
-			SupportsLocation:        false,
-			SupportsTemplates:       true, // HTML templates
-			SupportsInteractive:     false,
-			SupportsReadReceipts:    false,
-			SupportsTypingIndicator: false,
-			SupportsReactions:       false,
-			SupportsReplies:         true, // Email threading
-			SupportsForwarding:      false,
-			MaxMessageLength:        0,                // No practical limit
-			MaxMediaSize:            25 * 1024 * 1024, // 25MB typical limit
-			MaxAttachments:          10,
-			SupportedMediaTypes: []string{
-				"application/pdf",
-				"application/msword",
-				"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-				"application/vnd.ms-excel",
-				"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-				"image/jpeg",
-				"image/png",
-				"image/gif",
-			},
-		},
+		Type:         plugin.ChannelTypeEmail,
+		Name:         "Email",
+		Description:  "Email channel with multi-provider support (SMTP, SendGrid, Mailgun, SES, Postmark)",
+		Version:      "1.0.0",
+		Author:       "Linktor Team",
+		Capabilities: plugin.CapabilitiesFor(string(plugin.ChannelTypeEmail)),
 	}
 
 	return &Adapter{

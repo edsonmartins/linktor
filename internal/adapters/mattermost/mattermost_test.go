@@ -3,6 +3,7 @@ package mattermost
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -269,5 +270,53 @@ func TestConfigFromCreds(t *testing.T) {
 	})
 	if cfg.BaseURL != "https://mm" || cfg.BotToken != "tok" || cfg.BotUserID != "bot1" {
 		t.Errorf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestSenderMediaGroupUploadsAllFilesAndPostsIDs(t *testing.T) {
+	uploads := 0
+	var posted map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v4/files"):
+			uploads++
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"file_infos":[{"id":"F%d"}]}`, uploads)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v4/posts"):
+			_ = json.NewDecoder(r.Body).Decode(&posted)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"post-1"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/media/"):
+			_, _ = w.Write([]byte("bytes-" + r.URL.Path))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s := &mattermostSender{client: NewClient(Config{BaseURL: srv.URL, BotToken: "tok"})}
+	rec, err := s.Send(context.Background(), &outbound.Message{
+		To: "C1",
+		Content: outbound.MediaGroup{Caption: "álbum", Items: []outbound.Media{
+			{Type: outbound.MediaImage, URL: srv.URL + "/media/1.png", Filename: "1.png"},
+			{Type: outbound.MediaImage, URL: srv.URL + "/media/2.png", Filename: "2.png"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if rec.ProviderMessageID != "post-1" {
+		t.Fatalf("receipt = %q, want post-1", rec.ProviderMessageID)
+	}
+	if uploads != 2 {
+		t.Fatalf("uploads = %d, want 2", uploads)
+	}
+	if posted["message"] != "álbum" {
+		t.Fatalf("post message = %v", posted["message"])
+	}
+	ids, ok := posted["file_ids"].([]interface{})
+	if !ok || len(ids) != 2 || ids[0] != "F1" || ids[1] != "F2" {
+		t.Fatalf("file_ids = %#v", posted["file_ids"])
 	}
 }
