@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/stretchr/testify/assert"
@@ -291,6 +292,11 @@ func TestProvider_Complete_Error(t *testing.T) {
 	assert.Nil(t, resp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Ollama completion failed")
+	assert.Contains(t, err.Error(), "API error (500)")
+	assert.NotContains(t, err.Error(), "model not loaded")
+	var statusErr mediamap.StatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusInternalServerError, statusErr.HTTPStatus())
 }
 
 func TestProvider_Embed(t *testing.T) {
@@ -352,6 +358,11 @@ func TestProvider_Embed_Error(t *testing.T) {
 	assert.Nil(t, resp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Ollama embedding failed")
+	assert.Contains(t, err.Error(), "API error (400)")
+	assert.NotContains(t, err.Error(), "model not found")
+	var statusErr mediamap.StatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusBadRequest, statusErr.HTTPStatus())
 }
 
 func TestOllamaProvider_ListModels_TagsShape(t *testing.T) {

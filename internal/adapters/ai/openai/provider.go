@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -50,6 +52,10 @@ func NewProvider(config *ProviderConfig) *Provider {
 		RateLimit:           config.RateLimit,
 		CustomEndpoint:      config.CustomEndpoint,
 		AllowLocalEndpoints: config.AllowLocalEndpoints,
+		// Native POSTs refuse redirects that leave the configured endpoint
+		// origin (F0 maps RestrictRedirects to egress.SameOriginRedirect); the
+		// custom path keeps egress.NewHTTPClient's own core policy.
+		RestrictRedirects: !config.CustomEndpoint,
 	}
 
 	defaultModel := config.DefaultModel
@@ -165,37 +171,47 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		return p.completeCustomMultimodal(ctx, req, model, maxTokens, temperature, startTime)
 	}
 
-	// Build messages for OpenAI
-	messages := make([]ChatMessage, 0, len(req.Messages)+1)
-
-	// Add system prompt if provided
-	if req.SystemPrompt != "" {
-		messages = append(messages, ChatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
+	// Native path: a request whose current message carries attachments takes a
+	// media admission permit before the first GET and keeps it until the whole
+	// completion (including the single text-only retry) ends; text-only never
+	// acquires. The permit is released on every exit.
+	if len(nativeCurrentAttachments(req)) > 0 {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("OpenAI completion failed: %w", err)
+		}
+		defer release()
 	}
 
-	// Convert messages
-	for _, msg := range req.Messages {
-		messages = append(messages, ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
+	messages, retryMessages, sent, err := p.nativeMessages(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("OpenAI completion failed: %w", err)
 	}
 
-	// Build request
-	chatReq := &ChatCompletionRequest{
+	// Call OpenAI API
+	resp, err := p.client.CreateChatCompletion(ctx, &ChatCompletionRequest{
 		Model:       model,
 		Messages:    messages,
 		MaxTokens:   maxTokens,
 		Temperature: temperature,
+	})
+	// Single text-only retry: only when attachments were really sent, the
+	// failure carries a 4xx status and the context is still alive. The rebuild
+	// comes from the same in-memory preparation (no new download).
+	if mediamap.RetryEligible(err, sent) && ctx.Err() == nil {
+		var statusErr mediamap.StatusError
+		if errors.As(err, &statusErr) {
+			mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), sent)
+		}
+		resp, err = p.client.CreateChatCompletion(ctx, &ChatCompletionRequest{
+			Model:       model,
+			Messages:    retryMessages,
+			MaxTokens:   maxTokens,
+			Temperature: temperature,
+		})
 	}
-
-	// Call OpenAI API
-	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
 	if err != nil {
-		return nil, fmt.Errorf("OpenAI completion failed: %w", err)
+		return nil, fmt.Errorf("OpenAI completion failed: %w", nativeResponseError(err))
 	}
 
 	// Build response
@@ -214,6 +230,22 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		FinishReason: resp.Choices[0].FinishReason,
 		LatencyMs:    latencyMs,
 	}, nil
+}
+
+// nativeResponseError sanitizes an encoding/json decode failure of the native
+// Chat completion: its text can embed upstream values (e.g. "cannot unmarshal
+// number <value> into Go struct field ..."), which must not reach the
+// escalation. Status and transport errors already carry only local
+// diagnostics; other failures pass through unchanged. It covers both attempts
+// (first POST and text-only retry), since the final wrap applies to whichever
+// error survived.
+func nativeResponseError(err error) error {
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &typeErr) || errors.As(err, &syntaxErr) {
+		return upstreamerr.InvalidResponse(err)
+	}
+	return err
 }
 
 // Embed generates embeddings for text

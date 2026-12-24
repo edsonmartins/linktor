@@ -31,11 +31,13 @@ func TestGenerateAIResponse_MultimodalInput_Logs(t *testing.T) {
 			`"msg":"ai_attachment_degraded"`,
 			`"reason":"media_out_of_scope"`,
 			`"reason":"link_lookup_failed"`,
-			`"msg":"ai_attachment_not_forwarded_non_custom"`,
-			`"provider":"openai"`,
 		} {
 			assert.Contains(t, string(b), want)
 		}
+		// Non-custom scenario (in5): its attachment degrades with its own id.
+		assert.Regexp(t,
+			`"msg":"ai_attachment_degraded"[^\n]*"reason":"media_out_of_scope"[^\n]*"attachment_id":"att-3"`,
+			string(b))
 		assert.NotContains(t, string(b), "db-secret")
 		assert.NotContains(t, string(b), "db-link-secret")
 		assert.NotContains(t, string(b), "https://api.test/api/v1/media/attachments/other/x.png")
@@ -79,7 +81,8 @@ func TestGenerateAIResponse_MultimodalInput_Logs(t *testing.T) {
 	_, err = uc4.Execute(context.Background(), in4)
 	require.NoError(t, err)
 
-	// Non-custom provider with attachments logs not_forwarded and stays text-only.
+	// Non-custom provider with an out-of-scope attachment degrades with a
+	// sanitized media_out_of_scope log and stays without attachments.
 	p5 := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "ok", Model: "m"}}
 	nc := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-3", Type: "image", MimeType: "image/png", Filename: "a.png", URL: "https://api.test/a.png"}}}}}
 	uc5, _ := mmSetup(t, "webchat", nc, p5, newMMStore(), nil)
@@ -114,7 +117,6 @@ func TestGenerateAIResponse_HostileMessageIDNotLogged(t *testing.T) {
 			`"msg":"ai_attachment_message_missing"`,
 			`"msg":"ai_attachment_message_unlinked"`,
 			`"msg":"ai_attachment_degraded"`,
-			`"msg":"ai_attachment_not_forwarded_non_custom"`,
 			`"msg":"ai_attachment_message_lookup_failed"`,
 			`"msg":"ai_output_attachment_skipped"`,
 			`"msg":"ai_output_attachment_rejected"`,
@@ -122,6 +124,10 @@ func TestGenerateAIResponse_HostileMessageIDNotLogged(t *testing.T) {
 		} {
 			assert.Contains(t, out, want)
 		}
+		// Non-custom scenario (nonCustomRepo): attachment_id identifies its event.
+		assert.Regexp(t,
+			`"msg":"ai_attachment_degraded"[^\n]*"reason":"media_out_of_scope"[^\n]*"attachment_id":"att-2"`,
+			out)
 		assert.NotContains(t, out, "signed-secret-credential")
 		assert.NotContains(t, out, "https://api.test/api/v1/media")
 		assert.NotContains(t, out, `"message_id"`)

@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
@@ -29,12 +31,16 @@ const (
 
 // ProviderConfig holds configuration for an Opencode provider.
 // Timeout is the chat request timeout; 0 uses defaultTimeout (60s).
+// AllowLocalEndpoints mirrors the endpoint egress policy for media fetches
+// (default false: loopback/private blocked); the server wiring forwards the
+// deployment snapshot.
 // baseURL is an unexported test override; production uses the variant constant.
 type ProviderConfig struct {
-	APIKey       string
-	DefaultModel string
-	Timeout      time.Duration // chat timeout; 0 → 60s default
-	baseURL      string        // test-only override (in-package)
+	APIKey              string
+	DefaultModel        string
+	Timeout             time.Duration // chat timeout; 0 → 60s default
+	AllowLocalEndpoints bool          // media fetch egress; false keeps local/private blocked
+	baseURL             string        // test-only override (in-package)
 }
 
 // Provider implements the AIProvider interface for the Opencode gateway,
@@ -46,6 +52,7 @@ type Provider struct {
 	defaultModel   string
 	catalog        *modelcatalog.Catalog
 	apiKey         string // effective key, already normalized with egress.NormalizeAPIKey
+	allowLocal     bool
 }
 
 // NewGoProvider builds the Opencode Go provider. The gateway requires
@@ -93,6 +100,7 @@ func newProvider(config *ProviderConfig, providerType entity.AIProviderType, req
 		defaultModel:   defaultModel,
 		catalog:        catalog,
 		apiKey:         apiKey,
+		allowLocal:     config.AllowLocalEndpoints,
 	}
 }
 
@@ -181,22 +189,25 @@ func (p *Provider) sessionFor(conversationID string) string {
 	return ""
 }
 
-// Complete generates a completion from messages.
+// Complete generates a completion from messages. When the current (last)
+// message carries attachments, media admission is acquired before the first
+// GET and released via defer only when Complete returns; text-only completions
+// never acquire. Attachments are mapped through mediamap and the retry policy
+// is applied around the chat call.
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
 
-	messages := make([]chatMessage, 0, len(req.Messages)+1)
-	if req.SystemPrompt != "" {
-		messages = append(messages, chatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
+	if hasCurrentAttachments(req) {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%s completion failed: %w", p.providerType, err)
+		}
+		defer release()
 	}
-	for _, msg := range req.Messages {
-		messages = append(messages, chatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
+
+	messages, retryLast, sent, err := p.chatMessages(ctx, req, mediamap.NewBudget())
+	if err != nil {
+		return nil, fmt.Errorf("%s completion failed: %w", p.providerType, err)
 	}
 
 	model := req.Model
@@ -221,7 +232,20 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		Temperature: temperature,
 	}
 
-	resp, err := p.client.chat(ctx, chatReq, p.sessionFor(req.ConversationID))
+	sessionID := p.sessionFor(req.ConversationID)
+	resp, err := p.client.chat(ctx, chatReq, sessionID)
+	var statusErr mediamap.StatusError
+	if retryLast != nil && errors.As(err, &statusErr) && mediamap.RetryEligible(err, sent) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("%s completion failed: %w", p.providerType, ctxErr)
+		}
+		mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), sent)
+		retryMessages := append([]chatMessage(nil), messages...)
+		retryMessages[len(retryMessages)-1] = *retryLast
+		retryReq := *chatReq
+		retryReq.Messages = retryMessages
+		resp, err = p.client.chat(ctx, &retryReq, sessionID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s completion failed: %w", p.providerType, err)
 	}
@@ -245,6 +269,61 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		FinishReason: choice.FinishReason,
 		LatencyMs:    time.Since(startTime).Milliseconds(),
 	}, nil
+}
+
+// hasCurrentAttachments reports whether the current (last) message carries
+// input attachments; only that message is mapped, matching the use case and
+// the OpenAI family contract.
+func hasCurrentAttachments(req *service.CompletionRequest) bool {
+	return len(req.Messages) > 0 && len(req.Messages[len(req.Messages)-1].Attachments) > 0
+}
+
+// chatMessages maps the request onto the OpenAI-compatible wire messages.
+// System prompt and history keep the original string content byte-identical;
+// only the current (last) message maps its attachments through
+// mediamap.PrepareChatMessage (SupportsAll: every kind is sent, no
+// unsupported_media). With no attachment actually sent the content stays a
+// string (original text plus any degradation notes); with sent parts it becomes
+// the []mediamap.ChatPart array (text/notes part first, then media in order).
+// When at least one attachment was sent it also returns the text-only
+// replacement for the last message (original text plus degradation notes plus
+// RetryAttachmentNote per sent attachment) and the sent count for the single
+// retry; no new download, log or debit happens on the retry.
+func (p *Provider) chatMessages(ctx context.Context, req *service.CompletionRequest, budget *mediamap.Budget) ([]chatMessage, *chatMessage, int, error) {
+	messages := make([]chatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		messages = append(messages, chatMessage{Role: "system", Content: req.SystemPrompt})
+	}
+	last := len(req.Messages) - 1
+	var (
+		retryLast *chatMessage
+		sent      int
+	)
+	policy := egress.Policy{AllowLocal: p.allowLocal}
+	for i, msg := range req.Messages {
+		out := chatMessage{Role: msg.Role, Content: msg.Content}
+		if i == last && len(msg.Attachments) > 0 {
+			prepared, err := mediamap.PrepareChatMessage(ctx, req, msg.Attachments, budget, policy, mediamap.SupportsAll)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			if len(prepared.Sent) == 0 {
+				out.Content = mediamap.CombineTextNotes(msg.Content, prepared.Notes)
+			} else {
+				out.Content = mediamap.ChatContentParts(msg.Content, prepared.Notes, prepared.Parts)
+				notes := make([]string, 0, len(prepared.Notes)+len(prepared.Sent))
+				notes = append(notes, prepared.Notes...)
+				for _, att := range prepared.Sent {
+					notes = append(notes, mediamap.RetryAttachmentNote(att))
+				}
+				retry := chatMessage{Role: msg.Role, Content: mediamap.CombineTextNotes(msg.Content, notes)}
+				retryLast = &retry
+				sent = len(prepared.Sent)
+			}
+		}
+		messages = append(messages, out)
+	}
+	return messages, retryLast, sent, nil
 }
 
 // responseEchoesKey reports whether any caller-visible response value reflects

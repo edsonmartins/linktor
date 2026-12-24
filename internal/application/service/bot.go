@@ -113,7 +113,7 @@ func (s *BotServiceImpl) SetVREService(vreService *VREService) {
 
 // SetMediaSigner installs the optional media URL signer used for legacy
 // processAIMessage input attachments (nil-safe). Must be called before the
-// first ProcessMessage on a custom bot.
+// first ProcessMessage on a bot with attachments.
 func (s *BotServiceImpl) SetMediaSigner(signer *storage.MediaSigner, mediaBase string) {
 	s.mediaSigner = signer
 	s.mediaBase = mediaBase
@@ -568,60 +568,52 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 	// Get tools for the bot
 	tools := bot.GetTools()
 
-	// Map the current message's attachments onto the last user message only
-	// for custom bots; unlinked messages and out-of-scope media degrade with
-	// a visible note and warning instead of being signed or forwarded.
+	// Map the current message's attachments onto the last user message;
+	// unlinked messages and out-of-scope media degrade with a visible note and
+	// warning instead of being signed or forwarded.
 	requestMessages := append([]Message(nil), messages...)
-	if message != nil && len(message.Attachments) > 0 {
-		if bot.Provider != entity.AIProviderCustom {
-			logger.Warn("ai_attachment_not_forwarded_non_custom",
-				zap.String("provider", string(bot.Provider)),
-				zap.String("message_id", message.ID),
-				zap.String("conversation_id", conversation.ID),
-				zap.Int("attachments", len(message.Attachments)))
-		} else if len(requestMessages) > 0 && requestMessages[len(requestMessages)-1].Role == "user" {
-			linked := message.ConversationID == conversation.ID
-			channelType := ""
-			if linked && s.channelRepo != nil {
-				if ch, err := s.channelRepo.FindByID(ctx, conversation.ChannelID); err == nil && ch != nil && ch.TenantID == conversation.TenantID {
-					channelType = string(ch.Type)
-				}
+	if message != nil && len(message.Attachments) > 0 && len(requestMessages) > 0 && requestMessages[len(requestMessages)-1].Role == "user" {
+		linked := message.ConversationID == conversation.ID
+		channelType := ""
+		if linked && s.channelRepo != nil {
+			if ch, err := s.channelRepo.FindByID(ctx, conversation.ChannelID); err == nil && ch != nil && ch.TenantID == conversation.TenantID {
+				channelType = string(ch.Type)
 			}
-			atts := make([]MediaAttachment, 0, len(message.Attachments))
-			for _, att := range message.Attachments {
-				if att == nil {
-					continue
-				}
-				if !linked {
-					requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: mensagem não vinculada à conversa.]"
-					logger.Warn("ai_attachment_degraded",
-						zap.String("reason", "message_unlinked"),
-						zap.String("message_id", message.ID),
-						zap.String("conversation_id", conversation.ID),
-						zap.String("attachment_id", att.ID))
-					continue
-				}
-				durable, allowed := media.ScopedInputURL(att.URL, s.mediaBase, conversation.TenantID, channelType, conversation.ChannelID)
-				if !allowed {
-					requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]"
-					logger.Warn("ai_attachment_degraded",
-						zap.String("reason", "media_out_of_scope"),
-						zap.String("message_id", message.ID),
-						zap.String("conversation_id", conversation.ID),
-						zap.String("attachment_id", att.ID))
-					continue
-				}
-				atts = append(atts, MediaAttachment{
-					ID:        att.ID,
-					Type:      att.Type,
-					MimeType:  att.MimeType,
-					Filename:  media.SafeFilename(att.Filename),
-					URL:       s.mediaSigner.SignURL(durable),
-					SizeBytes: att.SizeBytes,
-				})
-			}
-			requestMessages[len(requestMessages)-1].Attachments = atts
 		}
+		atts := make([]MediaAttachment, 0, len(message.Attachments))
+		for _, att := range message.Attachments {
+			if att == nil {
+				continue
+			}
+			if !linked {
+				requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: mensagem não vinculada à conversa.]"
+				logger.Warn("ai_attachment_degraded",
+					append(logMessageIDField(message.ID),
+						zap.String("reason", "message_unlinked"),
+						zap.String("conversation_id", conversation.ID),
+						zap.String("attachment_id", att.ID))...)
+				continue
+			}
+			durable, allowed := media.ScopedInputURL(att.URL, s.mediaBase, conversation.TenantID, channelType, conversation.ChannelID)
+			if !allowed {
+				requestMessages[len(requestMessages)-1].Content += "\n[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]"
+				logger.Warn("ai_attachment_degraded",
+					append(logMessageIDField(message.ID),
+						zap.String("reason", "media_out_of_scope"),
+						zap.String("conversation_id", conversation.ID),
+						zap.String("attachment_id", att.ID))...)
+				continue
+			}
+			atts = append(atts, MediaAttachment{
+				ID:        att.ID,
+				Type:      att.Type,
+				MimeType:  att.MimeType,
+				Filename:  media.SafeFilename(att.Filename),
+				URL:       s.mediaSigner.SignURL(durable),
+				SizeBytes: att.SizeBytes,
+			})
+		}
+		requestMessages[len(requestMessages)-1].Attachments = atts
 	}
 
 	// Generate completion
@@ -637,16 +629,13 @@ func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.M
 		MessageID:      messageID(message),
 	})
 	if err != nil {
-		// Use fallback message
-		reason := "AI generation failed"
-		if bot.Provider != entity.AIProviderCustom {
-			reason += ": " + err.Error()
-		}
+		// Use fallback message; the reason never carries the adapter error so
+		// URL, credential or media never surface.
 		return &BotResponse{
 			Content:        bot.Config.FallbackMessage,
 			Confidence:     0,
 			ShouldEscalate: true,
-			EscalateReason: reason,
+			EscalateReason: "AI generation failed",
 		}, nil
 	}
 
@@ -697,6 +686,16 @@ func messageID(message *entity.Message) string {
 		return ""
 	}
 	return message.ID
+}
+
+// logMessageIDField exposes a message id as a correlation log field only when
+// it is a canonical lowercase UUID; anything else is dropped.
+func logMessageIDField(raw string) []zap.Field {
+	id, err := uuid.Parse(raw)
+	if err != nil || id.String() != raw {
+		return nil
+	}
+	return []zap.Field{zap.String("message_id", raw)}
 }
 
 // handleToolCalls processes tool calls from the AI response

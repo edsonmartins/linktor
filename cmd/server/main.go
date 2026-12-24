@@ -2616,42 +2616,48 @@ func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AI
 func registerAIProviderBuilders(aiFactory *service.AIProviderFactory) {
 	aiFactory.RegisterBuilder(entity.AIProviderOpenAI, func(in service.ProviderBuildInput) service.AIProvider {
 		return openai.NewProvider(&openai.ProviderConfig{
-			APIKey:       in.Credential,
-			OrgID:        in.Env.OpenAIOrgID,
-			DefaultModel: in.Env.OpenAIDefaultModel,
+			APIKey:              in.Credential,
+			OrgID:               in.Env.OpenAIOrgID,
+			DefaultModel:        in.Env.OpenAIDefaultModel,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 	aiFactory.RegisterBuilder(entity.AIProviderAnthropic, func(in service.ProviderBuildInput) service.AIProvider {
 		return anthropic.NewProvider(&anthropic.ProviderConfig{
-			APIKey:       in.Credential,
-			DefaultModel: in.Env.AnthropicDefaultModel,
+			APIKey:              in.Credential,
+			DefaultModel:        in.Env.AnthropicDefaultModel,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 	aiFactory.RegisterBuilder(entity.AIProviderOllama, func(in service.ProviderBuildInput) service.AIProvider {
 		return ollama.NewProvider(&ollama.ProviderConfig{
-			APIKey:       in.Credential,
-			BaseURL:      in.Env.OllamaBaseURL,
-			DefaultModel: in.Env.OllamaDefaultModel,
+			APIKey:              in.Credential,
+			BaseURL:             in.Env.OllamaBaseURL,
+			DefaultModel:        in.Env.OllamaDefaultModel,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 	aiFactory.RegisterBuilder(entity.AIProviderOpenRouter, func(in service.ProviderBuildInput) service.AIProvider {
 		return openrouter.NewProvider(&openrouter.ProviderConfig{
-			APIKey:       in.Credential,
-			DefaultModel: in.Env.OpenRouterDefaultModel,
-			SiteURL:      in.Env.OpenRouterSiteURL,
-			AppTitle:     in.Env.OpenRouterAppTitle,
+			APIKey:              in.Credential,
+			DefaultModel:        in.Env.OpenRouterDefaultModel,
+			SiteURL:             in.Env.OpenRouterSiteURL,
+			AppTitle:            in.Env.OpenRouterAppTitle,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 	aiFactory.RegisterBuilder(entity.AIProviderOpenCodeGo, func(in service.ProviderBuildInput) service.AIProvider {
 		return opencode.NewGoProvider(&opencode.ProviderConfig{
-			APIKey:       in.Credential,
-			DefaultModel: in.Env.OpenCodeGoDefaultModel,
+			APIKey:              in.Credential,
+			DefaultModel:        in.Env.OpenCodeGoDefaultModel,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 	aiFactory.RegisterBuilder(entity.AIProviderOpenCodeZen, func(in service.ProviderBuildInput) service.AIProvider {
 		return opencode.NewZenProvider(&opencode.ProviderConfig{
-			APIKey:       in.Credential,
-			DefaultModel: in.Env.OpenCodeZenDefaultModel,
+			APIKey:              in.Credential,
+			DefaultModel:        in.Env.OpenCodeZenDefaultModel,
+			AllowLocalEndpoints: in.Env.AllowLocalEndpoints,
 		})
 	})
 }

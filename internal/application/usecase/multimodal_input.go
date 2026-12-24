@@ -44,9 +44,10 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 	messages []service.Message,
 ) (preparedInput, error) {
 	messageLinkRejected := false
-	// Until the V7 wiring installs the multimodal dependencies, custom bots keep
-	// the existing text-only path: no repository means no attachments loaded.
-	if input.MessageID != "" && uc.messageRepo == nil && bot.Provider == entity.AIProviderCustom {
+	// Until SetMultimodalDeps wires the multimodal dependencies, every bot
+	// keeps the existing text-only path: no repository means no attachments
+	// loaded.
+	if input.MessageID != "" && uc.messageRepo == nil {
 		logger.Warn("ai_attachment_message_repo_unconfigured",
 			append(logMessageIDField(input.MessageID), zap.String("conversation_id", conversation.ID))...)
 	}
@@ -58,9 +59,7 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 		unlinked := func() {
 			messageLinkRejected = true
 			logger.Warn("ai_attachment_message_unlinked", fields...)
-			if bot.Provider == entity.AIProviderCustom {
-				rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]")
-			}
+			rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]")
 		}
 		var msg *entity.Message
 		convID, linkErr := uc.messageRepo.FindMessageConversationID(ctx, input.MessageID)
@@ -90,35 +89,27 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 			}
 		}
 		if msg != nil {
-			if bot.Provider == entity.AIProviderCustom {
-				for _, att := range msg.Attachments {
-					if att == nil {
-						continue
-					}
-					base := service.MediaAttachment{
-						ID: att.ID, Type: att.Type, MimeType: att.MimeType, Filename: media.SafeFilename(att.Filename),
-						SizeBytes: att.SizeBytes,
-					}
-					durable, allowed := media.ScopedInputURL(att.URL, uc.mediaBase, input.TenantID, string(channel.Type), channel.ID)
-					if !allowed {
-						rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]")
-						logger.Warn("ai_attachment_degraded", append(fields,
-							zap.String("reason", "media_out_of_scope"), zap.String("attachment_id", att.ID))...)
-						continue
-					}
-					audit := base
-					audit.URL = durable
-					auditAttachments = append(auditAttachments, audit)
-					signed := base
-					signed.URL = uc.mediaSigner.SignURL(durable)
-					requestAttachments = append(requestAttachments, signed)
+			for _, att := range msg.Attachments {
+				if att == nil {
+					continue
 				}
-			} else if len(msg.Attachments) > 0 {
-				logger.Warn("ai_attachment_not_forwarded_non_custom",
-					append(logMessageIDField(input.MessageID),
-						zap.String("provider", string(bot.Provider)),
-						zap.String("conversation_id", conversation.ID),
-						zap.Int("attachments", len(msg.Attachments)))...)
+				base := service.MediaAttachment{
+					ID: att.ID, Type: att.Type, MimeType: att.MimeType, Filename: media.SafeFilename(att.Filename),
+					SizeBytes: att.SizeBytes,
+				}
+				durable, allowed := media.ScopedInputURL(att.URL, uc.mediaBase, input.TenantID, string(channel.Type), channel.ID)
+				if !allowed {
+					rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]")
+					logger.Warn("ai_attachment_degraded", append(fields,
+						zap.String("reason", "media_out_of_scope"), zap.String("attachment_id", att.ID))...)
+					continue
+				}
+				audit := base
+				audit.URL = durable
+				auditAttachments = append(auditAttachments, audit)
+				signed := base
+				signed.URL = uc.mediaSigner.SignURL(durable)
+				requestAttachments = append(requestAttachments, signed)
 			}
 		}
 	}

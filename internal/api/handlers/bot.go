@@ -1345,8 +1345,8 @@ func probeCustomEndpoint(ctx context.Context, policy egress.Policy, baseURL, api
 	var result struct {
 		Error   *json.RawMessage `json:"error"`
 		Choices []struct {
-			Error   *json.RawMessage    `json:"error"`
-			Message *openai.ChatMessage `json:"message"`
+			Error   *json.RawMessage            `json:"error"`
+			Message *openai.ChatResponseMessage `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {

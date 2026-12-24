@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,7 +159,7 @@ func TestClient_Chat_Error(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error":"model not found"}`))
+		_, _ = w.Write([]byte(`{"error":"model not found"}`))
 	}))
 	defer server.Close()
 
@@ -170,7 +173,11 @@ func TestClient_Chat_Error(t *testing.T) {
 
 	assert.Nil(t, resp)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "API error")
+	assert.Equal(t, "API error (404)", err.Error())
+	var statusErr mediamap.StatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusNotFound, statusErr.HTTPStatus())
+	assert.NotContains(t, err.Error(), "model not found")
 }
 
 func TestClient_CreateEmbedding(t *testing.T) {
@@ -350,4 +357,196 @@ func TestOllamaClient_NoAuthHeaderWithoutToken(t *testing.T) {
 	for _, req := range requests {
 		assert.Empty(t, req.auth, "path %s must not carry an Authorization header", req.path)
 	}
+}
+
+func TestClient_Chat_RedirectPolicy(t *testing.T) {
+	t.Run("rejeita_307_308_para_host_externo", func(t *testing.T) {
+		var targetHits int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&targetHits, 1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+		targetHost := strings.TrimPrefix(target.URL, "http://")
+
+		for _, tc := range []struct {
+			name   string
+			status int
+		}{
+			{"307", http.StatusTemporaryRedirect},
+			{"308", http.StatusPermanentRedirect},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/tags" {
+						w.Header().Set("Content-Type", "application/json")
+						json.NewEncoder(w).Encode(TagsResponse{})
+						return
+					}
+					w.Header().Set("Location", target.URL+"/stolen")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(`{"error":"redirect-hostile-body"}`))
+				}))
+				defer origin.Close()
+
+				client := NewClient(&ClientConfig{BaseURL: origin.URL, APIKey: "sk-v6o4-secret"})
+				time.Sleep(20 * time.Millisecond)
+
+				resp, err := client.Chat(context.Background(), &ChatRequest{
+					Model:    "llama3.1:8b",
+					Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+				})
+				assert.Nil(t, resp)
+				require.Error(t, err)
+				assert.Zero(t, atomic.LoadInt32(&targetHits), "redirect target must not receive the request")
+				var diag interface{ SanitizedUpstreamDiagnostic() string }
+				require.ErrorAs(t, err, &diag)
+				assert.Equal(t, "transport error", diag.SanitizedUpstreamDiagnostic())
+				for _, forbidden := range []string{
+					targetHost, "sk-v6o4-secret", "redirect-hostile-body", "stolen",
+				} {
+					assert.NotContains(t, err.Error(), forbidden)
+					assert.NotContains(t, diag.SanitizedUpstreamDiagnostic(), forbidden)
+				}
+			})
+		}
+	})
+
+	t.Run("permite_redirect_de_mesma_origem", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/tags":
+				json.NewEncoder(w).Encode(TagsResponse{})
+			case "/chat":
+				http.Redirect(w, r, "/chat2", http.StatusTemporaryRedirect)
+			case "/chat2":
+				json.NewEncoder(w).Encode(ChatResponse{
+					Model: "llama3.1:8b", Done: true,
+					Message: ChatMessage{Role: "assistant", Content: "ok"},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer origin.Close()
+
+		client := NewClient(&ClientConfig{BaseURL: origin.URL})
+		resp, err := client.Chat(context.Background(), &ChatRequest{
+			Model:    "llama3.1:8b",
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, "ok", resp.Message.Content)
+	})
+}
+
+func TestClient_CreateEmbedding_ErrorTyped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(TagsResponse{Models: []ModelInfo{}})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"embedding upstream secret"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{BaseURL: server.URL})
+	resp, err := client.CreateEmbedding(context.Background(), &EmbeddingRequest{
+		Model:  "nomic-embed-text",
+		Prompt: "test text",
+	})
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.Equal(t, "API error (400)", err.Error())
+	var statusErr mediamap.StatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusBadRequest, statusErr.HTTPStatus())
+	assert.NotContains(t, err.Error(), "embedding upstream secret")
+}
+
+func TestClient_Chat_SanitizedErrors(t *testing.T) {
+	t.Run("criacao_da_requisicao", func(t *testing.T) {
+		client := NewClient(&ClientConfig{BaseURL: "http://v6o4-create-secret\x7fapi"})
+		resp, err := client.Chat(context.Background(), &ChatRequest{
+			Model:    "m",
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		assert.Nil(t, resp)
+		require.Error(t, err)
+		assert.Equal(t, "transport error", err.Error())
+		var diag interface{ SanitizedUpstreamDiagnostic() string }
+		require.ErrorAs(t, err, &diag)
+		assert.Equal(t, "transport error", diag.SanitizedUpstreamDiagnostic())
+		assert.NotContains(t, err.Error(), "v6o4-create-secret")
+	})
+
+	t.Run("leitura_da_resposta", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/tags" {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(TagsResponse{})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"model":"v6o4-read-secret"`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, hijackErr := hj.Hijack()
+				if hijackErr == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		defer server.Close()
+
+		client := NewClient(&ClientConfig{BaseURL: server.URL})
+		resp, err := client.Chat(context.Background(), &ChatRequest{
+			Model:    "m",
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		assert.Nil(t, resp)
+		require.Error(t, err)
+		assert.Equal(t, "transport error", err.Error())
+		var diag interface{ SanitizedUpstreamDiagnostic() string }
+		require.ErrorAs(t, err, &diag)
+		assert.Equal(t, "transport error", diag.SanitizedUpstreamDiagnostic())
+		assert.NotContains(t, err.Error(), "v6o4-read-secret")
+	})
+
+	t.Run("desserializacao_com_200_e_payload_invalido", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/tags" {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(TagsResponse{})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"eval_count":9999999999999999999999999999}`))
+		}))
+		defer server.Close()
+
+		client := NewClient(&ClientConfig{BaseURL: server.URL})
+		resp, err := client.Chat(context.Background(), &ChatRequest{
+			Model:    "m",
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		assert.Nil(t, resp)
+		require.Error(t, err)
+		assert.Equal(t, "invalid response from gateway", err.Error())
+		var diag interface{ SanitizedUpstreamDiagnostic() string }
+		require.ErrorAs(t, err, &diag)
+		assert.Equal(t, "invalid response from gateway", diag.SanitizedUpstreamDiagnostic())
+		for _, forbidden := range []string{"9999999999999999999999999999", "eval_count", "cannot unmarshal"} {
+			assert.NotContains(t, err.Error(), forbidden)
+		}
+	})
 }

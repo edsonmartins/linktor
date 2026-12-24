@@ -57,14 +57,21 @@ func TestGenerateAIResponse_MultimodalInput_LookupFailureScopeAndNonCustom(t *te
 	}
 
 	nonCustom := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "ok", Model: "m"}}
-	repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", MimeType: "image/png", Filename: "a.png", URL: "https://api.test/a.png"}}}}}
-	unc, _ := mmSetup(t, "webchat", repo, nonCustom, newMMStore(), nil)
+	repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", MimeType: "image/png", Filename: "a.png", URL: "https://api.test/api/v1/media/attachments/tenant-1/a.png"}}}}}
+	unc, audit := mmSetup(t, "webchat", repo, nonCustom, newMMStore(), storage.NewMediaSigner("secret", "https://api.test", time.Hour))
 	inc := mmInput()
 	inc.Bot = mmBot(entity.AIProviderOpenAI)
 	_, err = unc.Execute(context.Background(), inc)
 	require.NoError(t, err)
 	require.NotEmpty(t, nonCustom.lastReq.Messages)
-	for _, m := range nonCustom.lastReq.Messages {
-		assert.Empty(t, m.Attachments)
-	}
+	last := nonCustom.lastReq.Messages[len(nonCustom.lastReq.Messages)-1]
+	require.Len(t, last.Attachments, 1)
+	assert.Equal(t, "att-1", last.Attachments[0].ID)
+	assert.Contains(t, last.Attachments[0].URL, "sig=")
+	assert.Contains(t, last.Attachments[0].URL, "exp=")
+	body, err := json.Marshal(audit.last.Prompt)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "https://api.test/api/v1/media/attachments/tenant-1/a.png")
+	assert.NotContains(t, string(body), "sig=")
+	assert.NotContains(t, string(body), "exp=")
 }

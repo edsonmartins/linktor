@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -65,28 +66,6 @@ func TestProvider_IsAvailable(t *testing.T) {
 }
 
 func TestProvider_Complete(t *testing.T) {
-	mockResp := ChatCompletionResponse{
-		ID:      "chatcmpl-prov",
-		Object:  "chat.completion",
-		Created: 1700000000,
-		Model:   "gpt-4-turbo-preview",
-		Choices: []Choice{
-			{
-				Index: 0,
-				Message: ChatMessage{
-					Role:    "assistant",
-					Content: "The answer is 42.",
-				},
-				FinishReason: "stop",
-			},
-		},
-		Usage: Usage{
-			PromptTokens:     15,
-			CompletionTokens: 10,
-			TotalTokens:      25,
-		},
-	}
-
 	captured := make(chan ChatCompletionRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "POST", r.Method)
@@ -101,7 +80,7 @@ func TestProvider_Complete(t *testing.T) {
 		captured <- req
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(mockResp)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-prov","object":"chat.completion","created":1700000000,"model":"gpt-4-turbo-preview","choices":[{"index":0,"message":{"role":"assistant","content":"The answer is 42."},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":10,"total_tokens":25}}`)
 	}))
 	defer server.Close()
 
@@ -142,13 +121,7 @@ func TestProvider_Complete_WithSystemPrompt(t *testing.T) {
 		captured <- req
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID:      "chatcmpl-sys",
-			Object:  "chat.completion",
-			Model:   "gpt-4-turbo-preview",
-			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "Sure!"}, FinishReason: "stop"}},
-			Usage:   Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
-		})
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-sys","object":"chat.completion","model":"gpt-4-turbo-preview","choices":[{"index":0,"message":{"role":"assistant","content":"Sure!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
 	}))
 	defer server.Close()
 

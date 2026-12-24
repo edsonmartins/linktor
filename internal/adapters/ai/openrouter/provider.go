@@ -6,12 +6,14 @@ package openrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
 	"github.com/msgfy/linktor/internal/adapters/ai/openai"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
@@ -36,6 +38,7 @@ type Provider struct {
 	baseURL            string            // effective base URL (test override in tests)
 	keyClient          *http.Client      // GET /key credential validation
 	attributionHeaders map[string]string // HTTP-Referer/X-Title; nil when unset
+	allowLocal         bool              // media download egress policy (default restrictive)
 }
 
 // ProviderConfig holds configuration for the OpenRouter provider.
@@ -46,7 +49,10 @@ type ProviderConfig struct {
 	SiteURL      string // → HTTP-Referer (OpenRouter attribution ranking header)
 	AppTitle     string // → X-Title (OpenRouter attribution ranking header)
 	Timeout      time.Duration
-	baseURL      string // test-only override (in-package)
+	// AllowLocalEndpoints lets media downloads reach loopback/private
+	// destinations (deployment opt-in); false keeps the restrictive default.
+	AllowLocalEndpoints bool
+	baseURL             string // test-only override (in-package)
 }
 
 // NewProvider creates a new OpenRouter provider. The API key is normalized once
@@ -107,6 +113,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		baseURL:            baseURL,
 		keyClient:          &http.Client{Timeout: timeout, CheckRedirect: egress.SameOriginRedirect},
 		attributionHeaders: extraHeaders,
+		allowLocal:         config.AllowLocalEndpoints,
 	}
 }
 
@@ -172,24 +179,82 @@ func (p *Provider) IsAvailable() bool {
 	return p.client.IsConfigured()
 }
 
-// Complete generates a completion from messages.
+// Complete generates a completion from messages. The current (last) message
+// attachments are sent inline through mediamap; when the message carries
+// attachments, admission is acquired before the first GET and held (defer
+// release) through the single text-only retry.
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
 
-	messages := make([]openai.ChatMessage, 0, len(req.Messages)+1)
-	if req.SystemPrompt != "" {
-		messages = append(messages, openai.ChatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
-	}
-	for _, msg := range req.Messages {
-		messages = append(messages, openai.ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
+	if len(currentAttachments(req)) > 0 {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 
+	requests, err := p.chatRequests(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := p.completeChat(ctx, requests.first)
+	if err != nil {
+		var statusErr mediamap.StatusError
+		if ctx.Err() != nil || requests.retry == nil || !mediamap.RetryEligible(err, requests.sent) || !errors.As(err, &statusErr) {
+			return nil, err
+		}
+		mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), requests.sent)
+		resp, err = p.completeChat(ctx, requests.retry)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	choice := resp.Choices[0]
+	return &service.CompletionResponse{
+		Content:      choice.Message.Content,
+		Model:        resp.Model,
+		TokensUsed:   resp.Usage.TotalTokens,
+		PromptTokens: resp.Usage.PromptTokens,
+		CompTokens:   resp.Usage.CompletionTokens,
+		FinishReason: choice.FinishReason,
+		LatencyMs:    time.Since(startTime).Milliseconds(),
+	}, nil
+}
+
+// currentAttachments returns the attachments of the current (last) message;
+// only that message is mapped (history attachments are out of scope, as in the
+// custom path).
+func currentAttachments(req *service.CompletionRequest) []service.MediaAttachment {
+	if len(req.Messages) == 0 {
+		return nil
+	}
+	return req.Messages[len(req.Messages)-1].Attachments
+}
+
+// chatRequestsResult holds the first Chat Completions request and, when at
+// least one attachment was actually sent, the text-only retry request and the
+// sent attachment count.
+type chatRequestsResult struct {
+	first *openai.ChatCompletionRequest
+	retry *openai.ChatCompletionRequest
+	sent  int
+}
+
+// chatRequests maps the service request onto the Chat Completions wire. System
+// prompt and history keep the original string content byte-identical; only the
+// current (last) message maps its attachments through
+// mediamap.PrepareChatMessage with the endpoint egress policy (SupportsAll:
+// every kind is sent, no unsupported_media). With no attachment actually sent
+// the content stays a string (original text plus any degradation notes); with
+// sent parts it becomes the []mediamap.ChatPart array (text/notes part first,
+// then media in attachment order). When at least one attachment was sent it
+// also builds the text-only retry request from the same prepared result (no
+// new download): the current message becomes a string with the original text,
+// the degradation notes and RetryAttachmentNote per sent attachment.
+func (p *Provider) chatRequests(ctx context.Context, req *service.CompletionRequest) (chatRequestsResult, error) {
 	model := req.Model
 	if model == "" {
 		model = p.defaultModel
@@ -205,13 +270,70 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		temperature = 0.7
 	}
 
-	chatReq := &openai.ChatCompletionRequest{
+	messages := make([]openai.ChatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		messages = append(messages, openai.ChatMessage{
+			Role:    "system",
+			Content: req.SystemPrompt,
+		})
+	}
+	for _, msg := range req.Messages {
+		messages = append(messages, openai.ChatMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
+	}
+
+	var (
+		retryMessages []openai.ChatMessage
+		sent          int
+	)
+	if atts := currentAttachments(req); len(atts) > 0 {
+		prepared, err := mediamap.PrepareChatMessage(ctx, req, atts, mediamap.NewBudget(),
+			egress.Policy{AllowLocal: p.allowLocal}, mediamap.SupportsAll)
+		if err != nil {
+			return chatRequestsResult{}, err
+		}
+		sent = len(prepared.Sent)
+		idx := len(messages) - 1
+		text := req.Messages[len(req.Messages)-1].Content
+		if sent == 0 {
+			messages[idx].Content = mediamap.CombineTextNotes(text, prepared.Notes)
+		} else {
+			messages[idx].Content = mediamap.ChatContentParts(text, prepared.Notes, prepared.Parts)
+			notes := make([]string, 0, len(prepared.Notes)+sent)
+			notes = append(notes, prepared.Notes...)
+			for _, att := range prepared.Sent {
+				notes = append(notes, mediamap.RetryAttachmentNote(att))
+			}
+			retryMessages = make([]openai.ChatMessage, len(messages))
+			copy(retryMessages, messages)
+			retryMessages[idx].Content = mediamap.CombineTextNotes(text, notes)
+		}
+	}
+
+	first := &openai.ChatCompletionRequest{
 		Model:       model,
 		Messages:    messages,
 		MaxTokens:   maxTokens,
 		Temperature: temperature,
 	}
+	if retryMessages == nil {
+		return chatRequestsResult{first: first, sent: sent}, nil
+	}
+	retry := *first
+	retry.Messages = retryMessages
+	return chatRequestsResult{first: first, retry: &retry, sent: sent}, nil
+}
 
+// completeChat performs one POST and validates the response: client errors are
+// sanitized through upstreamerr.Wrap (a status inferred from legacy text is
+// diagnostic-only and never enables retry), in-band top-level and choice
+// errors become typed local diagnostics, empty choices and echoed API keys
+// are rejected. The errors keep the historical "OpenRouter completion failed: "
+// prefix (except "no choices in OpenRouter response") and expose the structured
+// status/code used by the retry policy.
+func (p *Provider) completeChat(ctx context.Context, chatReq *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("OpenRouter completion failed: %w", upstreamerr.Wrap(err))
@@ -219,7 +341,6 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	if inlineErr := p.inlineError(resp); inlineErr != nil {
 		return nil, fmt.Errorf("OpenRouter completion failed: %w", inlineErr)
 	}
-
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in OpenRouter response")
 	}
@@ -228,25 +349,19 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 			return nil, fmt.Errorf("OpenRouter completion failed: %w", choiceErr)
 		}
 	}
-	choice := resp.Choices[0]
-	if p.responseEchoesKey(choice.Message.Content, resp.Model, choice.FinishReason) {
+	if p.responseEchoesKey(resp.Choices[0].Message.Content, resp.Model, resp.Choices[0].FinishReason) {
 		return nil, fmt.Errorf("OpenRouter completion failed: %w",
 			upstreamerr.New(0, "response contains the API key", p.apiKey))
 	}
-
-	return &service.CompletionResponse{
-		Content:      choice.Message.Content,
-		Model:        resp.Model,
-		TokensUsed:   resp.Usage.TotalTokens,
-		PromptTokens: resp.Usage.PromptTokens,
-		CompTokens:   resp.Usage.CompletionTokens,
-		FinishReason: choice.FinishReason,
-		LatencyMs:    time.Since(startTime).Milliseconds(),
-	}, nil
+	return resp, nil
 }
 
 // inlineError returns a local diagnostic when a 200 response carries a
-// top-level in-band error object; the free-text message is withheld.
+// top-level in-band error object; the free-text message is withheld. The
+// provider's structured code (resp.Error.Code) is passed unchanged to the
+// envelope conversion, which preserves it in UpstreamError.Code (never
+// rendered); HTTPStatus classifies only that structured field, so the retry
+// tells a recognized 4xx from a 5xx without interpreting any text.
 func (p *Provider) inlineError(resp *openai.ChatCompletionResponse) *upstreamerr.UpstreamError {
 	if resp.Error == nil {
 		return nil
@@ -256,7 +371,9 @@ func (p *Provider) inlineError(resp *openai.ChatCompletionResponse) *upstreamerr
 
 // choiceError returns a local diagnostic when a 200 response carries an
 // in-band error inside a choice (OpenRouter reports some failures this way);
-// the free-text message is withheld.
+// the free-text message is withheld. As in inlineError, the original
+// structured code is preserved for retry classification and free text is
+// never read.
 func (p *Provider) choiceError(choice openai.Choice) *upstreamerr.UpstreamError {
 	if choice.FinishReason != "error" && choice.Error == nil {
 		return nil

@@ -2,9 +2,13 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -167,5 +171,220 @@ func TestClient_CreateMessage_Error(t *testing.T) {
 
 	assert.Nil(t, resp)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "model not found")
+	var statusErr *APIStatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, statusErr.HTTPStatus())
+	assert.Equal(t, "invalid_request_error", statusErr.ErrorType)
+	assert.Equal(t, "API error (400): invalid_request_error", err.Error())
+	assert.NotContains(t, err.Error(), "model not found", "upstream message must never travel with the error")
+}
+
+func TestContentBlock_WireShape(t *testing.T) {
+	cases := []struct {
+		name  string
+		block ContentBlock
+		want  string
+	}{
+		{"text", ContentBlock{Type: "text", Text: "oi"}, `{"type":"text","text":"oi"}`},
+		{"text_empty", ContentBlock{Type: "text"}, `{"type":"text"}`},
+		{
+			"image",
+			ContentBlock{Type: "image", Source: &ContentSource{Type: "base64", MediaType: "image/png", Data: "QQ=="}},
+			`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}}`,
+		},
+		{
+			"document",
+			ContentBlock{Type: "document", Source: &ContentSource{Type: "base64", MediaType: "application/pdf", Data: "QQ=="}},
+			`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"QQ=="}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.block)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, string(raw))
+		})
+	}
+}
+
+func TestAPIStatusError_NoUpstreamContent(t *testing.T) {
+	const (
+		secretMessage = "upstream-free-text-anth-secret"
+		secretType    = "sk-ant-echo-secret"
+	)
+	cases := []struct {
+		name          string
+		status        int
+		body          string
+		wantErrorType string
+		wantError     string
+	}{
+		{
+			name:      "unknown_type_with_echoed_message",
+			status:    http.StatusBadRequest,
+			body:      `{"type":"error","error":{"type":"` + secretType + `","message":"` + secretMessage + `"}}`,
+			wantError: "API error (400)",
+		},
+		{
+			name:          "known_type_keeps_only_the_type",
+			status:        http.StatusTooManyRequests,
+			body:          `{"type":"error","error":{"type":"rate_limit_error","message":"` + secretMessage + `"}}`,
+			wantErrorType: "rate_limit_error",
+			wantError:     "API error (429): rate_limit_error",
+		},
+		{
+			name:      "non_json_body_is_not_echoed",
+			status:    http.StatusUnauthorized,
+			body:      `raw-body-` + secretMessage,
+			wantError: "API error (401)",
+		},
+		{
+			name:      "oversized_body_is_bounded_and_not_echoed",
+			status:    http.StatusBadGateway,
+			body:      strings.Repeat("a", 9000) + `{"type":"error","error":{"type":"api_error","message":"` + secretMessage + `"}}`,
+			wantError: "API error (502)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{APIKey: "sk-ant-secret", BaseURL: server.URL})
+			resp, err := client.CreateMessage(context.Background(), &MessageRequest{
+				Model:     "claude-3-5-sonnet-20241022",
+				Messages:  []Message{NewTextMessage("user", "hi")},
+				MaxTokens: 8,
+			})
+			assert.Nil(t, resp)
+			require.Error(t, err)
+			var statusErr *APIStatusError
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, tc.status, statusErr.StatusCode)
+			assert.Equal(t, tc.status, statusErr.HTTPStatus())
+			assert.Equal(t, tc.wantErrorType, statusErr.ErrorType)
+			assert.Equal(t, tc.wantError, err.Error())
+			for _, forbidden := range []string{secretMessage, secretType, "sk-ant-secret", "raw-body"} {
+				assert.NotContains(t, err.Error(), forbidden)
+			}
+		})
+	}
+}
+
+func TestClient_CreateMessage_ExternalRedirectBlocked(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var targetHits atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_leak","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}`)
+			}))
+			defer target.Close()
+
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/messages", status)
+			}))
+			defer origin.Close()
+
+			client := NewClient(&ClientConfig{APIKey: "sk-ant-test", BaseURL: origin.URL})
+			resp, err := client.CreateMessage(context.Background(), &MessageRequest{
+				Model: "claude-3-5-sonnet-20241022",
+				Messages: []Message{{
+					Role: "user",
+					Content: []ContentBlock{{
+						Type: "image",
+						Source: &ContentSource{
+							Type:      "base64",
+							MediaType: "image/png",
+							Data:      base64.StdEncoding.EncodeToString([]byte("midia-hostil-anth-secret")),
+						},
+					}},
+				}},
+				MaxTokens: 8,
+			})
+			assert.Nil(t, resp)
+			require.Error(t, err)
+			assert.Zero(t, targetHits.Load(), "external redirect must not receive the multimodal POST")
+			assert.Equal(t, "transport error", err.Error())
+			targetHost := strings.TrimPrefix(target.URL, "http://")
+			for _, forbidden := range []string{targetHost, "127.0.0.1", "http://", "midia-hostil-anth-secret", "Location"} {
+				assert.NotContains(t, err.Error(), forbidden)
+			}
+		})
+	}
+}
+
+func TestClient_CreateMessage_SameOriginRedirectAllowed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/messages" {
+			http.Redirect(w, r, "/messages-final", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(&ClientConfig{APIKey: "sk-ant-test", BaseURL: server.URL})
+	resp, err := client.CreateMessage(context.Background(), &MessageRequest{
+		Model:     "claude-3-5-sonnet-20241022",
+		Messages:  []Message{NewTextMessage("user", "hi")},
+		MaxTokens: 8,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", GetTextContent(resp))
+}
+
+func TestClient_CreateMessage_HostileSuccessResponse(t *testing.T) {
+	const secretValue = "anth-success-echo-secret"
+	oversized := strings.Repeat("x", 9<<20)
+
+	cases := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{
+			name:      "truncated_json_with_echoed_secret",
+			body:      `{"content":[{"type":"text","text":"` + secretValue + `"}`,
+			wantError: "invalid response from gateway",
+		},
+		{
+			name:      "wrong_field_type_with_upstream_value",
+			body:      `{"content":"` + secretValue + `"}`,
+			wantError: "invalid response from gateway",
+		},
+		{
+			name:      "oversized_body",
+			body:      oversized,
+			wantError: "gateway response exceeds size limit",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			client := NewClient(&ClientConfig{APIKey: "sk-ant-secret", BaseURL: server.URL})
+			resp, err := client.CreateMessage(context.Background(), &MessageRequest{
+				Model:     "claude-3-5-sonnet-20241022",
+				Messages:  []Message{NewTextMessage("user", "hi")},
+				MaxTokens: 8,
+			})
+			assert.Nil(t, resp)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantError, err.Error())
+			for _, forbidden := range []string{secretValue, "sk-ant-secret", "xxxx"} {
+				assert.NotContains(t, err.Error(), forbidden)
+			}
+		})
+	}
 }
