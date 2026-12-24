@@ -3,45 +3,36 @@ import type { Bot } from '../src/types'
 import { setupAuth } from './helpers'
 
 // "Modelo custom por bot": the admin lets a bot point at an operator-owned
-// OpenAI-compatible endpoint and pick the API style (Chat Completions |
-// Responses) that routes inference and the [Validar] probe. The detail page
-// normalizes the URL with a ~130-line JS mirror of the backend's
-// egress.NormalizeBaseURL (internal/egress/policy.go) and compares normalized
-// forms to decide "destination changed" — a divergence would send a 400 or
-// silently reuse a credential for a new destination.
-//
-// Expected URL values below are the real egress.NormalizeBaseURL outputs,
-// captured with `go test` against internal/egress when this spec was written.
-// Wire contracts differ by design:
-// - [Validate] (both pages): sends the trimmed input verbatim; the backend
-//   normalizes it and answers 400 when it is invalid; a custom validation
-//   always carries api_style, so style-less requests are never explicit
-//   probes;
-// - opening a custom bot lists models with discovery-only /ai/custom-models
-//   (GET /models upstream): no inference probe runs on open;
-// - detail page save: sends the normalized form;
-// - create dialog save: sends the trimmed input verbatim; the backend
-//   normalizes before storing (validateCustomBotConfig/normalizeCustomConfig).
+// OpenAI-compatible endpoint. [View models] is the only discovery action:
+// POST /ai/providers/:provider/validate with the typed token, the bot_id on
+// edit and, for custom, base_url/api_style (+ tokenless per the token rules).
+// Nothing is fetched on open or provider change; the list stays empty until
+// the click. The create dialog sends the trimmed URL verbatim (the backend
+// normalizes it); the detail page sends it trimmed on [View models] and the
+// normalized form on save (PUT /bots/:id).
 
 type Body = Record<string, unknown>
 
-const DISCOVERY_MODELS = ['modelo-1', 'modelo-2']
+const MODELS = ['modelo-1', 'modelo-2']
 
-const provider = (name: string, label: string, credential_policy: 'required' | 'optional') => ({
-  name,
-  label,
-  credential_policy,
-  available: true,
-  global_credential: name !== 'custom',
-  configured: name !== 'custom',
-  source: name === 'custom' ? 'none' : 'env',
-  has_stored_token: false,
-})
-
-const PROVIDERS = [provider('openai', 'OpenAI', 'required'), provider('custom', 'Custom', 'optional')]
+const PROVIDERS = [
+  { name: 'openai', label: 'OpenAI', credential_policy: 'required', global_credential: true, configured: true, source: 'env', has_stored_token: false },
+  { name: 'anthropic', label: 'Anthropic', credential_policy: 'required', global_credential: true, configured: true, source: 'env', has_stored_token: false },
+  { name: 'ollama', label: 'Ollama', credential_policy: 'optional', global_credential: true, configured: false, source: 'none', has_stored_token: false },
+  { name: 'custom', label: 'Custom', credential_policy: 'optional', global_credential: false, configured: false, source: 'none', has_stored_token: false },
+  { name: 'openrouter', label: 'OpenRouter', credential_policy: 'required', global_credential: true, configured: true, source: 'env', has_stored_token: false },
+  { name: 'opencode-go', label: 'Opencode Go', credential_policy: 'required', global_credential: true, configured: true, source: 'env', has_stored_token: false },
+  { name: 'opencode-zen', label: 'Opencode Zen', credential_policy: 'required', global_credential: true, configured: true, source: 'env', has_stored_token: false },
+]
 
 async function fulfillJson(route: Route, payload: unknown, status = 200) {
   await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) })
+}
+
+async function mockProviders(page: Page) {
+  await page.route('**/api/v1/ai/providers', (route) =>
+    fulfillJson(route, { success: true, data: { providers: PROVIDERS } }),
+  )
 }
 
 const baseConfig = {
@@ -87,10 +78,14 @@ const openaiBotWithDormantResponses: Bot = {
   config: { ...baseConfig, custom_api_style: 'responses' },
 }
 
+const openaiBotWithToken: Bot = {
+  ...openaiBot,
+  config: { ...baseConfig, provider_api_key: '__redacted__' },
+}
+
 // Minimal mirror of the real handler's rejection rules (the handler runs
 // egress.NormalizeBaseURL on base_url and answers 400 before any upstream
-// call): scheme, query, fragment, userinfo and '..' segments (raw or
-// %2E-encoded).
+// call): query, fragment, userinfo and '..' segments (raw or %2E-encoded).
 function backendWouldReject(raw: string): boolean {
   if (!/^https?:\/\//i.test(raw)) return true
   if (raw.includes('?') || raw.includes('#')) return true
@@ -99,128 +94,91 @@ function backendWouldReject(raw: string): boolean {
   return /(^|\/)(\.\.|%2e%2e)(\/|$)/i.test(raw)
 }
 
-const withoutTrailingSlash = (url: string) => url.replace(/\/+$/, '')
-
-// Mocks the provider registry and POST /ai/providers/:provider/validate.
-// `storedUrl` is the bot's saved endpoint: like the real handler, its stored
-// token (bot_id) is only accepted for that same destination — a different one
-// needs a typed api_key or tokenless.
-async function mockProviders(page: Page, captures: Body[], storedUrl = '') {
-  await page.route('**/api/v1/ai/providers', (route) =>
-    fulfillJson(route, { success: true, data: { providers: PROVIDERS } }),
-  )
+async function mockValidate(page: Page, captures: Body[], savedBaseUrl?: string) {
   await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
-    const name = new URL(route.request().url()).pathname.split('/').at(-2)
     const body = JSON.parse(route.request().postData() ?? '{}') as Body
-    captures.push({ provider: name, ...body })
-    if (name === 'custom') {
-      const baseUrl = String(body.base_url ?? '')
-      const storedTokenAtOtherDestination =
-        body.bot_id !== undefined &&
-        withoutTrailingSlash(baseUrl) !== withoutTrailingSlash(storedUrl) &&
-        !body.api_key &&
-        body.tokenless !== true
-      if (backendWouldReject(baseUrl) || storedTokenAtOtherDestination) {
-        await fulfillJson(route, { success: false, error: { code: '400', message: 'invalid base_url' } }, 400)
-        return
-      }
+    captures.push(body)
+    if ('base_url' in body && backendWouldReject(String(body.base_url))) {
+      await fulfillJson(route, { success: false, error: { code: '400', message: 'invalid base_url' } }, 400)
+      return
     }
-    const models = name === 'custom' ? DISCOVERY_MODELS : ['gpt-4']
-    await fulfillJson(route, { success: true, data: { provider: name, models } })
+    if (savedBaseUrl && body.bot_id && body.base_url !== savedBaseUrl && !body.api_key && body.tokenless !== true) {
+      await fulfillJson(route, {
+        success: false,
+        error: { code: '400', message: "base_url differs from the bot's configured endpoint: provide api_key or set tokenless" },
+      }, 400)
+      return
+    }
+    await fulfillJson(route, { success: true, data: { provider: 'custom', models: MODELS } })
   })
-}
-
-// Opening a form or switching provider lists models on its own. Waits for that
-// request and drops it, so the assertions only see what [Validate] sends.
-async function settleAutoLoad(captures: Body[], expected: Body) {
-  await expect.poll(() => captures.at(-1)).toEqual(expected)
-  captures.length = 0
 }
 
 type DetailCaptures = { botPuts: Body[]; configPuts: Body[] }
 
-// The detail page loads: bot, channels, knowledge bases; saves go to
-// PUT /bots/:id (bot fields) and PUT /bots/:id/config (general config).
-// Custom auto-load is discovery-only (POST /ai/custom-models, GET /models
-// upstream — never the inference probe): captures land in `autoModels` and the
-// response lists `models` (default: none).
-async function mockBotDetail(
-  page: Page,
-  bot: Bot,
-  caps: DetailCaptures,
-  autoModels: Body[] = [],
-  models: string[] = [],
-) {
+async function mockBotDetail(page: Page, bot: Bot, caps: DetailCaptures) {
   // List first: Playwright matches the most recently registered route first,
   // so the specific routes below take precedence.
   await page.route('**/api/v1/bots**', (route) =>
     fulfillJson(route, { success: true, data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 } }),
   )
-  await page.route('**/api/v1/ai/custom-models', (route) => {
-    autoModels.push(JSON.parse(route.request().postData() ?? '{}') as Body)
-    return fulfillJson(route, { success: true, data: { models: models.map((id) => ({ id })) } })
-  })
   await page.route('**/api/v1/bots/bot-1', async (route) => {
     if (route.request().method() === 'PUT') {
-      caps.botPuts.push(JSON.parse(route.request().postData() ?? '{}'))
+      caps.botPuts.push(JSON.parse(route.request().postData() ?? '{}') as Body)
     }
     await fulfillJson(route, { success: true, data: bot })
   })
   await page.route('**/api/v1/bots/bot-1/config', async (route) => {
-    caps.configPuts.push(JSON.parse(route.request().postData() ?? '{}'))
+    caps.configPuts.push(JSON.parse(route.request().postData() ?? '{}') as Body)
     await fulfillJson(route, { success: true, data: {} })
   })
   await page.route('**/api/v1/channels**', (route) => fulfillJson(route, { success: true, data: [] }))
   await page.route('**/api/v1/knowledge-bases**', (route) => fulfillJson(route, { success: true, data: [] }))
 }
 
-// Opens the bot detail and waits for its auto-load: a custom bot discovers
-// models through /ai/custom-models; any other provider auto-validates. Waits
-// for that request and drops it, so the assertions only see what [Validate]
-// sends.
-async function openBotDetail(page: Page, bot: Bot, validate: Body[], autoModels: Body[]) {
+async function openBotDetail(page: Page) {
   await page.goto('/bots/bot-1')
-  // Rendered only once the bot is loaded (loading state shows skeletons).
   await expect(page.getByRole('button', { name: 'Save Changes' })).toBeVisible({ timeout: 15000 })
-  if (bot.provider === 'custom') {
-    await expect
-      .poll(() => autoModels.at(-1))
-      .toEqual({ bot_id: 'bot-1', base_url: (bot.config.custom_base_url ?? '').trim() })
-    autoModels.length = 0
-  } else {
-    await settleAutoLoad(validate, { provider: bot.provider, bot_id: 'bot-1' })
-  }
 }
 
 const detailUrlInput = (page: Page) => page.getByPlaceholder('https://api.exemplo.com/v1')
-const detailTokenInput = (page: Page) => page.getByPlaceholder('Leave blank to keep the current token')
-const validateButton = (scope: Page | Locator) => scope.getByRole('button', { name: 'Validate', exact: true })
-const modelTrigger = (scope: Page | Locator) => scope.locator('button[aria-haspopup="listbox"]')
-const tokenAccepted = (page: Page) => page.getByText('Token accepted by the provider', { exact: true }).first()
-const tokenRejected = (page: Page) => page.getByText('Token not accepted by the provider', { exact: true }).first()
+const detailTokenInput = (page: Page) => page.getByPlaceholder('type to set/update')
+const viewModelsButton = (scope: Page | Locator) => scope.getByRole('button', { name: 'View models' })
 const saveChangesButton = (page: Page) => page.getByRole('button', { name: 'Save Changes' })
 
-// modelo-2 is never the saved model, so it is only offered after a successful
-// listing.
-async function selectDiscoveredModel(page: Page, scope: Page | Locator = page) {
-  await modelTrigger(scope).click()
-  await page.getByRole('option', { name: 'modelo-2' }).click()
-  await expect(modelTrigger(scope)).toHaveText('modelo-2')
+// Small settle wait for negative assertions (no request / no toast yet).
+const settle = (page: Page) => page.waitForTimeout(250)
+
+async function selectModel(page: Page, trigger: Locator, model = 'modelo-1') {
+  await trigger.click()
+  await page.getByRole('option', { name: model, exact: true }).click()
 }
 
-// The bot's saved model stays available, but nothing was listed.
-async function expectNoDiscoveredModels(page: Page) {
-  await modelTrigger(page).click()
-  await expect(page.getByRole('option')).toHaveText(['modelo-1'])
-  await page.keyboard.press('Escape')
+async function mockBotsList(page: Page, onPost?: (body: Body) => void) {
+  await page.route('**/api/v1/bots', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = JSON.parse(route.request().postData() ?? '{}') as Body
+      onPost?.(body)
+      await fulfillJson(route, { success: true, data: customBot('https://api.exemplo.com/v1') }, 201)
+      return
+    }
+    await fulfillJson(route, {
+      success: true,
+      data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 },
+    })
+  })
 }
 
 test.describe('Bots — custom provider', () => {
   test.beforeEach(async ({ page }) => {
     await setupAuth(page)
+    await mockProviders(page)
   })
 
   test.describe('create dialog', () => {
+    test.beforeEach(async ({ page }) => {
+      await mockBotsList(page)
+    })
+
     async function openCreateDialog(page: Page) {
       await page.goto('/bots')
       await page.getByRole('button', { name: 'Create Bot' }).first().click()
@@ -232,30 +190,19 @@ test.describe('Bots — custom provider', () => {
     // The modal has two comboboxes (Bot type and AI provider); the provider
     // trigger is identified by the label it currently shows. The match is
     // anchored so "Custom" does not also hit "Customer Service" (Bot type).
-    // Switching provider lists models on its own; the auto-load request is
-    // settled so the assertions only see what [Validate] sends.
-    async function pickProvider(
-      page: Page,
-      dialog: Locator,
-      current: string,
-      target: string,
-      discovery: Body[],
-    ) {
+    async function pickProvider(page: Page, dialog: Locator, current: string, target: string) {
       await dialog.getByRole('combobox').filter({ hasText: new RegExp(`^${current}$`) }).click()
       await page.getByRole('option', { name: target, exact: true }).click()
-      const targetProvider = PROVIDERS.find((p) => p.label === target)?.name
-      await settleAutoLoad(discovery, { provider: targetProvider })
     }
 
+    const modelTrigger = (dialog: Locator) => dialog.getByRole('button', { name: 'Select a model' })
     const apiStyleGroup = (dialog: Locator) => dialog.getByRole('radiogroup', { name: 'API style' })
 
     test('shows the API style only for custom, defaults to Chat Completions and navigates by keyboard', async ({ page }) => {
-      const discovery: Body[] = []
-      await mockProviders(page, discovery)
       const dialog = await openCreateDialog(page)
       await expect(apiStyleGroup(dialog)).toHaveCount(0)
 
-      await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
       await expect(apiStyleGroup(dialog)).toBeVisible()
       await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
       await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'false')
@@ -264,11 +211,11 @@ test.describe('Bots — custom provider', () => {
       await dialog.getByText('Responses', { exact: true }).click()
       await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
 
-      await pickProvider(page, dialog, 'Custom', 'OpenAI', discovery)
+      await pickProvider(page, dialog, 'Custom', 'OpenAI')
       await expect(apiStyleGroup(dialog)).toHaveCount(0)
 
-      // Switching back to custom resets the style to Chat Completions.
-      await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
+      // Switching back to custom resets the style to Chat Completions (parent PR 6 default).
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
       await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
 
       // Radix RadioGroup: Tab from the provider trigger focuses the checked
@@ -283,49 +230,72 @@ test.describe('Bots — custom provider', () => {
       await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'false')
     })
 
-    test('discovers models and posts the custom create payload', async ({ page }) => {
+    test('uses the unified token label and places View models beside Model with no automatic request', async ({ page }) => {
+      const discovery: Body[] = []
+      await mockValidate(page, discovery)
+      const dialog = await openCreateDialog(page)
+
+      await expect(dialog.getByLabel('Provider token', { exact: true })).toBeVisible()
+      await expect(dialog.getByText('optional', { exact: true })).toHaveCount(0)
+      await expect(dialog.getByRole('button', { name: 'Validate' })).toHaveCount(0)
+      await expect(dialog.getByPlaceholder('type to set/update')).toBeVisible()
+
+      await pickProvider(page, dialog, 'OpenAI', 'Ollama')
+      await expect(dialog.getByLabel('Provider token (optional)', { exact: true })).toBeVisible()
+      await settle(page)
+      expect(discovery).toEqual([])
+
+      await pickProvider(page, dialog, 'Ollama', 'Anthropic')
+      await expect(dialog.getByLabel('Provider token', { exact: true })).toBeVisible()
+
+      await pickProvider(page, dialog, 'Anthropic', 'Custom')
+      await expect(dialog.getByLabel('Provider token (optional)', { exact: true })).toBeVisible()
+      const model = modelTrigger(dialog)
+      const viewModels = viewModelsButton(dialog)
+      await expect(viewModels).toBeVisible()
+      const modelBox = await model.boundingBox()
+      const buttonBox = await viewModels.boundingBox()
+      expect(modelBox).not.toBeNull()
+      expect(buttonBox).not.toBeNull()
+      expect(buttonBox!.x).toBeGreaterThan(modelBox!.x)
+      expect(Math.abs(buttonBox!.y - modelBox!.y)).toBeLessThan(8)
+      await settle(page)
+      expect(discovery).toEqual([])
+      // Opening the combobox before the click lists nothing.
+      await model.click()
+      await expect(page.getByText('No models found')).toBeVisible()
+      await page.keyboard.press('Escape')
+    })
+
+    test('View models lists models and posts the custom create payload', async ({ page }) => {
       const discovery: Body[] = []
       const created: Body[] = []
-      await page.route('**/api/v1/bots', async (route) => {
-        if (route.request().method() === 'POST') {
-          created.push(JSON.parse(route.request().postData() ?? '{}'))
-          await fulfillJson(route, { success: true, data: customBot('https://api.exemplo.com/v1') }, 201)
-          return
-        }
-        await fulfillJson(route, {
-          success: true,
-          data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 },
-        })
-      })
-      await mockProviders(page, discovery)
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
 
       const dialog = await openCreateDialog(page)
       await dialog.locator('#name').fill('Bot Custom Novo')
-      await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
       await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1/')
-      await dialog.getByLabel('Provider token').fill('nk-token-4')
-      await validateButton(dialog).click()
+      await dialog.getByPlaceholder('type to set/update').fill('nk-token-4')
+      await settle(page)
+      expect(discovery).toEqual([])
 
-      // The create dialog sends the trimmed input verbatim; the backend
-      // normalizes it before storing (…/v1/ → …/v1, verified in Go). The new
-      // bot validates and saves with the Chat Completions style (default).
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1/',
-          api_key: 'nk-token-4',
-          api_style: 'chat_completions',
-        },
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1/', api_key: 'nk-token-4', api_style: 'chat_completions' },
       ])
-      await expect(tokenAccepted(page)).toBeVisible()
-      await selectDiscoveredModel(page, dialog)
+      await expect(page.getByText('Token accepted by the provider')).toHaveCount(0)
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'modelo-1' })).toBeVisible()
       await dialog.getByRole('button', { name: 'Create Bot' }).click()
       await expect.poll(() => created).toEqual([
         {
           name: 'Bot Custom Novo',
           type: 'customer_service',
           provider: 'custom',
-          model: 'modelo-2',
+          model: 'modelo-1',
           custom_base_url: 'https://api.exemplo.com/v1/',
           custom_api_key: 'nk-token-4',
           custom_api_style: 'chat_completions',
@@ -334,160 +304,378 @@ test.describe('Bots — custom provider', () => {
       await expect(page.getByRole('dialog')).toHaveCount(0)
     })
 
-    test('changing the API style clears models and validates the chosen style', async ({ page }) => {
+    test('creates a custom bot without a token as an endpoint without authentication', async ({ page }) => {
       const discovery: Body[] = []
       const created: Body[] = []
-      await page.route('**/api/v1/bots', async (route) => {
-        if (route.request().method() === 'POST') {
-          created.push(JSON.parse(route.request().postData() ?? '{}'))
-          await fulfillJson(route, { success: true, data: customBot('https://api.exemplo.com/v1', 'responses') }, 201)
-          return
-        }
-        await fulfillJson(route, {
-          success: true,
-          data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 },
-        })
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot Sem Auth')
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ base_url: 'https://api.exemplo.com/v1', api_style: 'chat_completions' })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await selectModel(page, modelTrigger(dialog))
+      await dialog.getByRole('button', { name: 'Create Bot' }).click()
+      await expect.poll(() => created).toEqual([
+        {
+          name: 'Bot Sem Auth',
+          type: 'customer_service',
+          provider: 'custom',
+          model: 'modelo-1',
+          custom_base_url: 'https://api.exemplo.com/v1',
+          custom_api_key: '',
+          custom_api_style: 'chat_completions',
+        },
+      ])
+    })
+
+    test('treats the redaction marker as an empty credential on create', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot Custom Redacted')
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await dialog.getByPlaceholder('type to set/update').fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_style: 'chat_completions',
       })
-      await mockProviders(page, discovery)
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await selectModel(page, modelTrigger(dialog))
+      await dialog.getByRole('button', { name: 'Create Bot' }).click()
+      await expect.poll(() => created).toHaveLength(1)
+      expect(created[0]).toMatchObject({
+        provider: 'custom',
+        custom_api_key: '',
+        custom_api_style: 'chat_completions',
+      })
+    })
+
+    test('treats the redaction marker as an empty credential on non-custom create', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot OpenAI Redacted')
+      await dialog.getByPlaceholder('type to set/update').fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      await selectModel(page, modelTrigger(dialog))
+      await dialog.getByRole('button', { name: 'Create Bot' }).click()
+      await expect.poll(() => created).toHaveLength(1)
+      expect(created[0]).toEqual({
+        name: 'Bot OpenAI Redacted',
+        type: 'customer_service',
+        provider: 'openai',
+        model: 'modelo-1',
+      })
+    })
+
+    test('non-custom redaction marker does not satisfy the required-credential gating on create', async ({ page }) => {
+      const discovery: Body[] = []
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/ai/providers', (route) =>
+        fulfillJson(route, {
+          success: true,
+          data: {
+            providers: PROVIDERS.map((provider) =>
+              provider.name === 'openai' ? { ...provider, configured: false, source: 'none' } : provider,
+            ),
+          },
+        }),
+      )
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot OpenAI Redacted')
+      const tokenInput = dialog.getByPlaceholder('type to set/update')
+      await tokenInput.fill('__redacted__')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
+
+      await tokenInput.fill('sk-real')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ api_key: 'sk-real' })
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeEnabled()
+    })
+
+    test('changing the API style clears models and lists the chosen style', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
 
       const dialog = await openCreateDialog(page)
       await dialog.locator('#name').fill('Bot Custom Novo')
-      await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
       await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
-      await dialog.getByLabel('Provider token').fill('nk-token-5')
-      await validateButton(dialog).click()
-      await selectDiscoveredModel(page, dialog)
+      await dialog.getByPlaceholder('type to set/update').fill('nk-token-5')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      await selectModel(page, modelTrigger(dialog))
+      await expect(dialog.getByRole('button', { name: 'modelo-1' })).toBeVisible()
 
       await dialog.getByText('Responses', { exact: true }).click()
       // Changing the style clears both the listed models and the selection.
-      await expect(modelTrigger(dialog)).toHaveText('Select a model')
+      await expect(dialog.getByRole('button', { name: 'Select a model' })).toBeVisible()
       await modelTrigger(dialog).click()
       await expect(page.getByText('No models found')).toBeVisible()
       await page.keyboard.press('Escape')
 
-      await validateButton(dialog).click()
-      await expect.poll(() => discovery).toHaveLength(2)
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => discovery.length).toBe(2)
       expect(discovery[1]).toEqual({
-        provider: 'custom',
         base_url: 'https://api.exemplo.com/v1',
         api_key: 'nk-token-5',
         api_style: 'responses',
       })
-      await selectDiscoveredModel(page, dialog)
+      await selectModel(page, modelTrigger(dialog))
       await dialog.getByRole('button', { name: 'Create Bot' }).click()
-      await expect(created).toHaveLength(1)
+      await expect.poll(() => created).toHaveLength(1)
       expect(created[0]).toMatchObject({
         provider: 'custom',
-        model: 'modelo-2',
+        model: 'modelo-1',
         custom_api_style: 'responses',
       })
     })
 
-    test('rejects invalid URLs and never creates the bot', async ({ page }) => {
-      const discovery: Body[] = []
-      const created: Body[] = []
-      await page.route('**/api/v1/bots', async (route) => {
-        if (route.request().method() === 'POST') {
-          created.push(JSON.parse(route.request().postData() ?? '{}'))
-        }
-        await fulfillJson(route, {
-          success: true,
-          data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 },
-        })
+    test('keeps the create selection only while the model is still listed', async ({ page }) => {
+      const calls: Body[] = []
+      let responseModels = ['modelo-1', 'modelo-2']
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        calls.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: responseModels } })
       })
-      await mockProviders(page, discovery)
 
       const dialog = await openCreateDialog(page)
       await dialog.locator('#name').fill('Bot Custom Novo')
-      await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => calls.length).toBe(1)
+      await selectModel(page, modelTrigger(dialog), 'modelo-1')
+      await expect(dialog.getByRole('button', { name: 'modelo-1' })).toBeVisible()
 
-      // The backend is the authority on the URL: each one is refused there.
-      const rejected = [
-        'ftp://api.exemplo.com/v1',
-        'https://api.exemplo.com/v1?trace=1',
-        'https://api.exemplo.com/v1#frag',
-      ]
-      for (const [i, bad] of rejected.entries()) {
+      responseModels = ['modelo-2']
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => calls.length).toBe(2)
+      await expect(modelTrigger(dialog)).toBeVisible()
+      await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
+    })
+
+    test('disables View models while a request is in flight and ignores a second click', async ({ page }) => {
+      let release: () => void = () => {}
+      let calls = 0
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        calls += 1
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: MODELS } })
+      })
+
+      const dialog = await openCreateDialog(page)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      const viewModels = viewModelsButton(dialog)
+      await viewModels.click()
+      await expect.poll(() => calls).toBe(1)
+      await expect(viewModels).toBeDisabled()
+      await expect(modelTrigger(dialog)).toBeDisabled()
+      await viewModels.evaluate((el: HTMLButtonElement) => el.click())
+      await settle(page)
+      expect(calls).toBe(1)
+      release()
+      await expect(viewModels).toBeEnabled()
+      await modelTrigger(dialog).click()
+      await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toBeVisible()
+    })
+
+    test('rejects invalid URLs, shows the backend error toast and never creates the bot', async ({ page }) => {
+      const discovery: Body[] = []
+      const created: Body[] = []
+      await mockBotsList(page, (body) => created.push(body))
+      await mockValidate(page, discovery)
+
+      const dialog = await openCreateDialog(page)
+      await dialog.locator('#name').fill('Bot Custom Novo')
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+
+      const backendRejected = ['https://api.exemplo.com/v1?trace=1', 'https://api.exemplo.com/v1#frag']
+      for (const [i, bad] of backendRejected.entries()) {
         await dialog.locator('#custom-base-url').fill(bad)
-        await validateButton(dialog).click()
-        // Capture first (no race with a still-visible earlier toast), then toast.
-        await expect.poll(() => discovery).toHaveLength(i + 1)
-        await expect(tokenRejected(page)).toBeVisible()
+        await viewModelsButton(dialog).click()
+        await expect.poll(() => discovery.length).toBe(i + 1)
+        await expect(page.getByText('Could not list models').first()).toBeVisible()
+        await expect(page.getByText('invalid base_url').first()).toBeVisible()
+        await expect(page.getByText('Token not accepted by the provider')).toHaveCount(0)
+        await expect(modelTrigger(dialog)).toBeVisible()
       }
-      expect(discovery).toEqual(rejected.map((base_url) => ({ provider: 'custom', base_url, api_style: 'chat_completions' })))
-
-      // No discovered model: submit is blocked and nothing is created.
+      expect(discovery).toEqual(
+        backendRejected.map((base_url) => ({ base_url, api_style: 'chat_completions' })),
+      )
       await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
       expect(created).toHaveLength(0)
+    })
+
+    test('shows the fallback toast description when the failure carries no backend message', async ({ page }) => {
+      await page.route('**/api/v1/ai/providers/*/validate', (route) =>
+        fulfillJson(route, { success: false, error: { code: '500' } }, 500),
+      )
+
+      const dialog = await openCreateDialog(page)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await viewModelsButton(dialog).click()
+      await expect(page.getByText('Could not list models').first()).toBeVisible()
+      await expect(page.getByText('Check the token and the endpoint and try again.').first()).toBeVisible()
+      await expect(page.getByText(/API Error:/)).toHaveCount(0)
+    })
+
+    test('ignores a stale View models response after the inputs change', async ({ page }) => {
+      let releaseFirst: () => void = () => {}
+      const bodies: Body[] = []
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        const body = JSON.parse(route.request().postData() ?? '{}') as Body
+        bodies.push(body)
+        if (bodies.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+          await fulfillJson(route, { success: false, error: { code: '502', message: 'stale failure' } }, 502)
+          return
+        }
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: ['modelo-b'] } })
+      })
+
+      const dialog = await openCreateDialog(page)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      const viewModels = viewModelsButton(dialog)
+      await viewModels.click()
+      await expect.poll(() => bodies.length).toBe(1)
+      await expect(viewModels).toBeDisabled()
+
+      // Changing an input invalidates the in-flight generation and re-enables.
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v2')
+      await expect(viewModels).toBeEnabled()
+      await viewModels.click()
+      await expect.poll(() => bodies.length).toBe(2)
+      expect(bodies[1]).toEqual({ base_url: 'https://api.exemplo.com/v2', api_style: 'chat_completions' })
+      await modelTrigger(dialog).click()
+      await expect(page.getByRole('option', { name: 'modelo-b', exact: true })).toBeVisible()
+      await page.keyboard.press('Escape')
+
+      const staleDone = page.waitForResponse(
+        (response) => response.url().endsWith('/ai/providers/custom/validate') && response.status() === 502,
+      )
+      releaseFirst()
+      await staleDone
+      await settle(page)
+      await expect(page.getByText('Could not list models')).toHaveCount(0)
+      await expect(page.getByText('stale failure')).toHaveCount(0)
+      await expect(viewModels).toBeEnabled()
+      await modelTrigger(dialog).click()
+      await expect(page.getByRole('option', { name: 'modelo-b', exact: true })).toBeVisible()
+      await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toHaveCount(0)
+    })
+
+    test('closing the dialog invalidates an in-flight View models request', async ({ page }) => {
+      let release: () => void = () => {}
+      let calls = 0
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        calls += 1
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        await fulfillJson(route, { success: false, error: { code: '502', message: 'stale close failure' } }, 502)
+      })
+
+      const dialog = await openCreateDialog(page)
+      await pickProvider(page, dialog, 'OpenAI', 'Custom')
+      await dialog.locator('#custom-base-url').fill('https://api.exemplo.com/v1')
+      await viewModelsButton(dialog).click()
+      await expect.poll(() => calls).toBe(1)
+      await expect(viewModelsButton(dialog)).toBeDisabled()
+
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+      const staleDone = page.waitForResponse(
+        (response) => response.url().endsWith('/ai/providers/custom/validate') && response.status() === 502,
+      )
+      release()
+      await staleDone
+      await settle(page)
+      await expect(page.getByText('Could not list models')).toHaveCount(0)
+      await expect(page.getByText('stale close failure')).toHaveCount(0)
+
+      // Reopening starts with an empty list (the stale answer was discarded).
+      await page.getByRole('button', { name: 'Create Bot' }).first().click()
+      const reopened = page.getByRole('dialog')
+      await expect(reopened).toBeVisible({ timeout: 15000 })
+      await expect(reopened.getByRole('button', { name: 'Select a model' })).toBeVisible()
+      await reopened.getByRole('button', { name: 'Select a model' }).click()
+      await expect(page.getByText('No models found')).toBeVisible()
     })
   })
 
   test.describe('edit detail', () => {
-    const maxTokensCases: { name: string; maxTokens?: number; expected: string }[] = [
-      { name: 'zero', maxTokens: 0, expected: '64000' },
-      { name: 'absent', expected: '64000' },
-      { name: 'positive', maxTokens: 512, expected: '512' },
-    ]
-    for (const tc of maxTokensCases) {
-      test(`displays ${tc.expected} for ${tc.name} max_tokens`, async ({ page }) => {
-        const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-        const discovery: Body[] = []
-        const autoModels: Body[] = []
-        const bot = customBot('https://api.exemplo.com/v1')
-        if (tc.maxTokens === undefined) {
-          delete (bot.config as Partial<Bot['config']>).max_tokens
-        } else {
-          bot.config.max_tokens = tc.maxTokens
-        }
-        await mockBotDetail(page, bot, caps, autoModels)
-        await openBotDetail(page, bot, discovery, autoModels)
-
-        await expect(page.locator('input[type="number"]').first()).toHaveValue(tc.expected)
-      })
-    }
-
-    test('clearing and typing a new max_tokens keeps editing and saves the override', async ({ page }) => {
-      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await openBotDetail(page, bot, discovery, autoModels)
-
-      const maxTokens = page.locator('input[type="number"]').first()
-      await expect(maxTokens).toHaveValue('1024')
-      await maxTokens.fill('')
-      await expect(maxTokens).toHaveValue('')
-      await maxTokens.pressSequentially('512')
-      await expect(maxTokens).toHaveValue('512')
-      await expect(saveChangesButton(page)).toBeEnabled()
-      await saveChangesButton(page).click()
-      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 512 }])
-    })
-
     test('legacy custom bot loads Chat Completions and saves the chosen style in PUT /bots/:id', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'false')
       await expect(
         page.getByText('Bot saved without an API style: keeps Chat Completions (compatibility).'),
       ).toBeVisible()
+      await expect(page.getByLabel('Provider token (optional)', { exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Validate' })).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toBeVisible()
+      await expect(page.getByRole('switch')).toHaveCount(0)
+      await expect(page.getByText('Endpoint without authentication')).toHaveCount(0)
+      await expect(page.getByPlaceholder('type to set/update')).toBeVisible()
+
+      // View models sits to the right of the Model combobox, on the same row.
+      const modelBox = await page.getByRole('button', { name: 'modelo-1' }).boundingBox()
+      const viewModelsBox = await viewModelsButton(page).boundingBox()
+      expect(modelBox).not.toBeNull()
+      expect(viewModelsBox).not.toBeNull()
+      expect(viewModelsBox!.x).toBeGreaterThan(modelBox!.x)
+      expect(Math.abs(viewModelsBox!.y - modelBox!.y)).toBeLessThan(8)
+      await settle(page)
+      expect(discovery).toEqual([])
 
       await page.getByText('Responses', { exact: true }).click()
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(saveChangesButton(page)).toBeDisabled()
 
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
       ])
+      await expect(page.getByText('Token accepted by the provider')).toHaveCount(0)
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -500,120 +688,348 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
-    test('changed API style stays unsavable after a 502 probe and unlocks after a successful one', async ({ page }) => {
+    test('uses the required-provider token label on edit and renders no Validate button', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      // Registry first; the style-aware route below shadows the default
-      // validate handler (last registered route wins).
-      await mockProviders(page, discovery, bot.config.custom_base_url)
+      await mockBotDetail(page, openaiBot, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await expect(page.getByLabel('Provider token', { exact: true })).toBeVisible()
+      await expect(page.getByLabel('Provider token (optional)', { exact: true })).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Validate' })).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await settle(page)
+      expect(discovery).toEqual([])
+    })
+
+    test('non-custom View models sends bot_id and removing the bot token sends clear_provider_api_key', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toBeVisible()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ bot_id: 'bot-1' })
+      await expect(saveChangesButton(page)).toBeDisabled()
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      // Whitespace is not an effective credential: the pending clear stands.
+      await detailTokenInput(page).fill('   ')
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ clear_provider_api_key: true }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('a typed non-custom token cancels a pending clear and validates with api_key only', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await detailTokenInput(page).fill('nk-openai-key')
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toBeVisible()
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ api_key: 'nk-openai-key' })
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ provider_api_key: 'nk-openai-key' }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('non-custom View models omits bot_id while clearing the bot token to validate the global credential', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      // The stored override is about to be removed: validate without bot_id so
+      // the global/env credential the save leaves active is the one tested.
+      expect(discovery[0]).toEqual({})
+      await expect(saveChangesButton(page)).toBeEnabled()
+    })
+
+    test('non-custom redaction marker does not cancel a pending clear or act as a typed credential', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await detailTokenInput(page).fill('__redacted__')
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ clear_provider_api_key: true }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('non-custom redaction marker is preservation on View models and save, never an api_key', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await detailTokenInput(page).fill('__redacted__')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ bot_id: 'bot-1' })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      expect(caps.botPuts).toHaveLength(0)
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('non-custom redaction marker does not satisfy the required-credential gating', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      await mockBotDetail(page, openaiBot, caps)
+      await page.route('**/api/v1/ai/providers', (route) =>
+        fulfillJson(route, {
+          success: true,
+          data: {
+            providers: PROVIDERS.map((provider) =>
+              provider.name === 'openai' ? { ...provider, configured: false, source: 'none' } : provider,
+            ),
+          },
+        }),
+      )
+      await openBotDetail(page)
+
+      await detailTokenInput(page).fill('__redacted__')
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await expect(page.getByRole('button', { name: 'Test Bot' })).toBeDisabled()
+    })
+
+    test('changed API style stays unsavable after a failing View models and unlocks after a successful one', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      let shouldFail = true
       await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
         const body = JSON.parse(route.request().postData() ?? '{}') as Body
-        if (!('api_style' in body)) {
-          await fulfillJson(route, { success: true, data: { provider: 'custom', models: [] } })
+        discovery.push(body)
+        if (shouldFail) {
+          await fulfillJson(
+            route,
+            { success: false, error: { code: '502', message: 'custom endpoint returned an unexpected response' } },
+            502,
+          )
           return
         }
-        discovery.push({ provider: 'custom', ...body })
-        await fulfillJson(
-          route,
-          { success: false, error: { code: '502', message: 'custom endpoint returned an unexpected response' } },
-          502,
-        )
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: MODELS } })
       })
-      await openBotDetail(page, bot, discovery, autoModels)
+      await openBotDetail(page)
 
       await page.getByText('Responses', { exact: true }).click()
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Test Bot' })).toBeEnabled()
 
-      await validateButton(page).click()
-      await expect(tokenRejected(page)).toBeVisible()
-      await expect.poll(() => discovery).toHaveLength(1)
-      expect(discovery[0]).toEqual({ provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' })
+      await viewModelsButton(page).click()
+      await expect(page.getByText('Could not list models').first()).toBeVisible()
+      await expect(page.getByText('custom endpoint returned an unexpected response').first()).toBeVisible()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' })
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Test Bot' })).toBeEnabled()
       expect(caps.botPuts).toHaveLength(0)
       expect(caps.configPuts).toHaveLength(0)
+
+      shouldFail = false
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      await expect(saveChangesButton(page)).toBeEnabled()
     })
 
     test('saved Responses bot loads Responses without the legacy note', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1', 'responses')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1', 'responses'), caps)
+      await openBotDetail(page)
 
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'false')
       await expect(page.getByText(/Bot saved without an API style/)).toHaveCount(0)
+      await expect(viewModelsButton(page)).toBeVisible()
     })
 
-    test('opening a custom bot discovers models without running the inference probe', async ({ page }) => {
-      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const autoModels: Body[] = []
-      const probes: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels, ['modelo-1', 'modelo-2'])
-      // Registry first; the probe-capturing route below shadows the default
-      // validate handler (last registered route wins).
-      await mockProviders(page, probes, bot.config.custom_base_url)
-      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
-        probes.push(JSON.parse(route.request().postData() ?? '{}') as Body)
-        await fulfillJson(
-          route,
-          { success: false, error: { code: '502', message: 'custom endpoint returned an unexpected response' } },
-          502,
-        )
-      })
-      await page.goto('/bots/bot-1')
-      await expect(page.getByRole('button', { name: 'Save Changes' })).toBeVisible({ timeout: 15000 })
-
-      await expect.poll(() => autoModels).toEqual([{ bot_id: 'bot-1', base_url: 'https://api.exemplo.com/v1' }])
-      expect(probes).toHaveLength(0)
-      // Discovery still populates the model list even if a probe would fail.
-      await modelTrigger(page).click()
-      await expect(page.getByRole('option')).toHaveText(['modelo-1', 'modelo-2'])
-      await page.keyboard.press('Escape')
-    })
-
-    test('redaction marker is not a probe credential and cannot unlock save for a new destination', async ({ page }) => {
+    test('opening a custom bot lists nothing until View models is clicked', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
+      const customModelsCalls: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/ai/custom-models', async (route) => {
+        customModelsCalls.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, { success: true, data: { models: [{ id: 'modelo-1' }, { id: 'modelo-2' }] } })
+      })
+      await openBotDetail(page)
+
+      await settle(page)
+      expect(discovery).toEqual([])
+      expect(customModelsCalls).toEqual([])
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toBeVisible()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toHaveCount(0)
+      await page.keyboard.press('Escape')
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      expect(customModelsCalls).toEqual([])
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toBeVisible()
+    })
+
+    test('View models keeps the saved model offered and drops only a picked model missing from the list', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      let listed = ['modelo-2']
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: listed } })
+      })
+      await openBotDetail(page)
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toBeVisible()
+      await page.getByRole('option', { name: 'modelo-2', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'modelo-2' })).toBeVisible()
+
+      listed = ['modelo-3']
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      // The picked model is gone from the list: falls back to the saved model,
+      // which stays offered alongside the fresh listing.
+      await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toBeVisible()
+      await expect(page.getByRole('option', { name: 'modelo-3', exact: true })).toBeVisible()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toHaveCount(0)
+    })
+
+    test('View models failure clears the listed models and selection and shows the backend message', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      let calls = 0
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        calls += 1
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        if (calls === 1) {
+          await fulfillJson(route, { success: true, data: { provider: 'custom', models: MODELS } })
+          return
+        }
+        await fulfillJson(route, { success: false, error: { code: '502', message: 'upstream unavailable' } }, 502)
+      })
+      await openBotDetail(page)
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await page.getByRole('option', { name: 'modelo-2', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'modelo-2' })).toBeVisible()
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      await expect(page.getByText('Could not list models').first()).toBeVisible()
+      await expect(page.getByText('upstream unavailable').first()).toBeVisible()
+      await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toBeVisible()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toHaveCount(0)
+    })
+
+    test('saving invalidates an in-flight View models request', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      let release: () => void = () => {}
+      let calls = 0
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        calls += 1
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        await fulfillJson(route, { success: false, error: { code: '502', message: 'stale save failure' } }, 502)
+      })
+      await openBotDetail(page)
+
+      await page.locator('input[type="number"]').first().fill('2048')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await viewModelsButton(page).click()
+      await expect.poll(() => calls).toBe(1)
+      await expect(viewModelsButton(page)).toBeDisabled()
+
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 2048 }])
+      await expect(saveChangesButton(page)).toBeDisabled()
+      const staleDone = page.waitForResponse(
+        (response) => response.url().endsWith('/ai/providers/custom/validate') && response.status() === 502,
+      )
+      release()
+      await staleDone
+      await settle(page)
+      await expect(page.getByText('Could not list models')).toHaveCount(0)
+      await expect(page.getByText('stale save failure')).toHaveCount(0)
+    })
+
+    test('redaction marker is not a probe credential and falls back to the tokenless or stored-token rules', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
       const savedBaseUrl = 'https://api.exemplo.com/v1'
-      const bot = customBot(savedBaseUrl)
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, savedBaseUrl)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot(savedBaseUrl), caps)
+      await mockValidate(page, discovery, savedBaseUrl)
+      await openBotDetail(page)
 
       await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
       await detailTokenInput(page).fill('__redacted__')
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect(tokenRejected(page)).toBeVisible()
-      await expect.poll(() => discovery).toHaveLength(1)
-      // Treated like the backend PUT: keep the stored token, so no literal
-      // marker is sent and the stored token cannot validate the new host (400).
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      // Treated like the backend PUT: the marker is not a credential; on a new
+      // destination the empty token means tokenless, never a literal marker.
       expect(discovery[0]).toEqual({
-        provider: 'custom',
         base_url: 'https://novo.exemplo.com/v2',
         bot_id: 'bot-1',
         api_style: 'chat_completions',
+        tokenless: true,
       })
-      await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toHaveLength(0)
+      expect(discovery[0]).not.toHaveProperty('api_key')
 
-      // Back on the stored destination the marker validates the stored token
-      // and the save echoes the revision instead of sending the marker.
+      // Back on the stored destination the marker still means "keep stored
+      // token": View models uses bot_id and Save echoes the revision.
       await detailUrlInput(page).fill(savedBaseUrl)
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toHaveLength(2)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
       expect(discovery[1]).toEqual({
-        provider: 'custom',
         base_url: savedBaseUrl,
         bot_id: 'bot-1',
         api_style: 'chat_completions',
@@ -629,13 +1045,95 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
+    test('removing the bot token switches the custom endpoint to tokenless', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await expect(page.getByRole('switch')).toHaveCount(0)
+      await expect(page.getByText('Endpoint without authentication')).toHaveCount(0)
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await expect(saveChangesButton(page)).toBeDisabled()
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+        tokenless: true,
+      })
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        tokenless: true,
+      }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('whitespace or the redaction marker after removing the bot token keeps tokenless and a typed token cancels it', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      const tokenlessProbe = {
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+        tokenless: true,
+      }
+
+      // Whitespace is not an effective credential: the pending clear stands.
+      await detailTokenInput(page).fill('   ')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual(tokenlessProbe)
+      expect(discovery[0]).not.toHaveProperty('api_key')
+
+      // The custom redaction marker is not a credential either.
+      await detailTokenInput(page).fill('__redacted__')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual(tokenlessProbe)
+      expect(discovery[1]).not.toHaveProperty('api_key')
+
+      // A real typed token cancels the pending clear and wins.
+      await detailTokenInput(page).fill('nk-token-x')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(3)
+      expect(discovery[2]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_key: 'nk-token-x',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      expect(discovery[2]).not.toHaveProperty('tokenless')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        custom_api_key: 'nk-token-x',
+      }])
+      expect(caps.botPuts[0]).not.toHaveProperty('tokenless')
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
     test('save carries the probed endpoint snapshots and a concurrent change returns 409', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const initial = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, initial, caps, autoModels)
-      await mockProviders(page, discovery, initial.config.custom_base_url)
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
       let concurrentChanged = false
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() !== 'PUT') {
@@ -655,21 +1153,19 @@ test.describe('Bots — custom provider', () => {
         }
         await fulfillJson(route, { success: true, data: initial })
       })
-      await openBotDetail(page, initial, discovery, autoModels)
+      await openBotDetail(page)
 
       await page.getByText('Responses', { exact: true }).click()
       await detailTokenInput(page).fill('nk-token-9')
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1',
-          api_key: 'nk-token-9',
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_key: 'nk-token-9',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
       await expect(saveChangesButton(page)).toBeEnabled()
 
       concurrentChanged = true
@@ -687,14 +1183,13 @@ test.describe('Bots — custom provider', () => {
     test('a refetch between validation and Save keeps the probed snapshot baseline', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const initial = customBot('https://api.exemplo.com/v1')
       const concurrent = customBot('https://outro.exemplo.com/v1')
       concurrent.config.custom_api_key_revision = 1
       let refetched = false
       let reads = 0
-      await mockBotDetail(page, initial, caps, autoModels)
-      await mockProviders(page, discovery, initial.config.custom_base_url)
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() === 'GET') {
           reads += 1
@@ -718,12 +1213,12 @@ test.describe('Bots — custom provider', () => {
         await fulfillJson(route, { success: true, data: initial })
       })
       await page.clock.install()
-      await openBotDetail(page, initial, discovery, autoModels)
+      await openBotDetail(page)
 
       await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
       await detailTokenInput(page).fill('nk-token-9')
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toHaveLength(1)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
       await expect(saveChangesButton(page)).toBeEnabled()
 
       // Another session's URL arrives through a focus refetch while the
@@ -751,7 +1246,6 @@ test.describe('Bots — custom provider', () => {
     test('a refetch switching the stored style after a preserve-token probe still 409s with the unchanged revision', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const initial = customBot('https://api.exemplo.com/v1', 'chat_completions')
       initial.config.custom_api_key_revision = 1
       const concurrent = customBot('https://api.exemplo.com/v1', 'responses')
@@ -759,8 +1253,8 @@ test.describe('Bots — custom provider', () => {
       concurrent.config.custom_api_key_revision = 1
       let refetched = false
       let reads = 0
-      await mockBotDetail(page, initial, caps, autoModels)
-      await mockProviders(page, discovery, initial.config.custom_base_url)
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() === 'GET') {
           reads += 1
@@ -790,17 +1284,20 @@ test.describe('Bots — custom provider', () => {
         await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
       })
       await page.clock.install()
-      await openBotDetail(page, initial, discovery, autoModels)
+      await openBotDetail(page)
 
       // Explicit Chat Completions draft restored to the saved style, probed
       // with the stored credential (preserve-token path, no endpoint edit).
       await page.getByText('Responses', { exact: true }).click()
       await page.getByText('Chat Completions', { exact: true }).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'chat_completions' },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
       await expect(saveChangesButton(page)).toBeEnabled()
 
       // Another session switches the bot to Responses without touching the
@@ -825,123 +1322,151 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
-    test('a refetch preserves the typed custom token only for an equivalent destination', async ({ page }) => {
+    test('a refetch changing the stored custom URL clears a typed token before View models', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      const newUrl = 'https://novo.exemplo.com/v1'
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, newUrl)
-      await page.clock.install()
-      await openBotDetail(page, bot, discovery, autoModels)
-      await detailTokenInput(page).fill('nk-token-9')
-
-      // Change only the row returned by the mock, leaving the URL input untouched.
-      const refetchUrl = async (url: string) => {
-        bot.config.custom_base_url = url
-        await page.clock.fastForward('01:30')
-        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
-        await expect(detailUrlInput(page)).toHaveValue(url)
-      }
-      await refetchUrl('https://api.exemplo.com/v1/')
-      await expect(detailTokenInput(page)).toHaveValue('nk-token-9')
-      await refetchUrl(newUrl)
-      await expect(detailTokenInput(page)).toHaveValue('')
-
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: newUrl, bot_id: 'bot-1', api_style: 'chat_completions' },
-      ])
-      await expect(tokenAccepted(page)).toBeVisible()
-      await saveChangesButton(page).click()
-      await expect.poll(() => caps.botPuts).toEqual([{
-        original_custom_base_url: newUrl,
-        original_custom_api_style: '',
-        custom_api_key_revision: 0,
-      }])
-      expect(caps.configPuts).toHaveLength(0)
-      expect(autoModels).toHaveLength(0)
-    })
-
-    test('a refetch switching the provider discards the token typed for custom', async ({ page }) => {
-      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const discovery: Body[] = []
-      const autoModels: Body[] = []
       const initial = customBot('https://api.exemplo.com/v1')
-      const concurrent: Bot = { ...openaiBot }
+      const concurrent = customBot('https://outro.exemplo.com/v1')
+      concurrent.config.custom_api_key_revision = 1
       let refetched = false
       let reads = 0
-      await mockBotDetail(page, initial, caps, autoModels)
-      await mockProviders(page, discovery, initial.config.custom_base_url)
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() === 'GET') {
           reads += 1
           await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
           return
         }
-        if (route.request().method() !== 'PUT') {
-          await route.fallback()
-          return
-        }
-        caps.botPuts.push(JSON.parse(route.request().postData() ?? '{}') as Body)
-        await fulfillJson(route, { success: true, data: concurrent })
+        await route.fallback()
       })
       await page.clock.install()
-      await openBotDetail(page, initial, discovery, autoModels)
+      await openBotDetail(page)
 
       await detailTokenInput(page).fill('nk-token-9')
-      await expect(saveChangesButton(page)).toBeDisabled()
-
-      // Another session converts the bot to OpenAI; a focus refetch brings
-      // that row in. The token typed while the page showed custom must not
-      // become an OpenAI credential on [Validar] or Save.
       refetched = true
       await page.clock.fastForward('01:30')
       await page.evaluate(() => {
         window.dispatchEvent(new Event('visibilitychange'))
       })
       await expect.poll(() => reads, { timeout: 5000 }).toBeGreaterThan(1)
-      await expect.poll(() => discovery).toEqual([{ provider: 'openai', bot_id: 'bot-1' }])
-      discovery.length = 0
+
+      // The persisted destination moved while the user did not edit the URL:
+      // the typed token is dropped instead of traveling to the new endpoint.
+      await expect(detailUrlInput(page)).toHaveValue('https://outro.exemplo.com/v1')
       await expect(detailTokenInput(page)).toHaveValue('')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://outro.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+    })
+
+    test('an immediate View models click on refetch drops the old token and discovery', async ({ page }) => {
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), { botPuts: [], configPuts: [] })
+      await mockValidate(page, discovery)
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-token-9')
+      await viewModelsButton(page).click()
       await expect(saveChangesButton(page)).toBeEnabled()
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }), 'modelo-2')
 
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([{ provider: 'openai', bot_id: 'bot-1' }])
+      const nextUrl = 'https://outro.exemplo.com/v1'
+      await page.route('**/api/v1/bots/bot-1', (route) =>
+        fulfillJson(route, { success: true, data: customBot(nextUrl) }),
+      )
+      await page.clock.fastForward('01:30')
+      // Click at the first DOM update, without waiting for React's passive cleanup.
+      await detailUrlInput(page).evaluate((input, { button, nextUrl }) => {
+        const observer = new MutationObserver(() => {
+          if ((input as HTMLInputElement).value !== nextUrl) return
+          observer.disconnect()
+          if (button instanceof HTMLButtonElement) button.click()
+        })
+        observer.observe(input, { attributes: true })
+        window.dispatchEvent(new Event('visibilitychange'))
+      }, { button: await viewModelsButton(page).elementHandle(), nextUrl })
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ base_url: nextUrl, bot_id: 'bot-1', api_style: 'chat_completions' })
+      // Both lists contain modelo-2; only clearing the old discovery resets the pick.
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
+    })
 
+    test('a provider refetch cancels the pending removal of the previous bot token', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const bot = { ...openaiBotWithToken }
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, [])
+      await page.clock.install()
+      await openBotDetail(page)
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+
+      bot.provider = 'anthropic'
+      bot.model = 'claude-3'
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await expect(page.getByRole('combobox').filter({ hasText: 'Anthropic' })).toBeVisible()
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'claude-3' }))
       await saveChangesButton(page).click()
-      await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toHaveLength(0)
-      expect(caps.configPuts).toHaveLength(0)
+      await expect.poll(() => caps.botPuts).toEqual([{ model: 'modelo-1' }])
+    })
+
+    test('a custom to openai refetch never sends or saves the previous token', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, discovery)
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-custom-key')
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }), 'modelo-2')
+
+      Object.assign(bot, openaiBot)
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await expect(page.getByRole('combobox').filter({ hasText: 'OpenAI' })).toBeVisible()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ bot_id: 'bot-1' })
+      await selectModel(page, page.getByRole('button', { name: 'gpt-4' }))
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ model: 'modelo-1' }])
     })
 
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1', 'responses')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1', 'responses'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await page.getByRole('combobox').filter({ hasText: 'Custom' }).click()
       await page.getByRole('option', { name: 'OpenAI', exact: true }).click()
-      // The switch to OpenAI auto-loads its models; returning to custom must
-      // not fire any automatic request (discovery-only open already happened).
-      await expect.poll(() => discovery).toEqual([{ provider: 'openai', bot_id: 'bot-1' }])
       await page.getByRole('combobox').filter({ hasText: 'OpenAI' }).click()
       await page.getByRole('option', { name: 'Custom', exact: true }).click()
-      expect(autoModels).toHaveLength(0)
 
+      // No automatic request on provider switches: only [View models] lists.
+      await settle(page)
+      expect(discovery).toEqual([])
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(saveChangesButton(page)).toBeDisabled()
 
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'openai', bot_id: 'bot-1' },
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -956,11 +1481,9 @@ test.describe('Bots — custom provider', () => {
     test('reconverts an existing custom bot restoring the saved style after a divergent draft', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1', 'responses')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1', 'responses'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       // Unsaved draft style diverges from the saved Responses style.
       await page.getByText('Chat Completions', { exact: true }).click()
@@ -968,49 +1491,42 @@ test.describe('Bots — custom provider', () => {
 
       await page.getByRole('combobox').filter({ hasText: 'Custom' }).click()
       await page.getByRole('option', { name: 'OpenAI', exact: true }).click()
-      await expect.poll(() => discovery).toEqual([{ provider: 'openai', bot_id: 'bot-1' }])
       await page.getByRole('combobox').filter({ hasText: 'OpenAI' }).click()
       await page.getByRole('option', { name: 'Custom', exact: true }).click()
-      expect(autoModels).toHaveLength(0)
 
       // Returning to custom restores the saved style, not the abandoned draft.
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'false')
       await expect(saveChangesButton(page)).toBeDisabled()
 
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'openai', bot_id: 'bot-1' },
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
       await expect(saveChangesButton(page)).toBeEnabled()
     })
 
     test('unchanged destination keeps the stored token', async ({ page }) => {
-      // Stored form carries a trailing slash; the edit appends another one.
-      // Both normalize to the saved destination, so discovery must reuse the
-      // stored credential (bot_id) and save must not resend URL or token — the
-      // backend keeps them.
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1/')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1/'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await detailUrlInput(page).fill('https://api.exemplo.com/v1//')
-      await validateButton(page).click()
-      await selectDiscoveredModel(page)
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1//', bot_id: 'bot-1', api_style: 'chat_completions' },
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }))
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1//', bot_id: 'bot-1', api_style: 'chat_completions' },
       ])
 
       await saveChangesButton(page).click()
-      // Save completes (button re-disabled); the bot PUT carries no URL/token.
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toEqual([{
-        model: 'modelo-2',
+      await expect.poll(() => caps.botPuts).toEqual([{
         original_custom_base_url: 'https://api.exemplo.com/v1/',
         original_custom_api_style: '',
         custom_api_key_revision: 0,
@@ -1018,42 +1534,25 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
-    test('changed destination requires re-auth and sends the normalized URL', async ({ page }) => {
+    test('changed destination with a typed token sends api_key and the normalized URL', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
-      // New destination with no typed credential: the backend refuses to use
-      // the stored token there and nothing is listed.
-      await validateButton(page).click()
-      await expect(tokenRejected(page)).toBeVisible()
-      await expectNoDiscoveredModels(page)
-
       await detailTokenInput(page).fill('nk-token-2')
-      await validateButton(page).click()
-      await selectDiscoveredModel(page)
-      // With a typed token the request no longer leans on the stored one.
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://novo.exemplo.com/v2', bot_id: 'bot-1', api_style: 'chat_completions' },
-        {
-          provider: 'custom',
-          base_url: 'https://novo.exemplo.com/v2',
-          bot_id: 'bot-1',
-          api_style: 'chat_completions',
-          api_key: 'nk-token-2',
-        },
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }))
+      expect(discovery).toEqual([
+        { base_url: 'https://novo.exemplo.com/v2', api_key: 'nk-token-2', bot_id: 'bot-1', api_style: 'chat_completions' },
       ])
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect(caps.botPuts).toEqual([
+      await expect.poll(() => caps.botPuts).toEqual([
         {
-          model: 'modelo-2',
           custom_base_url: 'https://novo.exemplo.com/v2',
           original_custom_base_url: 'https://api.exemplo.com/v1',
           original_custom_api_style: '',
@@ -1062,59 +1561,54 @@ test.describe('Bots — custom provider', () => {
       ])
     })
 
-    test('invalid URLs are rejected and list no models', async ({ page }) => {
+    test('changed destination with an empty token runs tokenless on View models and save', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
-      const rejected = [
-        'https://api.exemplo.com/v1?trace=1',
-        'https://api.exemplo.com/v1/../v2',
-        'https://api.exemplo.com/%2E%2E/v1',
-        'ftp://api.exemplo.com/v1',
-      ]
-      for (const [i, bad] of rejected.entries()) {
-        await detailUrlInput(page).fill(bad)
-        await validateButton(page).click()
-        // Capture first (no race with a still-visible earlier toast), then toast.
-        await expect.poll(() => discovery).toHaveLength(i + 1)
-        await expect(tokenRejected(page)).toBeVisible()
-        await expectNoDiscoveredModels(page)
-      }
-      expect(discovery).toEqual(
-        rejected.map((base_url) => ({
-          provider: 'custom',
-          base_url,
-          bot_id: 'bot-1',
-          api_style: 'chat_completions',
-        })),
-      )
+      await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://novo.exemplo.com/v2',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+        tokenless: true,
+      })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      await saveChangesButton(page).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: 'https://novo.exemplo.com/v2',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        tokenless: true,
+      }])
+      expect(caps.botPuts[0]).not.toHaveProperty('custom_api_key')
+      expect(caps.configPuts).toHaveLength(0)
     })
 
-    test('invalid URLs block saving instead of being dropped', async ({ page }) => {
+    test('rejects URLs the backend refuses', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
-      // Positive control: the pending change alone enables saving.
-      await page.locator('input[type="number"]').first().fill('2048')
-      await expect(saveChangesButton(page)).toBeEnabled()
-
-      for (const bad of ['ftp://api.exemplo.com/v1', 'https://api.exemplo.com/v1?trace=1', '']) {
-        await detailUrlInput(page).fill(bad)
-        await expect(saveChangesButton(page)).toBeDisabled()
-      }
-
-      await detailUrlInput(page).fill('https://api.exemplo.com/v1')
-      await expect(saveChangesButton(page)).toBeEnabled()
+      await detailUrlInput(page).fill('https://api.exemplo.com/v1?trace=1')
+      await viewModelsButton(page).click()
+      await expect(page.getByText('Could not list models').first()).toBeVisible()
+      await expect(page.getByText('invalid base_url').first()).toBeVisible()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1?trace=1', bot_id: 'bot-1', api_style: 'chat_completions', tokenless: true },
+      ])
+      await expect(saveChangesButton(page)).toBeDisabled()
       expect(caps.botPuts).toHaveLength(0)
       expect(caps.configPuts).toHaveLength(0)
     })
@@ -1122,42 +1616,38 @@ test.describe('Bots — custom provider', () => {
     test('converts an openai bot to custom', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      await mockBotDetail(page, openaiBot, caps, autoModels)
-      await mockProviders(page, discovery)
-      await openBotDetail(page, openaiBot, discovery, autoModels)
+      await mockBotDetail(page, openaiBot, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await page.getByRole('combobox').filter({ hasText: 'OpenAI' }).click()
       await page.getByRole('option', { name: 'Custom', exact: true }).click()
-      // Converting to custom fires no automatic request: the user must click
-      // [Validar] explicitly for the displayed style.
-      expect(autoModels).toHaveLength(0)
-      expect(discovery).toHaveLength(0)
-      await expect(detailUrlInput(page)).toBeVisible()
+      // No automatic request on conversion; a bot without a saved custom
+      // style starts on the parent default (Chat Completions) and is not a
+      // legacy custom bot, so the normal help line is shown.
       await expect(page.getByRole('radiogroup', { name: 'API style' })).toBeVisible()
       await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
-      await expect(saveChangesButton(page)).toBeDisabled()
+      await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'false')
+      await expect(page.getByText('Calls POST /chat/completions')).toBeVisible()
+      await expect(page.getByText(/Bot saved without an API style/)).toHaveCount(0)
+      await settle(page)
+      expect(discovery).toEqual([])
 
       await detailUrlInput(page).fill('https://api.exemplo.com/v1/')
       await detailTokenInput(page).fill('nk-token-3')
-      await validateButton(page).click()
-      await selectDiscoveredModel(page)
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1/',
-          api_key: 'nk-token-3',
-          bot_id: 'bot-1',
-          api_style: 'chat_completions',
-        },
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'Select a model' }))
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1/', api_key: 'nk-token-3', bot_id: 'bot-1', api_style: 'chat_completions' },
       ])
-
+      await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect(caps.botPuts).toEqual([
+      await expect.poll(() => caps.botPuts).toEqual([
         {
           provider: 'custom',
-          model: 'modelo-2',
+          model: 'modelo-1',
           custom_base_url: 'https://api.exemplo.com/v1',
           custom_api_style: 'chat_completions',
           original_custom_base_url: '',
@@ -1170,36 +1660,32 @@ test.describe('Bots — custom provider', () => {
     test('converts an openai bot with dormant responses style requiring explicit validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      await mockBotDetail(page, openaiBotWithDormantResponses, caps, autoModels)
-      await mockProviders(page, discovery)
-      await openBotDetail(page, openaiBotWithDormantResponses, discovery, autoModels)
+      await mockBotDetail(page, openaiBotWithDormantResponses, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       await page.getByRole('combobox').filter({ hasText: 'OpenAI' }).click()
       await page.getByRole('option', { name: 'Custom', exact: true }).click()
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(saveChangesButton(page)).toBeDisabled()
+      await settle(page)
+      expect(discovery).toEqual([])
 
       await detailUrlInput(page).fill('https://api.exemplo.com/v1')
       await detailTokenInput(page).fill('nk-token-6')
-      await validateButton(page).click()
-      await selectDiscoveredModel(page)
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1',
-          api_key: 'nk-token-6',
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'Select a model' }))
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://api.exemplo.com/v1', api_key: 'nk-token-6', bot_id: 'bot-1', api_style: 'responses' },
       ])
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect(caps.botPuts).toEqual([
+      await expect.poll(() => caps.botPuts).toEqual([
         {
           provider: 'custom',
-          model: 'modelo-2',
+          model: 'modelo-1',
           custom_base_url: 'https://api.exemplo.com/v1',
           custom_api_style: 'responses',
           original_custom_base_url: '',
@@ -1209,28 +1695,21 @@ test.describe('Bots — custom provider', () => {
       ])
     })
 
-    test('empty model list still unlocks save after a successful validation', async ({ page }) => {
+    test('empty model list still unlocks save after a successful View models', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      // Registry first; the empty-list route below shadows the default
-      // validate handler (last registered route wins).
-      await mockProviders(page, discovery, bot.config.custom_base_url)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
       await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
-        const body = JSON.parse(route.request().postData() ?? '{}') as Body
-        discovery.push({ provider: 'custom', ...body })
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
         await fulfillJson(route, { success: true, data: { provider: 'custom', models: [] } })
       })
-      await openBotDetail(page, bot, discovery, autoModels)
+      await openBotDetail(page)
 
       await page.getByText('Responses', { exact: true }).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' })
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -1243,47 +1722,64 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
+    test('empty list validation keeps bot_id with tokenless', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, { success: true, data: { provider: 'custom', models: [] } })
+      })
+      await openBotDetail(page)
+
+      await page.getByText('Responses', { exact: true }).click()
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        tokenless: true,
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
+      await expect(saveChangesButton(page)).toBeEnabled()
+    })
+
     test('editing URL before the first successful validation blocks save after 400 and editing inputs re-blocks save', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const savedBaseUrl = 'https://api.exemplo.com/v1'
-      const bot = customBot(savedBaseUrl)
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, savedBaseUrl)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot(savedBaseUrl), caps)
+      await mockValidate(page, discovery, savedBaseUrl)
+      await openBotDetail(page)
 
-      // Change only the URL: neither the saved legacy style nor the provider
-      // changes, and no successful validation precedes this edit.
-      await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
-      expect(discovery).toHaveLength(0)
-      await detailUrlInput(page).fill('https://api.exemplo.com/v2')
+      // Invalid URL: destination changed + empty token sends tokenless, but the
+      // backend rejects base_url before any credential check.
+      await detailUrlInput(page).fill('https://api.exemplo.com/v1?trace=1')
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Test Bot' })).toBeEnabled()
-      const rejection = page.waitForResponse((response) =>
-        response.url().endsWith('/ai/providers/custom/validate') && response.status() === 400,
-      )
-      await validateButton(page).click()
-      await rejection
-      expect(discovery).toHaveLength(1)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
       expect(discovery[0]).toEqual({
-        provider: 'custom',
-        base_url: 'https://api.exemplo.com/v2',
+        base_url: 'https://api.exemplo.com/v1?trace=1',
         bot_id: 'bot-1',
         api_style: 'chat_completions',
+        tokenless: true,
       })
-      await expect(tokenRejected(page)).toBeVisible()
+      await expect(page.getByText('Could not list models').first()).toBeVisible()
+      await expect(page.getByText('invalid base_url').first()).toBeVisible()
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Test Bot' })).toBeEnabled()
       expect(caps.botPuts).toHaveLength(0)
       expect(caps.configPuts).toHaveLength(0)
 
+      await detailUrlInput(page).fill('https://api.exemplo.com/v2')
       await detailTokenInput(page).fill('nk-token-7')
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toHaveLength(2)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
       expect(discovery[1]).toEqual({
-        provider: 'custom',
         base_url: 'https://api.exemplo.com/v2',
         api_key: 'nk-token-7',
         bot_id: 'bot-1',
@@ -1294,8 +1790,8 @@ test.describe('Bots — custom provider', () => {
       // Editing the token also invalidates the successful validation.
       await detailTokenInput(page).fill('nk-token-8')
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toHaveLength(3)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(3)
       expect(discovery[2]).toEqual({ ...discovery[1], api_key: 'nk-token-8' })
       await expect(saveChangesButton(page)).toBeEnabled()
 
@@ -1306,11 +1802,9 @@ test.describe('Bots — custom provider', () => {
     test('editing token after a successful validation re-blocks save without a style change', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1', 'responses')
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await openBotDetail(page, bot, discovery, autoModels)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1', 'responses'), caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
       // Save starts disabled (no changes); an unrelated config edit (max
       // tokens) enables it without touching style or provider.
@@ -1321,11 +1815,14 @@ test.describe('Bots — custom provider', () => {
 
       // Validate the existing custom bot without changing style or provider,
       // and wait for the first probe to succeed before editing the token.
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
-      ])
-      await expect(tokenAccepted(page)).toBeVisible()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
+      await expect(page.getByText('Token accepted by the provider')).toHaveCount(0)
       await expect(saveChangesButton(page)).toBeEnabled()
 
       // Editing the token invalidates that probe even though the saved-model
@@ -1333,29 +1830,25 @@ test.describe('Bots — custom provider', () => {
       await detailTokenInput(page).fill('nk-token-9')
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Test Bot' })).toBeEnabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        { provider: 'custom', base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1', api_style: 'responses' },
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1',
-          api_key: 'nk-token-9',
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
-      ])
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_key: 'nk-token-9',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
       await expect(saveChangesButton(page)).toBeEnabled()
     })
 
     test('stale credential revision surfaces 409 and requires a new probe after reload', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const baseUrl = 'https://api.exemplo.com/v1'
       const bot = customBot(baseUrl, 'chat_completions')
       bot.config.custom_api_key_revision = 3
-      await mockBotDetail(page, bot, caps, autoModels)
-      await mockProviders(page, discovery, baseUrl)
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, discovery)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() !== 'PUT') {
           await route.fallback()
@@ -1373,15 +1866,15 @@ test.describe('Bots — custom provider', () => {
         if (body.custom_api_style === 'responses') bot.config.custom_api_style = 'responses'
         await fulfillJson(route, { success: true, data: bot })
       })
-      await openBotDetail(page, bot, discovery, autoModels)
+      await openBotDetail(page)
 
-      const probe = { provider: 'custom', base_url: baseUrl, bot_id: 'bot-1', api_style: 'responses' }
+      const probe = { base_url: baseUrl, bot_id: 'bot-1', api_style: 'responses' }
       const switchAndValidate = async (count: number) => {
         await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
         await page.getByText('Responses', { exact: true }).click()
         await expect(saveChangesButton(page)).toBeDisabled()
         expect(discovery).toHaveLength(count - 1)
-        await validateButton(page).click()
+        await viewModelsButton(page).click()
         await expect.poll(() => discovery).toEqual(Array(count).fill(probe))
         await expect(saveChangesButton(page)).toBeEnabled()
       }
@@ -1411,75 +1904,34 @@ test.describe('Bots — custom provider', () => {
     test('empty list validation keeps bot_id with typed token', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      // Registry first; the empty-list route below shadows the default
-      // validate handler (last registered route wins).
-      await mockProviders(page, discovery, bot.config.custom_base_url)
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
       await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
-        const body = JSON.parse(route.request().postData() ?? '{}') as Body
-        discovery.push({ provider: 'custom', ...body })
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
         await fulfillJson(route, { success: true, data: { provider: 'custom', models: [] } })
       })
-      await openBotDetail(page, bot, discovery, autoModels)
+      await openBotDetail(page)
 
       await page.getByText('Responses', { exact: true }).click()
       await detailTokenInput(page).fill('nk-token-7')
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1',
-          api_key: 'nk-token-7',
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
-      ])
-      await expect(saveChangesButton(page)).toBeEnabled()
-    })
-
-    test('empty list validation keeps bot_id with tokenless', async ({ page }) => {
-      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const discovery: Body[] = []
-      const autoModels: Body[] = []
-      const bot = customBot('https://api.exemplo.com/v1')
-      await mockBotDetail(page, bot, caps, autoModels)
-      // Registry first; the empty-list route below shadows the default
-      // validate handler (last registered route wins).
-      await mockProviders(page, discovery, bot.config.custom_base_url)
-      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
-        const body = JSON.parse(route.request().postData() ?? '{}') as Body
-        discovery.push({ provider: 'custom', ...body })
-        await fulfillJson(route, { success: true, data: { provider: 'custom', models: [] } })
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_key: 'nk-token-7',
+        bot_id: 'bot-1',
+        api_style: 'responses',
       })
-      await openBotDetail(page, bot, discovery, autoModels)
-
-      await page.getByText('Responses', { exact: true }).click()
-      await page.getByRole('switch').click()
-      await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://api.exemplo.com/v1',
-          tokenless: true,
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
-      ])
       await expect(saveChangesButton(page)).toBeEnabled()
     })
 
     test('partial save sends style with URL/token in the first PUT and retry does not resend them', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
-      const autoModels: Body[] = []
       const initial = customBot('https://api.exemplo.com/v1')
       let saved: Bot = initial
       let configRequests = 0
-      await mockBotDetail(page, initial, caps, autoModels)
+      await mockBotDetail(page, initial, caps)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() === 'PUT') {
           const body = JSON.parse(route.request().postData() ?? '{}') as Body
@@ -1492,7 +1944,6 @@ test.describe('Bots — custom provider', () => {
               ...saved.config,
               custom_base_url:
                 typeof body.custom_base_url === 'string' ? body.custom_base_url : saved.config.custom_base_url,
-              // The API never echoes the token: the saved copy carries the redacted form.
               custom_api_key:
                 typeof body.custom_api_key === 'string' ? '__redacted__' : saved.config.custom_api_key,
               custom_api_key_revision:
@@ -1518,23 +1969,17 @@ test.describe('Bots — custom provider', () => {
         }
         await fulfillJson(route, { success: true, data: {} })
       })
-      await mockProviders(page, discovery, initial.config.custom_base_url)
-      await openBotDetail(page, initial, discovery, autoModels)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
 
-      // Bot/credential change (first PUT) plus a pending general config change.
       await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
       await detailTokenInput(page).fill('nk-token-4')
       await page.getByText('Responses', { exact: true }).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await validateButton(page).click()
-      await expect.poll(() => discovery).toEqual([
-        {
-          provider: 'custom',
-          base_url: 'https://novo.exemplo.com/v2',
-          api_key: 'nk-token-4',
-          bot_id: 'bot-1',
-          api_style: 'responses',
-        },
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([
+        { base_url: 'https://novo.exemplo.com/v2', api_key: 'nk-token-4', bot_id: 'bot-1', api_style: 'responses' },
       ])
       await page.locator('input[type="number"]').first().fill('2048')
 
@@ -1543,7 +1988,7 @@ test.describe('Bots — custom provider', () => {
         page.getByText('Model settings saved. Retry saving the remaining settings.').first(),
       ).toBeVisible()
       await expect(saveChangesButton(page)).toBeEnabled()
-      await expect.poll(() => caps.botPuts).toEqual([
+      expect(caps.botPuts).toEqual([
         {
           custom_base_url: 'https://novo.exemplo.com/v2',
           custom_api_style: 'responses',
@@ -1552,11 +1997,8 @@ test.describe('Bots — custom provider', () => {
           custom_api_key: 'nk-token-4',
         },
       ])
-      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 2048 }])
+      expect(caps.configPuts).toEqual([{ max_tokens: 2048 }])
 
-      // Retry: only the pending config is sent; the already-applied model
-      // settings (including the credential) must not be resent. The retry is
-      // rebased on the first PUT: it echoes the new credential revision only.
       await saveChangesButton(page).click()
       await expect.poll(() => caps.configPuts.length).toBe(2)
       await expect(saveChangesButton(page)).toBeDisabled()
@@ -1569,12 +2011,193 @@ test.describe('Bots — custom provider', () => {
         expect(payload).not.toHaveProperty('custom_api_style')
       }
     })
+
+    const maxTokensCases: { name: string; maxTokens?: number; expected: string }[] = [
+      { name: 'zero', maxTokens: 0, expected: '64000' },
+      { name: 'absent', expected: '64000' },
+      { name: 'positive', maxTokens: 512, expected: '512' },
+    ]
+    for (const tc of maxTokensCases) {
+      test(`displays ${tc.expected} for ${tc.name} max_tokens`, async ({ page }) => {
+        const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+        const bot = customBot('https://api.exemplo.com/v1')
+        if (tc.maxTokens === undefined) {
+          delete (bot.config as Partial<Bot['config']>).max_tokens
+        } else {
+          bot.config.max_tokens = tc.maxTokens
+        }
+        await mockBotDetail(page, bot, caps)
+        await openBotDetail(page)
+
+        await expect(page.locator('input[type="number"]').first()).toHaveValue(tc.expected)
+      })
+    }
+
+    test('clearing and typing a new max_tokens keeps editing and saves the override', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await openBotDetail(page)
+
+      const maxTokens = page.locator('input[type="number"]').first()
+      await expect(maxTokens).toHaveValue('1024')
+      await maxTokens.fill('')
+      await expect(maxTokens).toHaveValue('')
+      await maxTokens.pressSequentially('512')
+      await expect(maxTokens).toHaveValue('512')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 512 }])
+    })
+
+    test('a refetch preserves the typed custom token only for an equivalent destination', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      const newUrl = 'https://novo.exemplo.com/v1'
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, discovery)
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-token-9')
+
+      // Change only the row returned by the mock, leaving the URL input untouched.
+      const refetchUrl = async (url: string) => {
+        bot.config.custom_base_url = url
+        await page.clock.fastForward('01:30')
+        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+        await expect(detailUrlInput(page)).toHaveValue(url)
+      }
+      await refetchUrl('https://api.exemplo.com/v1/')
+      await expect(detailTokenInput(page)).toHaveValue('nk-token-9')
+      await refetchUrl(newUrl)
+      await expect(detailTokenInput(page)).toHaveValue('')
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery).toEqual([
+        { base_url: newUrl, bot_id: 'bot-1', api_style: 'chat_completions' },
+      ])
+      await expect(page.getByText('Token accepted by the provider')).toHaveCount(0)
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: newUrl,
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('a refetch switching the provider discards the token typed for custom', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1')
+      const concurrent: Bot = { ...openaiBot }
+      let refetched = false
+      let reads = 0
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() === 'GET') {
+          reads += 1
+          await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
+          return
+        }
+        if (route.request().method() !== 'PUT') {
+          await route.fallback()
+          return
+        }
+        caps.botPuts.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, { success: true, data: concurrent })
+      })
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-token-9')
+      await expect(saveChangesButton(page)).toBeDisabled()
+
+      // Another session converts the bot to OpenAI; a focus refetch brings
+      // that row in. The token typed while the page showed custom must not
+      // become an OpenAI credential on [View models] or Save.
+      refetched = true
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await expect.poll(() => reads, { timeout: 5000 }).toBeGreaterThan(1)
+      await expect(page.getByRole('combobox').filter({ hasText: 'OpenAI' })).toBeVisible()
+      await settle(page)
+      expect(discovery).toEqual([])
+      await expect(detailTokenInput(page)).toHaveValue('')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ bot_id: 'bot-1' })
+
+      await saveChangesButton(page).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      expect(caps.botPuts).toHaveLength(0)
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('invalid URLs are rejected with an error toast and list no models', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      const rejected = [
+        'https://api.exemplo.com/v1?trace=1',
+        'https://api.exemplo.com/v1/../v2',
+        'https://api.exemplo.com/%2E%2E/v1',
+        'ftp://api.exemplo.com/v1',
+      ]
+      for (const [i, bad] of rejected.entries()) {
+        await detailUrlInput(page).fill(bad)
+        await viewModelsButton(page).click()
+        await expect.poll(() => discovery).toHaveLength(i + 1)
+        await expect(page.getByText('Could not list models').first()).toBeVisible()
+        await expect(page.getByText('invalid base_url').first()).toBeVisible()
+        await expect(page.getByText('Token not accepted by the provider')).toHaveCount(0)
+        await page.getByRole('button', { name: 'modelo-1' }).click()
+        await expect(page.getByRole('option', { name: 'modelo-1', exact: true })).toBeVisible()
+        await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toHaveCount(0)
+        await page.keyboard.press('Escape')
+      }
+      expect(discovery).toEqual(
+        rejected.map((base_url) => ({
+          base_url,
+          bot_id: 'bot-1',
+          api_style: 'chat_completions',
+          tokenless: true,
+        })),
+      )
+    })
+
+    test('invalid URLs block saving instead of being dropped', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, [])
+      await openBotDetail(page)
+
+      // Positive control: the pending change alone enables saving.
+      await page.locator('input[type="number"]').first().fill('2048')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      for (const bad of ['ftp://api.exemplo.com/v1', 'https://api.exemplo.com/v1?trace=1', '']) {
+        await detailUrlInput(page).fill(bad)
+        await expect(saveChangesButton(page)).toBeDisabled()
+      }
+
+      await detailUrlInput(page).fill('https://api.exemplo.com/v1')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      expect(caps.botPuts).toHaveLength(0)
+      expect(caps.configPuts).toHaveLength(0)
+    })
   })
 
   test.describe('normalization parity with egress.NormalizeBaseURL', () => {
-    // Each pair: input typed in the detail page → the exact form the Go
-    // backend produces and the frontend must send on save. [Validate] sends
-    // the typed input verbatim.
     const cases: [string, string][] = [
       ['https://api.exemplo.com/v1/', 'https://api.exemplo.com/v1'],
       ['https://api.exemplo.com/v1///', 'https://api.exemplo.com/v1'],
@@ -1590,34 +2213,28 @@ test.describe('Bots — custom provider', () => {
       test(`sends ${expected} for ${input}`, async ({ page }) => {
         const caps: DetailCaptures = { botPuts: [], configPuts: [] }
         const discovery: Body[] = []
-        const autoModels: Body[] = []
-        // Saved URL is a different destination: the edit is a real change and
-        // requires the token, so both payloads travel together.
-        const bot = customBot('https://salvo.exemplo.com/v1')
-        await mockBotDetail(page, bot, caps, autoModels)
-        await mockProviders(page, discovery, bot.config.custom_base_url)
-        await openBotDetail(page, bot, discovery, autoModels)
+        await mockBotDetail(page, customBot('https://salvo.exemplo.com/v1'), caps)
+        await mockValidate(page, discovery)
+        await openBotDetail(page)
 
         await detailUrlInput(page).fill(input)
         await detailTokenInput(page).fill('nk-token-1')
-        await validateButton(page).click()
-        await selectDiscoveredModel(page)
-        await expect.poll(() => discovery).toEqual([
-          { provider: 'custom', base_url: input, api_key: 'nk-token-1', bot_id: 'bot-1', api_style: 'chat_completions' },
+        await viewModelsButton(page).click()
+        await expect.poll(() => discovery.length).toBe(1)
+        expect(discovery).toEqual([
+          { base_url: input, api_key: 'nk-token-1', bot_id: 'bot-1', api_style: 'chat_completions' },
         ])
 
         await saveChangesButton(page).click()
         await expect(saveChangesButton(page)).toBeDisabled()
-        await expect(caps.botPuts).toEqual([
+        await expect.poll(() => caps.botPuts).toEqual([
           {
-            model: 'modelo-2',
             custom_base_url: expected,
             original_custom_base_url: 'https://salvo.exemplo.com/v1',
             original_custom_api_style: '',
             custom_api_key: 'nk-token-1',
           },
         ])
-        // The custom fields must never leak into the config payload.
         expect(caps.configPuts).toHaveLength(0)
       })
     }

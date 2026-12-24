@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState, useRef, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslations } from 'next-intl'
 import {
@@ -24,9 +24,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { ProviderTokenField } from '@/components/provider-token-field'
-import { ModelCombobox } from '@/components/model-combobox'
-import { CustomApiStyleField } from '@/components/custom-api-style-field'
+import { BotModelFields } from '@/components/bot-model-fields'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -61,6 +59,7 @@ import {
 } from '@/components/ui/select'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/hooks/use-toast'
+import { useBotModelDiscovery } from '@/hooks/use-bot-model-discovery'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
@@ -72,7 +71,6 @@ import type {
   CustomAPIStyle,
   PaginatedResponse,
   AIProviderInfo,
-  AIProviderValidateResponse,
 } from '@/types'
 import { useRouter } from 'next/navigation'
 
@@ -239,7 +237,6 @@ function CreateBotDialog({
   t: (key: string) => string
   tCommon: (key: string) => string
 }) {
-  const tSettingsAi = useTranslations('settings.aiProviders')
   const [formData, setFormData] = useState<CreateBotInput>({
     name: '',
     type: 'customer_service',
@@ -249,93 +246,67 @@ function CreateBotDialog({
 
   const queryClient = useQueryClient()
 
-  const { toast } = useToast()
   // Write-only per-bot token: never prefilled; empty means "no override"
   // (non-custom) or "endpoint without authentication" (custom).
   const [token, setToken] = useState('')
-  // Models listed by the validate endpoint for the current provider.
-  const [models, setModels] = useState<string[]>([])
-  const [modelsLoading, setModelsLoading] = useState(false)
-  const [validating, setValidating] = useState(false)
-  // Guards stale responses: any change to the inputs discovery depends on
-  // bumps the id, dropping late answers bound to a previous credential or
-  // endpoint.
-  const modelsRequestRef = useRef(0)
+  // The backend PUT treats the reserved redaction marker as "keep the stored
+  // token"; never probe, gate or save it as a literal credential.
+  const typedToken = token.trim() === '__redacted__' ? '' : token.trim()
+
+  const discovery = useBotModelDiscovery({
+    onSuccess: (list) => {
+      // Keep the selection only while it still belongs to the listed models.
+      setFormData((prev) => (list.includes(prev.model) ? prev : { ...prev, model: '' }))
+    },
+    onError: () => {
+      setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
+    },
+    onClear: () => {
+      setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
+    },
+  })
+
+  // Closing the dialog does not unmount CreateBotDialog: invalidate any
+  // in-flight View models request and clear the listed models so a late
+  // answer cannot restore them or emit a toast.
+  useEffect(() => {
+    if (!open) discovery.clearDiscovery()
+  }, [open])
 
   const selectedProvider = providers.find((provider) => provider.name === formData.provider)
 
-  // Any change to the inputs used by discovery invalidates the listed models
-  // and the selection, and drops any in-flight response.
-  const clearDiscovery = () => {
-    modelsRequestRef.current += 1
-    setModels([])
-    setModelsLoading(false)
-    setValidating(false)
-    setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
+  const handleProviderChange = (value: AIProvider) => {
+    discovery.clearDiscovery()
+    setToken('')
+    setFormData((prev) => ({
+      ...prev,
+      provider: value,
+      ...(value === 'custom' ? { custom_api_style: DEFAULT_CUSTOM_API_STYLE } : {}),
+    }))
   }
 
-  // Silent auto-load when the dialog opens or the provider changes: the
-  // effective global/env credential lists the models. Failure (or a missing
-  // required credential) leaves the combobox empty without a toast — the
-  // user retries with [Validar].
-  useEffect(() => {
-    if (!open) return
-    const requestId = ++modelsRequestRef.current
-    setModels([])
-    setModelsLoading(true)
-    api
-      .post<AIProviderValidateResponse>(`/ai/providers/${formData.provider}/validate`, {})
-      .then((data) => {
-        if (requestId !== modelsRequestRef.current) return
-        setModels(data.models ?? [])
-      })
-      .catch(() => {
-        if (requestId !== modelsRequestRef.current) return
-        setModels([])
-      })
-      .finally(() => {
-        if (requestId === modelsRequestRef.current) setModelsLoading(false)
-      })
-  }, [open, formData.provider])
+  const handleCustomApiStyleChange = (style: CustomAPIStyle) => {
+    discovery.clearDiscovery()
+    setFormData((prev) => ({ ...prev, custom_api_style: style }))
+  }
 
-  // [Validar] sends the typed token (custom trims like today) or, when the
-  // field is empty, the effective global/env credential; a custom validate
-  // also carries the endpoint URL and the selected API style.
-  const handleValidate = async () => {
-    const provider = formData.provider
-    const isCustom = provider === 'custom'
-    const typedToken = token.trim()
-    const body: { api_key?: string; base_url?: string; api_style?: CustomAPIStyle } = {}
-    if (typedToken) body.api_key = typedToken
-    if (isCustom) {
-      body.base_url = (formData.custom_base_url ?? '').trim()
-      body.api_style = formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE
-    }
-    const requestId = ++modelsRequestRef.current
-    setValidating(true)
-    setModelsLoading(true)
-    try {
-      const data = await api.post<AIProviderValidateResponse>(
-        `/ai/providers/${provider}/validate`,
-        body,
-      )
-      if (requestId !== modelsRequestRef.current) return
-      const list = data.models ?? []
-      setModels(list)
-      // Keep the selection only while it still belongs to the listed models.
-      setFormData((prev) => (list.includes(prev.model) ? prev : { ...prev, model: '' }))
-      toast({ title: t('tokenAccepted') })
-    } catch {
-      if (requestId !== modelsRequestRef.current) return
-      setModels([])
-      setFormData((prev) => (prev.model ? { ...prev, model: '' } : prev))
-      toast({ title: t('tokenRejected'), variant: 'error' })
-    } finally {
-      if (requestId === modelsRequestRef.current) {
-        setValidating(false)
-        setModelsLoading(false)
-      }
-    }
+  const handleCustomBaseUrlChange = (value: string) => {
+    discovery.clearDiscovery()
+    setFormData((prev) => ({ ...prev, custom_base_url: value }))
+  }
+
+  const handleTokenChange = (value: string) => {
+    setToken(value)
+    discovery.clearDiscovery()
+  }
+
+  const handleViewModels = () => {
+    void discovery.discoverModels({
+      provider: formData.provider,
+      token: typedToken,
+      baseUrl: formData.custom_base_url,
+      apiStyle: formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE,
+    })
   }
 
   const createMutation = useMutation({
@@ -343,10 +314,7 @@ function CreateBotDialog({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.bots.all })
       onOpenChange(false)
-      modelsRequestRef.current += 1
-      setModels([])
-      setModelsLoading(false)
-      setValidating(false)
+      discovery.clearDiscovery()
       setToken('')
       setFormData({
         name: '',
@@ -363,7 +331,6 @@ function CreateBotDialog({
   // token means the endpoint runs without authentication (create has no
   // stored token to clear, so tokenless never applies here).
   const buildCreatePayload = (): CreateBotInput => {
-    const typedToken = token.trim()
     const payload: CreateBotInput = {
       name: formData.name,
       type: formData.type,
@@ -388,11 +355,11 @@ function CreateBotDialog({
   const missingCredential =
     selectedProvider?.credential_policy === 'required' &&
     !selectedProvider?.configured &&
-    !token.trim()
+    !typedToken
   const canSubmit =
     !!formData.name &&
     !!formData.model &&
-    (models.length === 0 || models.includes(formData.model)) &&
+    (discovery.models.length === 0 || discovery.models.includes(formData.model)) &&
     !missingCredential
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -452,87 +419,22 @@ function CreateBotDialog({
               </p>
             </div>
 
-            <div className="grid gap-2">
-              <Label htmlFor="provider">{t('aiProvider')}</Label>
-              <Select
-                value={formData.provider}
-                onValueChange={(value: AIProvider) => {
-                  clearDiscovery()
-                  setToken('')
-                  setFormData((prev) => ({
-                    ...prev,
-                    provider: value,
-                    ...(value === 'custom' ? { custom_api_style: DEFAULT_CUSTOM_API_STYLE } : {}),
-                  }))
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {providers.map((provider) => (
-                    <SelectItem key={provider.name} value={provider.name}>
-                      {provider.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            {formData.provider === 'custom' && (
-              <CustomApiStyleField
-                value={formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE}
-                onChange={(style) => {
-                  clearDiscovery()
-                  setFormData((prev) => ({ ...prev, custom_api_style: style }))
-                }}
-              />
-            )}
-
-            <div className="grid gap-4">
-              {formData.provider === 'custom' && (
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-base-url">{t('customBaseUrl')}</Label>
-                  <Input
-                    id="custom-base-url"
-                    type="url"
-                    placeholder="https://api.exemplo.com/v1"
-                    value={formData.custom_base_url ?? ''}
-                    onChange={(e) => {
-                      clearDiscovery()
-                      setFormData((prev) => ({ ...prev, custom_base_url: e.target.value }))
-                    }}
-                    required
-                  />
-                </div>
-              )}
-              <ProviderTokenField
-                label={t('providerToken')}
-                optionalLabel={t('providerTokenOptional')}
-                value={token}
-                onValueChange={(value) => {
-                  setToken(value)
-                  clearDiscovery()
-                }}
-                onValidate={() => void handleValidate()}
-                validating={validating}
-                optional={selectedProvider?.credential_policy === 'optional'}
-                placeholder={tSettingsAi('tokenPlaceholderSet')}
-              />
-            </div>
-
-            <div className="grid gap-2">
-              <Label htmlFor="model">{t('model')}</Label>
-              <ModelCombobox
-                models={models}
-                value={formData.model}
-                onChange={(model) => setFormData((prev) => ({ ...prev, model }))}
-                placeholder={t('modelPlaceholder')}
-                emptyText={t('noModelsFound')}
-                clearLabel={t('clearModel')}
-                loading={modelsLoading}
-              />
-            </div>
+            <BotModelFields
+              providers={providers}
+              provider={formData.provider}
+              onProviderChange={handleProviderChange}
+              customBaseUrl={formData.custom_base_url ?? ''}
+              onCustomBaseUrlChange={handleCustomBaseUrlChange}
+              customApiStyle={formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE}
+              onCustomApiStyleChange={handleCustomApiStyleChange}
+              token={token}
+              onTokenChange={handleTokenChange}
+              models={discovery.models}
+              model={formData.model}
+              onModelChange={(model) => setFormData((prev) => ({ ...prev, model }))}
+              modelsLoading={discovery.loading}
+              onViewModels={handleViewModels}
+            />
           </div>
 
           <DialogFooter>
