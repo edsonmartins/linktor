@@ -860,7 +860,7 @@ Isso sobe:
 - **API** (`LINKTOR_API_PORT`, padrão `8081`): backend Go
 - **Admin** (`LINKTOR_ADMIN_PORT`, padrão `3000`): frontend Next.js
 
-Dentro do Compose, banco, Redis, NATS e JWT do backend são fixos no `docker-compose.yml`; do `.env` ele usa as portas, `LINKTOR_BASE_URL`, `LINKTOR_MINIO_*`, `LINKTOR_MEDIA_*`, `SEED_ADMIN_PASSWORD` e `NEXT_PUBLIC_*`.
+Dentro do Compose, banco, Redis, NATS e JWT do backend são fixos no `docker-compose.yml`; do `.env` ele usa as portas, `LINKTOR_BASE_URL`, `LINKTOR_MINIO_*`, `LINKTOR_MEDIA_*`, `SEED_ADMIN_PASSWORD`, `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` e `NEXT_PUBLIC_*`.
 
 Se alguma porta já estiver ocupada, ajuste no `.env` antes de subir, mantendo as URLs coerentes com a porta da API:
 
@@ -923,7 +923,7 @@ Senha: o valor de SEED_ADMIN_PASSWORD (admin123 no .env.example)
 
 A senha é definida no primeiro boot, quando o banco ainda está vazio. Sem `SEED_ADMIN_PASSWORD` ela é aleatória e aparece uma única vez no log do backend (`docker compose logs backend | grep "Password"`). Para trocar depois, apague o volume do banco (`docker compose down -v`) e suba de novo.
 
-Para gerenciar tenants e organizações pela tela `/tenants`, defina o super admin da plataforma no `.env` (`SEED_SUPER_ADMIN_EMAIL` e `SEED_SUPER_ADMIN_PASSWORD` — as duas juntas; o seed cria um único `super_admin` ativo com essas credenciais, de forma idempotente, e o `docker-compose.override.yml` as repassa ao container). Sem as duas variáveis, nenhum super admin é criado (aviso no log) e a tela `/tenants` fica inacessível.
+Para gerenciar tenants e organizações pela tela `/tenants`, defina o super admin da plataforma no `.env` (`SEED_SUPER_ADMIN_EMAIL` e `SEED_SUPER_ADMIN_PASSWORD` — as duas juntas; o seed cria um único `super_admin` ativo com essas credenciais, de forma idempotente, e o `docker-compose.yml` as repassa do `.env` ao container). Sem as duas variáveis, nenhum super admin é criado (aviso no log) e a tela `/tenants` fica inacessível.
 
 ### Recebendo webhooks dos canais
 

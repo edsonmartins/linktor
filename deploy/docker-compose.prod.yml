@@ -166,6 +166,10 @@ services:
       # WS do admin (/api/v1/ws) tem allowlist de origin própria; sem isto só
       # localhost passa e o realtime falha em app.<domínio>.
       LINKTOR_WS_ALLOWED_ORIGINS: https://app.${ROOT_DOMAIN},https://${ROOT_DOMAIN},https://www.${ROOT_DOMAIN}
+      # Em release o seed roda só o bootstrap do super admin (sem dados de demo).
+      # Defina o par ou nenhum dos dois; senha com no mínimo 6 caracteres.
+      SEED_SUPER_ADMIN_EMAIL: ${SEED_SUPER_ADMIN_EMAIL:-}
+      SEED_SUPER_ADMIN_PASSWORD: ${SEED_SUPER_ADMIN_PASSWORD:-}
     volumes:
       - backend_uploads:/app/uploads
       - backend_storages:/app/storages

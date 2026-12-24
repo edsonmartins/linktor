@@ -443,11 +443,11 @@ func (w *Worker) blockPending(ctx context.Context, raw *nats.OutboundMessage, ms
 	if trackable {
 		for _, u := range units {
 			ids := u.progressIDs()
-			if err := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, detail); err != nil {
+			if err := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, detail, reason); err != nil {
 				logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + err.Error())
 				return err
 			}
-			progress = markProgress(progress, ids, "failed", "", detail)
+			progress = markProgress(progress, ids, "failed", "", detail, reason)
 		}
 		return w.finalizeFromProgress(ctx, raw, msg, progress, reason, start)
 	}
