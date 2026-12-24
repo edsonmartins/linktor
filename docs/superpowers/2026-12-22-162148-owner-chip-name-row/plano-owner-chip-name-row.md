@@ -62,11 +62,12 @@ local/CI (F3a/F4).
       conflitos, reset de senha, desativar/reativar) inalterados.
 - [x] **`npx tsc --noEmit` limpo; e2e completo do admin passa; `npm run build` local verde.**
       Concluído: `npm run build` local verde em `web/admin` (o job `admin` do CI não roda build) e
-      CI do PR #187 verde — jobs `backend`, `admin` (`.github/workflows/ci.yml:71-106`:
-      `npx tsc --noEmit` + `npx playwright test`), `docs`, `migrations` e DCO.
-- [ ] **Mudança visual documentada com print no PR.**
-      Pendente na F3a: print em `docs/screenshots/owner-chip-name-row.png`, referenciado no body
-      `pr-bodies/pr-14.md` no lugar do placeholder; renderização conferida na página do PR (F4).
+      CI do PR #187 verde no head `d4ed80d` — jobs `backend`, `admin` (`.github/workflows/ci.yml:71-106`:
+      `npx tsc --noEmit` + `npx playwright test`), `docs`, `migrations` e DCO; re-run do head
+      atual (correção documental) em andamento.
+- [x] **Mudança visual documentada com print no PR.**
+      Print em `docs/screenshots/owner-chip-name-row.png` commitado no branch e referenciado no
+      body do PR #187 (URL absoluta do fork); renderização conferida na página do PR (F4).
 
 ## Adaptações e resoluções de conflito
 Nenhuma — pick limpo do branch `feat/owner-chip-name-row` do fork (PR #62; o merge `50e58045` no
@@ -88,7 +89,8 @@ Comandos a partir de `web/admin`:
 - `npx tsc --noEmit` — sem saída/erros (TypeScript do admin).
 - `npm run build` — **concluído: build local verde em `web/admin`**; o job `admin` do CI
   (`.github/workflows/ci.yml:71-106`) não roda build (apenas `npx tsc --noEmit` + `npx playwright
-  test`). CI do PR #187 verde: jobs `backend`, `admin`, `docs`, `migrations` e DCO.
+  test`). CI do PR #187 verde no head `d4ed80d`: jobs `backend`, `admin`, `docs`, `migrations` e
+  DCO (re-run do head atual em andamento).
 - `npx playwright test e2e/tenants-owner.spec.ts` — esperado `7 passed`:
   - `places the status chip on the owner name row in active and inactive states` — bounding boxes
     do chip, nome, e-mail e botões nos estados ativo e inativo (chip na linha do nome à direita;
