@@ -23,10 +23,6 @@ const (
 	// para conferir que a execução propaga o modelo retornado.
 	v6cdRespModel = "v14-modelo-resposta"
 
-	// v6cdImageURL é o anexo imagem por URL: externa, sem GET (imagem por URL
-	// não é baixada) e com query assinada que nenhum corpo pode levar.
-	v6cdImageURL = "https://cdn.v14.example/foto.png?sig=v14_signed_query"
-
 	// v6cdProbeTimeout é o prazo curto do outro provider enquanto o slot está
 	// ocupado.
 	v6cdProbeTimeout = 150 * time.Millisecond
@@ -58,6 +54,9 @@ const (
 // v6cdWAVPayload é o áudio baixável no GET do primeiro cenário: o mapeamento
 // de entrada nunca inspeciona bytes, só o comprimento e o base64 importam.
 var v6cdWAVPayload = []byte("RIFF\x18\x00\x00\x00WAVEv6cd-wav")
+
+// v6cdPNGPayload é o payload PNG servido no GET do anexo de imagem inline.
+var v6cdPNGPayload = []byte("\x89PNG\r\n\x1a\nv6cd-png")
 
 // v6cdCall registra uma requisição que chegou ao servidor.
 type v6cdCall struct {
@@ -210,9 +209,10 @@ func v6cdTextReq() *service.CompletionRequest {
 	}
 }
 
-// v6cdImageReq é a entrada com anexo imagem por URL: vira parte sem GET e um
-// 4xx no primeiro POST autoriza o único retry texto-only.
-func v6cdImageReq() *service.CompletionRequest {
+// v6cdImageReq é a entrada com anexo imagem servido pelo servidor de teste: a
+// primeira tentativa baixa e envia a imagem inline em data URL, e um 4xx no
+// primeiro POST autoriza o único retry texto-only.
+func v6cdImageReq(imageURL string) *service.CompletionRequest {
 	return &service.CompletionRequest{
 		Model: v6cdModel,
 		Messages: []service.Message{{
@@ -222,7 +222,7 @@ func v6cdImageReq() *service.CompletionRequest {
 				Type:     "image",
 				MimeType: "image/png",
 				Filename: "foto.png",
-				URL:      v6cdImageURL,
+				URL:      imageURL,
 			}},
 		}},
 		MaxTokens:   3,
@@ -373,12 +373,14 @@ func TestV6Dispatch(t *testing.T) {
 		nativeSrv := newV6CDAIServer(t, v6cdReply{status: http.StatusOK, body: v6cdOKChatBody})
 		releaseRetry := sync.OnceFunc(func() { close(retryGate) })
 		defer releaseRetry()
+		mediaSrv := newV6cdMediaServer(t, v6cdPNGPayload, nil, nil)
+		mediaURL := mediaSrv.srv.URL + "/foto.png?sig=v14_signed_query"
 
 		p := v6cdCustomProvider(srv.srv.URL, entity.CustomAPIStyleChatCompletions)
 		pB := v6cdCustomProvider(srvB.srv.URL, entity.CustomAPIStyleResponses)
 		pN := v6cdNativeProvider(nativeSrv.srv.URL)
 
-		done := v6cdRun(p, v6cdCtx(t), v6cdImageReq())
+		done := v6cdRun(p, v6cdCtx(t), v6cdImageReq(mediaURL))
 
 		// A primeira completion está no POST de retry (texto-only após 415):
 		// o slot continua preso até a call inteira terminar.
@@ -405,7 +407,10 @@ func TestV6Dispatch(t *testing.T) {
 			assert.Equal(t, http.MethodPost, call.method)
 			assert.Equal(t, "/v1/chat/completions", call.path)
 		}
-		assert.NotContains(t, calls[1].body, v6cdImageURL, "segundo POST é o retry texto-only")
+		assert.Contains(t, calls[0].body, "data:image/png;base64,", "primeiro POST leva a imagem inline")
+		assert.NotContains(t, calls[1].body, mediaURL, "segundo POST é o retry texto-only")
+		assert.NotContains(t, calls[1].body, "data:", "retry texto-only não leva mídia inline")
+		assert.Equal(t, 1, mediaSrv.count(), "a imagem inline é baixada uma vez, não no retry")
 	})
 
 	t.Run("aquisicao_seguinte_apos_cancelamento_durante_http", func(t *testing.T) {
@@ -477,10 +482,13 @@ func TestV6Dispatch(t *testing.T) {
 			v6cdReply{status: http.StatusOK, body: v6cdOKChatBody},
 		)
 		p := v6cdCustomProvider(srv.srv.URL, entity.CustomAPIStyleChatCompletions)
+		mediaSrv := newV6cdMediaServer(t, v6cdPNGPayload, nil, nil)
 
-		_, err := p.completeCustomMultimodal(v6cdCtx(t), v6cdImageReq(), v6cdModel, 3, 0.9, time.Now())
+		_, err := p.completeCustomMultimodal(v6cdCtx(t),
+			v6cdImageReq(mediaSrv.srv.URL+"/foto.png?sig=v14_signed_query"), v6cdModel, 3, 0.9, time.Now())
 		require.Error(t, err)
 		assert.Equal(t, 2, srv.count(), "falha no segundo POST encerra sem terceiro")
+		assert.Equal(t, 1, mediaSrv.count(), "a imagem inline é baixada uma vez")
 
 		resp, err := p.completeCustomMultimodal(v6cdCtx(t), v6cdTextReq(), v6cdModel, 3, 0.9, time.Now())
 		require.NoError(t, err)

@@ -13,11 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/pkg/logger"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -32,9 +33,13 @@ const (
 	v6rbConvID    = "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
 )
 
-// v6rbWAVPayload is a fetchable audio body: input mapping never inspects bytes,
-// only their length and base64.
-var v6rbWAVPayload = []byte("RIFF\x18\x00\x00\x00WAVEv6rb-wav")
+// v6rbPNGPayload, v6rbMP4Payload and v6rbWAVPayload are the fetchable fixtures
+// served by the test server for the three attachments of v6rbRequest.
+var (
+	v6rbPNGPayload = []byte("\x89PNG\r\n\x1a\nv6rb-png")
+	v6rbMP4Payload = []byte("\x00\x00\x00\x18ftypmp42v6rb-mp4")
+	v6rbWAVPayload = []byte("RIFF\x18\x00\x00\x00WAVEv6rb-wav")
+)
 
 // v6rbWAVPayloadN builds n bytes of the same WAV-shaped audio for the budget
 // fixtures: the RIFF/WAVE header that media.DetectMIME recognizes, plus padding.
@@ -53,11 +58,12 @@ type v6rbStyle struct {
 	responses bool
 	textType  string
 	imageType string
+	fileType  string
 }
 
 var v6rbStyles = []v6rbStyle{
-	{name: "chat", textType: "text", imageType: "image_url"},
-	{name: "responses", responses: true, textType: "input_text", imageType: "input_image"},
+	{name: "chat", textType: "text", imageType: "image_url", fileType: "file"},
+	{name: "responses", responses: true, textType: "input_text", imageType: "input_image", fileType: "input_file"},
 }
 
 // v6rbServer answers each path with its fixed payload and counts every GET, so
@@ -225,17 +231,56 @@ func v6rbLineCount(text string) int {
 	return count
 }
 
-// v6rbAssertImage checks the image part: chat carries the URL in an object,
-// responses as a plain string (R4).
-func v6rbAssertImage(t *testing.T, style v6rbStyle, part map[string]any, wantURL string) {
+// v6rbDecodeDataURL strips prefix and decodes the canonical base64 payload,
+// rejecting line breaks.
+func v6rbDecodeDataURL(t *testing.T, dataURL, prefix string) []byte {
 	t.Helper()
+	require.True(t, strings.HasPrefix(dataURL, prefix), "prefixo do data URL %q: %q", prefix, dataURL)
+	require.NotContains(t, dataURL, "\n", "data URL não pode ter quebras de linha")
+	require.NotContains(t, dataURL, "\r", "data URL não pode ter quebras de linha")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(dataURL, prefix))
+	require.NoError(t, err, "data URL deve ser base64 padrão")
+	return decoded
+}
+
+// v6rbAssertImage checks the inline image part: chat carries the data URL in an
+// object, responses as a plain string.
+func v6rbAssertImage(t *testing.T, style v6rbStyle, part map[string]any, payload []byte) {
+	t.Helper()
+	const prefix = "data:image/png;base64,"
+	var dataURL string
 	if style.responses {
-		assert.Equal(t, wantURL, v6rbPartString(t, part, "image_url"))
-		return
+		dataURL = v6rbPartString(t, part, "image_url")
+	} else {
+		obj, ok := part["image_url"].(map[string]any)
+		require.True(t, ok, "image_url deve ser objeto no chat: %v", part)
+		got, ok := obj["url"].(string)
+		require.True(t, ok, "image_url.url deve ser string: %v", obj)
+		dataURL = got
 	}
-	obj, ok := part["image_url"].(map[string]any)
-	require.True(t, ok, "image_url deve ser objeto no chat: %v", part)
-	assert.Equal(t, wantURL, obj["url"])
+	assert.Equal(t, payload, v6rbDecodeDataURL(t, dataURL, prefix), "imagem inline decodifica para os bytes do GET")
+}
+
+// v6rbAssertFile checks the inline file part: chat wraps file_data and filename
+// in a file object, responses carries them as plain fields.
+func v6rbAssertFile(t *testing.T, style v6rbStyle, part map[string]any, prefix, filename string, payload []byte) {
+	t.Helper()
+	var dataURL, gotName string
+	if style.responses {
+		dataURL = v6rbPartString(t, part, "file_data")
+		gotName = v6rbPartString(t, part, "filename")
+	} else {
+		obj, ok := part["file"].(map[string]any)
+		require.True(t, ok, "file deve ser objeto no chat: %v", part)
+		got, ok := obj["file_data"].(string)
+		require.True(t, ok, "file.file_data deve ser string: %v", obj)
+		dataURL = got
+		name, ok := obj["filename"].(string)
+		require.True(t, ok, "file.filename deve ser string: %v", obj)
+		gotName = name
+	}
+	assert.Equal(t, filename, gotName)
+	assert.Equal(t, payload, v6rbDecodeDataURL(t, dataURL, prefix), "arquivo inline decodifica para os bytes do GET")
 }
 
 // v6rbAssertAudio checks the audio part: chat inlines pure base64 with the
@@ -306,9 +351,9 @@ func v6rbLogEvents(t *testing.T, output, msg string) []map[string]any {
 }
 
 // TestV6Bodies pins the assembly and the reconstruction (R2–R5): mapMessages
-// maps only the current user message's attachments, requestBody serializes the
-// mapped messages for both styles, and the text-only retry reuses the same
-// messages without downloading again.
+// maps only the current user message's attachments inline, requestBody
+// serializes the mapped messages for both styles, and the text-only retry
+// reuses the same messages without downloading again.
 func TestV6Bodies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	t.Cleanup(cancel)
@@ -326,16 +371,18 @@ func TestV6Bodies(t *testing.T) {
 	t.Run("log_um_por_degradacao", func(t *testing.T) { v6rbLogPerDegradation(t, ctx) })
 }
 
-// v6rbMatrix pins the main matrix: two sendable parts, text first with the
-// video note, then image and audio in order; the retry keeps model and history,
-// carries three notes once each, uses one GET in total and leaves the request
-// untouched.
+// v6rbMatrix pins the main inline matrix: all three attachments are inline —
+// text first with no degradation note, then image, video as file and audio in
+// received order; the retry keeps model and history, carries three retry notes
+// (four lines) without media, uses three GETs in total (history never
+// downloaded) and leaves the request untouched.
 func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	t.Helper()
 
 	srv := newV6RBServer(t, map[string][]byte{
-		"/historico.wav": v6rbWAVPayload,
-		"/audio.wav":     v6rbWAVPayload,
+		"/foto.png":  v6rbPNGPayload,
+		"/clip.mp4":  v6rbMP4Payload,
+		"/audio.wav": v6rbWAVPayload,
 	})
 	p := v6rbProvider(srv.baseURL())
 	req := v6rbRequest(srv)
@@ -344,7 +391,7 @@ func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	msgs, count, err := p.mapMessages(ctx, req, style.responses)
 	require.NoError(t, err)
 	require.Len(t, msgs, 4)
-	assert.Equal(t, 2, count, "imagem e áudio são as duas partes enviáveis")
+	assert.Equal(t, 3, count, "imagem, vídeo e áudio são as três partes enviáveis")
 	roles := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		roles = append(roles, m.role)
@@ -352,8 +399,8 @@ func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	assert.Equal(t, []string{"system", "user", "assistant", "user"}, roles)
 	assert.Equal(t, v6rbQuestion, msgs[3].text)
 	assert.Empty(t, msgs[1].parts, "o anexo do histórico não vira parte")
-	require.Len(t, msgs[3].notes, 1, "o vídeo degrada com uma nota")
-	require.Len(t, msgs[3].retryNotes, 2, "uma retryNote por parte")
+	assert.Empty(t, msgs[3].notes, "nenhuma degradação no fixture inline")
+	require.Len(t, msgs[3].retryNotes, 3, "uma retryNote por parte enviada")
 
 	first, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, false)
 	require.NoError(t, err)
@@ -365,19 +412,25 @@ func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	assert.Equal(t, v6rbAssistant, v6rbContentText(t, env.contents[2]), "o histórico inteiro é preservado")
 
 	parts := v6rbContentParts(t, env.contents[3])
-	require.Len(t, parts, 3, "texto + imagem + áudio")
+	require.Len(t, parts, 4, "texto + imagem + arquivo + áudio")
 	assert.Equal(t, style.textType, v6rbPartString(t, parts[0], "type"))
-	text := v6rbPartString(t, parts[0], "text")
-	assert.True(t, strings.HasPrefix(text, v6rbQuestion), "texto original preservado: %q", text)
-	assert.Contains(t, text, msgs[3].notes[0], "a nota do vídeo entra no texto")
+	partText := v6rbPartString(t, parts[0], "text")
+	assert.Equal(t, v6rbQuestion, partText, "texto original sem nota de degradação")
 	for _, note := range msgs[3].retryNotes {
-		assert.NotContains(t, text, note, "retryNotes só pertencem ao corpo de retry")
+		assert.NotContains(t, partText, note, "retryNotes só pertencem ao corpo de retry")
 	}
 
 	assert.Equal(t, style.imageType, v6rbPartString(t, parts[1], "type"))
-	assert.Equal(t, "input_audio", v6rbPartString(t, parts[2], "type"))
-	v6rbAssertImage(t, style, parts[1], srv.url("/foto.png"))
-	v6rbAssertAudio(t, style, parts[2])
+	assert.Equal(t, style.fileType, v6rbPartString(t, parts[2], "type"))
+	assert.Equal(t, "input_audio", v6rbPartString(t, parts[3], "type"))
+	v6rbAssertImage(t, style, parts[1], v6rbPNGPayload)
+	v6rbAssertFile(t, style, parts[2], "data:video/mp4;base64,", "clip.mp4", v6rbMP4Payload)
+	v6rbAssertAudio(t, style, parts[3])
+	attURLs := []string{srv.url("/foto.png"), srv.url("/clip.mp4"), srv.url("/audio.wav")}
+	for _, attURL := range attURLs {
+		assert.NotContains(t, string(first), attURL, "primeiro corpo nunca leva URL do Linktor")
+	}
+	assert.NotContains(t, string(first), "file_url", "wire de entrada nunca emite file_url")
 
 	retry, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, true)
 	require.NoError(t, err)
@@ -394,25 +447,28 @@ func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	retryText := v6rbContentText(t, renv.contents[3])
 	assert.True(t, strings.HasPrefix(retryText, v6rbQuestion), "texto preservado: %q", retryText)
 	assert.Equal(t, 4, v6rbLineCount(retryText), "texto + três notas, cada uma uma vez")
-	for _, note := range msgs[3].notes {
-		assert.Contains(t, retryText, note)
-	}
 	for _, note := range msgs[3].retryNotes {
 		assert.Contains(t, retryText, note)
 	}
+	assert.NotContains(t, string(retry), "data:", "retry texto-only não leva mídia inline")
+	for _, attURL := range attURLs {
+		assert.NotContains(t, string(retry), attURL, "retry não leva URL do Linktor")
+	}
 
-	assert.Equal(t, 1, srv.count(), "um único GET total")
+	assert.Equal(t, 3, srv.count(), "três GETs no total")
+	assert.Equal(t, 1, srv.countPath("/foto.png"))
+	assert.Equal(t, 1, srv.countPath("/clip.mp4"))
 	assert.Equal(t, 1, srv.countPath("/audio.wav"))
 	assert.Zero(t, srv.countPath("/historico.wav"), "o anexo do histórico nunca é baixado")
 	assert.Equal(t, before, req, "a requisição original fica intacta")
 }
 
-// v6rbMediaOnly pins the media-only message: with no text and no notes the body
-// carries no empty text part, and the retry is still non-empty (R4/R5).
+// v6rbMediaOnly pins the media-only message: the image is downloaded once and
+// sent inline with no empty text part, and the retry is still non-empty.
 func v6rbMediaOnly(t *testing.T, ctx context.Context, style v6rbStyle) {
 	t.Helper()
 
-	srv := newV6RBServer(t, nil)
+	srv := newV6RBServer(t, map[string][]byte{"/foto.png": v6rbPNGPayload})
 	p := v6rbProvider(srv.baseURL())
 	req := &service.CompletionRequest{
 		Messages: []service.Message{{
@@ -431,23 +487,29 @@ func v6rbMediaOnly(t *testing.T, ctx context.Context, style v6rbStyle) {
 	assert.Equal(t, 1, count)
 	require.Len(t, msgs, 1)
 	assert.Empty(t, msgs[0].text, "a mensagem não tem texto")
+	assert.Empty(t, msgs[0].notes)
+	require.Len(t, msgs[0].retryNotes, 1)
 
 	body, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, false)
 	require.NoError(t, err)
 	parts := v6rbContentParts(t, v6rbDecode(t, body).contents[0])
 	require.Len(t, parts, 1, "sem parte de texto vazia")
 	assert.Equal(t, style.imageType, v6rbPartString(t, parts[0], "type"))
+	v6rbAssertImage(t, style, parts[0], v6rbPNGPayload)
+	assert.NotContains(t, string(body), srv.url("/foto.png"), "o corpo não leva a URL do Linktor")
 
 	retry, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, true)
 	require.NoError(t, err)
 	retryText := v6rbContentText(t, v6rbDecode(t, retry).contents[0])
 	assert.NotEmpty(t, retryText, "o retry não pode ficar vazio")
+	assert.NotContains(t, string(retry), "data:", "retry texto-only não leva mídia inline")
 
-	assert.Zero(t, srv.count(), "imagem por URL nunca é baixada")
+	assert.Equal(t, 1, srv.count(), "imagem inline baixada uma vez")
 }
 
-// v6rbAllDegraded pins the fully degraded message: no part, count zero and a
-// string content carrying the text plus one note per degradation (R4).
+// v6rbAllDegraded pins the fully degraded message: 404 downloads degrade with
+// fetch_failed, no part is sent, count zero means no retry, and the content is
+// a string carrying the text plus one note per failed attachment.
 func v6rbAllDegraded(t *testing.T, ctx context.Context, style v6rbStyle) {
 	t.Helper()
 
@@ -468,24 +530,34 @@ func v6rbAllDegraded(t *testing.T, ctx context.Context, style v6rbStyle) {
 	require.NoError(t, err)
 	assert.Zero(t, count, "nada é enviável")
 	require.Len(t, msgs, 1)
-	assert.Len(t, msgs[0].notes, 2, "uma nota por degradação")
+	require.Len(t, msgs[0].notes, 2, "uma nota por falha de fetch")
+	for _, note := range msgs[0].notes {
+		assert.Contains(t, note, "falha ao obter o arquivo", "nota do motivo fetch_failed: %q", note)
+	}
 	assert.Empty(t, msgs[0].parts)
+	assert.Empty(t, msgs[0].retryNotes, "sem parte enviada, sem nota de retirada")
 
 	body, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, false)
 	require.NoError(t, err)
 	text := v6rbContentText(t, v6rbDecode(t, body).contents[0])
 	assert.True(t, strings.HasPrefix(text, v6rbQuestion), "texto preservado: %q", text)
+	assert.Equal(t, 3, v6rbLineCount(text), "texto + duas notas")
 	for _, note := range msgs[0].notes {
 		assert.Contains(t, text, note)
 	}
+	assert.NotContains(t, string(body), "data:", "nada inline quando tudo degrada")
 
-	assert.Zero(t, srv.count(), "tipo não suportado nunca é baixado")
+	retry, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, true)
+	require.NoError(t, err)
+	assert.Equal(t, text, v6rbContentText(t, v6rbDecode(t, retry).contents[0]),
+		"sem parte enviada o retry seria o mesmo texto-only")
+	assert.Equal(t, 2, srv.count(), "dois GETs 404")
 }
 
 // v6rbBudget pins the aggregate inline budget (R4): two downloads summing above
-// media.MaxMediaBytes leave only the first one sendable, and the survivor is the
-// first payload — not the second, which the Responses 50 MiB encoded cap would
-// also reject on its own.
+// media.MaxMediaBytes leave only the first one sent inline, and the survivor
+// is the first payload — not the second, which the Responses 50 MiB encoded
+// cap would also reject on its own.
 func v6rbBudget(t *testing.T, ctx context.Context, style v6rbStyle) {
 	t.Helper()
 
@@ -612,8 +684,8 @@ func v6rbCancelledInFlight(t *testing.T) {
 }
 
 // v6rbLogPerDegradation pins the degradation log (R4/R9): one
-// ai_attachment_degraded event per degradation, and the text-only retry does
-// not log it again.
+// ai_attachment_degraded event per fetch_failed attachment, and the text-only
+// retry does not log it again.
 func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 	t.Helper()
 
@@ -625,13 +697,16 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 		require.NoError(t, err, "%s", out)
 
 		events := v6rbLogEvents(t, string(out), "ai_attachment_degraded")
-		require.Len(t, events, 2, "um evento por degradação, sem duplicar no retry")
+		require.Len(t, events, 2, "um evento por falha de fetch, sem duplicar no retry")
 		for _, entry := range events {
-			assert.NotEmpty(t, entry["reason"], "a degradação registra o motivo fechado")
+			assert.Equal(t, "fetch_failed", entry["reason"], "a degradação registra o motivo fechado")
 			_, hasConversation := entry["conversation_id"]
 			assert.False(t, hasConversation, "conversation_id nunca entra no log do adapter")
 			_, hasAttachment := entry["attachment_id"]
 			assert.False(t, hasAttachment, "attachment_id nunca entra no log do adapter")
+		}
+		for _, forbidden := range []string{"127.0.0.1", "clip.mp4", "figura.bin", "video/mp4"} {
+			assert.NotContains(t, string(out), forbidden, "log sem URL, filename ou MIME bruto")
 		}
 		return
 	}
@@ -639,8 +714,8 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 	require.NoError(t, logger.Init("warn", "json"))
 	srv := newV6RBServer(t, nil)
 	p := v6rbProvider(srv.baseURL())
-	// Duas degradações na mesma mensagem: o contador só prova "um log por
-	// degradação" quando há mais de uma.
+	// Duas falhas de fetch 404 na mesma mensagem: o contador só prova "um log
+	// por degradação" quando há mais de uma.
 	req := &service.CompletionRequest{
 		Messages: []service.Message{{
 			Role:    "user",
@@ -654,7 +729,7 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 
 	msgs, _, err := p.mapMessages(ctx, req, false)
 	require.NoError(t, err)
-	require.Len(t, msgs[0].notes, 2, "as duas degradações geram nota")
+	require.Len(t, msgs[0].notes, 2, "as duas falhas geram nota")
 	_, err = requestBody(msgs, v6rbModel, 7, 0.4, false, false)
 	require.NoError(t, err)
 	_, err = requestBody(msgs, v6rbModel, 7, 0.4, false, true)

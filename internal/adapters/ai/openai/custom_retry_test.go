@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,11 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/pkg/logger"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -60,7 +62,15 @@ const (
 	v6prNativeFailBody = `{"error":{"message":"native recusa"}}`
 )
 
-// v6prCall records one request that reached the server.
+// Fixture payloads served on GET by newV6PRMediaServer: the video as file part
+// and the two images, all sent inline.
+var (
+	v6prClipPayload  = []byte("\x00\x00\x00\x18ftypmp42v6pr-mp4")
+	v6prFoto1Payload = []byte("\x89PNG\r\n\x1a\nv6pr-png-1")
+	v6prFoto2Payload = []byte("\x89PNG\r\n\x1a\nv6pr-png-2")
+)
+
+// v6prCall records one POST request that reached the server.
 type v6prCall struct {
 	method string
 	path   string
@@ -74,30 +84,59 @@ type v6prReply struct {
 }
 
 // v6prServer answers each POST with the next scripted reply (the last repeats)
-// and records every request; non-POST requests (attachment downloads) are
-// counted separately and answered 404, so a test can prove nothing was
-// fetched.
+// and records every POST; GET requests (attachment downloads) are served from
+// the optional media map and counted separately, answering 404 when the path
+// is absent, so a test can prove which attachments were fetched and how many
+// times.
 type v6prServer struct {
 	mu        sync.Mutex
 	calls     []v6prCall
 	replies   []v6prReply
 	postCount int
+	media     map[string][]byte
+	gets      map[string]int
 	srv       *httptest.Server
 }
 
 func newV6PRServer(t *testing.T, replies ...v6prReply) *v6prServer {
 	t.Helper()
-	s := &v6prServer{replies: replies}
+	return newV6PRServerWithMedia(t, nil, replies...)
+}
+
+// newV6PRMediaServer serves the fixture attachments on GET.
+func newV6PRMediaServer(t *testing.T, replies ...v6prReply) *v6prServer {
+	t.Helper()
+	return newV6PRServerWithMedia(t, map[string][]byte{
+		"/clip.mp4":  v6prClipPayload,
+		"/foto1.png": v6prFoto1Payload,
+		"/foto2.png": v6prFoto2Payload,
+	}, replies...)
+}
+
+func newV6PRServerWithMedia(t *testing.T, media map[string][]byte, replies ...v6prReply) *v6prServer {
+	t.Helper()
+	s := &v6prServer{replies: replies, media: media, gets: map[string]int{}}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			s.mu.Lock()
+			payload, ok := s.media[r.URL.Path]
+			s.gets[r.URL.Path]++
+			s.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(payload)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 
 		s.mu.Lock()
 		s.calls = append(s.calls, v6prCall{method: r.Method, path: r.URL.Path, body: string(body)})
-		if r.Method != http.MethodPost {
-			s.mu.Unlock()
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		index := s.postCount
 		s.postCount++
 		s.mu.Unlock()
@@ -128,12 +167,16 @@ func (s *v6prServer) downloads() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	total := 0
-	for _, call := range s.calls {
-		if call.method != http.MethodPost {
-			total++
-		}
+	for _, n := range s.gets {
+		total += n
 	}
 	return total
+}
+
+func (s *v6prServer) downloadsPath(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gets[path]
 }
 
 func (s *v6prServer) all() []v6prCall {
@@ -155,9 +198,9 @@ func v6prProvider(serverURL, style string, custom bool) *Provider {
 }
 
 // v6prRequest is the brief's fixture: system prompt, history and the current
-// user message with text, one video and two images. The video degrades with a
-// note and the images go as URL parts, so exactly two parts are really sent
-// and the retry must carry three notes (video + two images).
+// user message with text, one video and two images. Every attachment is inline
+// (video as file part, two image parts), so three parts are really sent and
+// the retry must carry three notes (one removed part each).
 func v6prRequest(srv *v6prServer) *service.CompletionRequest {
 	return &service.CompletionRequest{
 		Model:          v6prModel,
@@ -233,45 +276,98 @@ func v6prPartsOf(t *testing.T, content json.RawMessage) []map[string]any {
 	return parts
 }
 
-// v6prAssertImagePart checks the image part: chat wraps the URL in an object,
-// responses carries it as a plain string.
-func v6prAssertImagePart(t *testing.T, part map[string]any, wantURL string, responses bool) {
+// v6prDecodeDataURL checks a canonical base64 data URL with prefix and returns
+// the decoded bytes.
+func v6prDecodeDataURL(t *testing.T, dataURL, prefix string) []byte {
 	t.Helper()
-	if responses {
-		assert.Equal(t, "input_image", part["type"])
-		assert.Equal(t, wantURL, part["image_url"], "imagem vai por URL original")
-		return
-	}
-	assert.Equal(t, "image_url", part["type"])
-	obj, ok := part["image_url"].(map[string]any)
-	require.True(t, ok, "image_url deve ser objeto no chat: %v", part)
-	assert.Equal(t, wantURL, obj["url"], "imagem vai por URL original")
+	require.True(t, strings.HasPrefix(dataURL, prefix), "prefixo do data URL %q: %q", prefix, dataURL)
+	require.NotContains(t, dataURL, "\n", "data URL não pode ter quebras de linha")
+	require.NotContains(t, dataURL, "\r", "data URL não pode ter quebras de linha")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(dataURL, prefix))
+	require.NoError(t, err, "data URL deve ser base64 padrão")
+	return decoded
 }
 
-// v6prAssertFirstBody pins the multimodal first attempt: text with the video
-// degradation note first, then the two image parts in order with the original
-// URLs. The text part type differs per style and is pinned by Task 11, so
-// only its content is checked here.
-func v6prAssertFirstBody(t *testing.T, env v6prEnvelope, srv *v6prServer, responses bool) {
+// v6prAssertImagePart checks the inline image part: chat wraps the data URL in
+// an object, responses carries it as a plain string.
+func v6prAssertImagePart(t *testing.T, part map[string]any, payload []byte, responses bool) {
+	t.Helper()
+	const prefix = "data:image/png;base64,"
+	var dataURL string
+	if responses {
+		assert.Equal(t, "input_image", part["type"])
+		got, ok := part["image_url"].(string)
+		require.True(t, ok, "image_url deve ser string no responses: %v", part)
+		dataURL = got
+	} else {
+		assert.Equal(t, "image_url", part["type"])
+		obj, ok := part["image_url"].(map[string]any)
+		require.True(t, ok, "image_url deve ser objeto no chat: %v", part)
+		got, ok := obj["url"].(string)
+		require.True(t, ok, "image_url.url deve ser string: %v", obj)
+		dataURL = got
+	}
+	assert.Equal(t, payload, v6prDecodeDataURL(t, dataURL, prefix), "imagem inline decodifica para os bytes do GET")
+}
+
+// v6prAssertFilePart checks the inline video file part: chat wraps file_data
+// and filename in a file object, responses carries them as plain fields.
+func v6prAssertFilePart(t *testing.T, part map[string]any, filename string, payload []byte, responses bool) {
+	t.Helper()
+	const prefix = "data:video/mp4;base64,"
+	var dataURL, gotName string
+	if responses {
+		assert.Equal(t, "input_file", part["type"])
+		got, ok := part["file_data"].(string)
+		require.True(t, ok, "file_data deve ser string no responses: %v", part)
+		dataURL = got
+		name, ok := part["filename"].(string)
+		require.True(t, ok, "filename deve ser string no responses: %v", part)
+		gotName = name
+	} else {
+		assert.Equal(t, "file", part["type"])
+		obj, ok := part["file"].(map[string]any)
+		require.True(t, ok, "file deve ser objeto no chat: %v", part)
+		got, ok := obj["file_data"].(string)
+		require.True(t, ok, "file.file_data deve ser string: %v", obj)
+		dataURL = got
+		name, ok := obj["filename"].(string)
+		require.True(t, ok, "file.filename deve ser string: %v", obj)
+		gotName = name
+	}
+	assert.Equal(t, filename, gotName)
+	assert.Equal(t, payload, v6prDecodeDataURL(t, dataURL, prefix), "arquivo inline decodifica para os bytes do GET")
+}
+
+// v6prAssertFirstBody pins the multimodal first attempt: text first with no
+// degradation note, then the inline video file part and the two inline image
+// parts in received order; no Linktor URL or file_url reaches the body.
+func v6prAssertFirstBody(t *testing.T, env v6prEnvelope, body string, srv *v6prServer, responses bool) {
 	t.Helper()
 	last := env.contents[len(env.contents)-1]
 	require.NotEmpty(t, last)
 	require.Equal(t, byte('['), last[0], "com anexos o content é array de partes")
 	parts := v6prPartsOf(t, last)
-	require.Len(t, parts, 3, "texto + duas imagens")
+	require.Len(t, parts, 4, "texto + vídeo + duas imagens")
 
 	text, ok := parts[0]["text"].(string)
 	require.True(t, ok, "a primeira parte é a de texto: %v", parts[0])
-	assert.True(t, strings.HasPrefix(text, v6prQuestion), "texto original preservado: %q", text)
-	assert.Len(t, v6prLines(text), 2, "texto + nota do vídeo degradado")
+	assert.Equal(t, v6prQuestion, text, "texto original sem nota de degradação")
 
-	v6prAssertImagePart(t, parts[1], srv.url("/foto1.png"), responses)
-	v6prAssertImagePart(t, parts[2], srv.url("/foto2.png"), responses)
+	v6prAssertFilePart(t, parts[1], "clip.mp4", v6prClipPayload, responses)
+	v6prAssertImagePart(t, parts[2], v6prFoto1Payload, responses)
+	v6prAssertImagePart(t, parts[3], v6prFoto2Payload, responses)
+
+	for _, attURL := range []string{srv.url("/clip.mp4"), srv.url("/foto1.png"), srv.url("/foto2.png")} {
+		assert.NotContains(t, body, attURL, "primeiro POST nunca leva URL do Linktor")
+	}
+	assert.NotContains(t, body, "file_url", "wire de entrada nunca emite file_url")
+	assert.NotContains(t, body, "127.0.0.1", "primeiro POST nunca leva host do Linktor")
 }
 
 // v6prAssertRetryBody pins the text-only retry: same model, options and
-// history, string content with the original text first and three notes (video
-// degradation + one per removed image), each once.
+// history, string content with the original text first and three retry notes
+// (one per removed part), each once.
 func v6prAssertRetryBody(t *testing.T, first, second v6prEnvelope, responses bool) {
 	t.Helper()
 	assert.Equal(t, first.model, second.model, "mesmo modelo")
@@ -313,7 +409,8 @@ func v6prAssertNoMedia(t *testing.T, body string, srv *v6prServer) {
 	for _, forbidden := range []string{
 		srv.url("/clip.mp4"), srv.url("/foto1.png"), srv.url("/foto2.png"),
 		v6prAttachID, "127.0.0.1",
-		"image_url", "input_image", "data:",
+		"image_url", "input_image", "file_url", "file_data", "input_file",
+		"audio_url", "input_audio", "data:",
 	} {
 		assert.NotContains(t, body, forbidden, "retry sem mídia nem URL")
 	}
@@ -426,7 +523,7 @@ func v6prRetryTo200(t *testing.T, ctx context.Context, style string) {
 		okBody = v6prResponsesOK
 	}
 
-	srv := newV6PRServer(t,
+	srv := newV6PRMediaServer(t,
 		v6prReply{http.StatusBadRequest, v6prFailBody},
 		v6prReply{http.StatusOK, okBody},
 	)
@@ -435,8 +532,9 @@ func v6prRetryTo200(t *testing.T, ctx context.Context, style string) {
 	resp, err := p.Complete(ctx, v6prRequest(srv))
 
 	calls := srv.all()
-	require.Len(t, calls, 2, "400 com parte enviada exige dois POSTs; RED: uma chamada em vez de duas")
+	require.Len(t, calls, 2, "400 com parte enviada exige dois POSTs")
 	require.NoError(t, err)
+	assert.Equal(t, 2, srv.posts())
 	for _, call := range calls {
 		assert.Equal(t, http.MethodPost, call.method)
 		if responses {
@@ -445,11 +543,14 @@ func v6prRetryTo200(t *testing.T, ctx context.Context, style string) {
 			assert.Equal(t, "/v1/chat/completions", call.path)
 		}
 	}
-	assert.Zero(t, srv.downloads(), "imagem por URL e vídeo nunca são baixados")
+	assert.Equal(t, 3, srv.downloads(), "vídeo e duas imagens inline: três GETs")
+	assert.Equal(t, 1, srv.downloadsPath("/clip.mp4"))
+	assert.Equal(t, 1, srv.downloadsPath("/foto1.png"))
+	assert.Equal(t, 1, srv.downloadsPath("/foto2.png"))
 
 	first := v6prDecode(t, calls[0].body)
 	second := v6prDecode(t, calls[1].body)
-	v6prAssertFirstBody(t, first, srv, responses)
+	v6prAssertFirstBody(t, first, calls[0].body, srv, responses)
 	v6prAssertRetryBody(t, first, second, responses)
 	v6prAssertNoMedia(t, calls[1].body, srv)
 
@@ -464,7 +565,7 @@ func v6prRetryTo401(t *testing.T, ctx context.Context, style string) {
 	t.Helper()
 	responses := style == entity.CustomAPIStyleResponses
 
-	srv := newV6PRServer(t,
+	srv := newV6PRMediaServer(t,
 		v6prReply{http.StatusTooManyRequests, v6prFailBody},
 		v6prReply{http.StatusUnauthorized, v6prFailBody},
 	)
@@ -475,6 +576,7 @@ func v6prRetryTo401(t *testing.T, ctx context.Context, style string) {
 	calls := srv.all()
 	require.Len(t, calls, 2, "429 com parte enviada permite o retry único; o segundo 401 encerra")
 	require.Error(t, err)
+	assert.Equal(t, 2, srv.posts())
 	assert.Nil(t, resp)
 	assert.EqualError(t, err, "OpenAI completion failed: API error (401)", "o erro final é o do segundo status, sanitizado")
 	for _, forbidden := range []string{v6prSecret, v6prKey, "429", "127.0.0.1"} {
@@ -488,18 +590,18 @@ func v6prRetryTo401(t *testing.T, ctx context.Context, style string) {
 			assert.Equal(t, "/v1/chat/completions", call.path)
 		}
 	}
-	assert.Zero(t, srv.downloads())
+	assert.Equal(t, 3, srv.downloads(), "vídeo e duas imagens inline: três GETs")
 
 	first := v6prDecode(t, calls[0].body)
 	second := v6prDecode(t, calls[1].body)
-	v6prAssertFirstBody(t, first, srv, responses)
+	v6prAssertFirstBody(t, first, calls[0].body, srv, responses)
 	v6prAssertRetryBody(t, first, second, responses)
 	v6prAssertNoMedia(t, calls[1].body, srv)
 }
 
 // v6prMediaOnlyRetry pins the media-only input: with no text the first body
-// carries only the image parts (no empty text part) and the retry is still a
-// non-empty text-only body.
+// carries only the inline image parts (no empty text part) and the retry is
+// still a non-empty text-only body.
 func v6prMediaOnlyRetry(t *testing.T, ctx context.Context, style string) {
 	t.Helper()
 	responses := style == entity.CustomAPIStyleResponses
@@ -508,7 +610,7 @@ func v6prMediaOnlyRetry(t *testing.T, ctx context.Context, style string) {
 		okBody = v6prResponsesOK
 	}
 
-	srv := newV6PRServer(t,
+	srv := newV6PRMediaServer(t,
 		v6prReply{http.StatusBadRequest, v6prFailBody},
 		v6prReply{http.StatusOK, okBody},
 	)
@@ -531,7 +633,8 @@ func v6prMediaOnlyRetry(t *testing.T, ctx context.Context, style string) {
 	calls := srv.all()
 	require.Len(t, calls, 2, "apenas mídia também gera o retry único")
 	require.NoError(t, err)
-	assert.Zero(t, srv.downloads(), "imagem por URL nunca é baixada")
+	assert.Equal(t, 2, srv.posts())
+	assert.Equal(t, 2, srv.downloads(), "duas imagens inline: dois GETs")
 
 	first := v6prDecode(t, calls[0].body)
 	require.Len(t, first.contents, 1)
@@ -540,8 +643,9 @@ func v6prMediaOnlyRetry(t *testing.T, ctx context.Context, style string) {
 	require.Equal(t, byte('['), last[0], "sem texto não há parte de texto vazia: só as partes de imagem")
 	parts := v6prPartsOf(t, last)
 	require.Len(t, parts, 2)
-	v6prAssertImagePart(t, parts[0], srv.url("/foto1.png"), responses)
-	v6prAssertImagePart(t, parts[1], srv.url("/foto2.png"), responses)
+	v6prAssertImagePart(t, parts[0], v6prFoto1Payload, responses)
+	v6prAssertImagePart(t, parts[1], v6prFoto2Payload, responses)
+	assert.NotContains(t, calls[0].body, "127.0.0.1", "primeiro POST nunca leva host do Linktor")
 
 	second := v6prDecode(t, calls[1].body)
 	require.Len(t, second.contents, 1)
@@ -551,6 +655,7 @@ func v6prMediaOnlyRetry(t *testing.T, ctx context.Context, style string) {
 	var text string
 	require.NoError(t, json.Unmarshal(retryContent, &text), string(retryContent))
 	assert.NotEmpty(t, text, "apenas mídia gera retry não vazio")
+	assert.NotContains(t, calls[1].body, "data:", "retry texto-only não leva mídia inline")
 	v6prAssertNoMedia(t, calls[1].body, srv)
 
 	require.NotNil(t, resp)
@@ -575,7 +680,7 @@ func v6prNegatives(t *testing.T, ctx context.Context) {
 	assert.EqualError(t, err, "OpenAI completion failed: API error (400)")
 	v6prAssertNoEcho(t, err)
 
-	// Fully degraded input: video + unknown type degrade, zero parts, no retry.
+	// Fully degraded input: 404 attachments fail to fetch, zero parts, no retry.
 	srvDeg := newV6PRServer(t, v6prReply{http.StatusBadRequest, v6prFailBody})
 	pDeg := v6prProvider(srvDeg.srv.URL, "", true)
 	_, err = pDeg.Complete(ctx, &service.CompletionRequest{
@@ -594,7 +699,8 @@ func v6prNegatives(t *testing.T, ctx context.Context) {
 	require.Error(t, err)
 	calls := srvDeg.all()
 	require.Len(t, calls, 1, "tudo degradado não tem parte enviada: nenhum retry")
-	assert.Zero(t, srvDeg.downloads(), "tipo não suportado nunca é baixado")
+	assert.Equal(t, 1, srvDeg.posts())
+	assert.Equal(t, 2, srvDeg.downloads(), "os dois anexos 404 são buscados")
 	assert.EqualError(t, err, "OpenAI completion failed: API error (400)")
 	deg := v6prDecode(t, calls[0].body)
 	degLast := deg.contents[len(deg.contents)-1]
@@ -602,30 +708,35 @@ func v6prNegatives(t *testing.T, ctx context.Context) {
 	var degText string
 	require.NoError(t, json.Unmarshal(degLast, &degText), string(degLast))
 	assert.True(t, strings.HasPrefix(degText, v6prQuestion), "texto preservado: %q", degText)
+	assert.Len(t, v6prLines(degText), 3, "texto + duas notas fetch_failed")
+	assert.Contains(t, degText, "falha ao obter o arquivo", "nota do motivo fetch_failed")
 	assert.NotContains(t, calls[0].body, srvDeg.url("/clip.mp4"), "URL do vídeo não vai quando degradado")
 	assert.NotContains(t, calls[0].body, srvDeg.url("/figura.bin"), "URL do anexo não vai quando degradado")
+	assert.NotContains(t, calls[0].body, "data:", "tudo degradado não leva mídia inline")
 
 	// 5xx: no retry even with parts really sent.
-	srv5 := newV6PRServer(t, v6prReply{http.StatusInternalServerError, v6prFailBody})
+	srv5 := newV6PRMediaServer(t, v6prReply{http.StatusInternalServerError, v6prFailBody})
 	p5 := v6prProvider(srv5.srv.URL, "", true)
 	_, err = p5.Complete(ctx, v6prRequest(srv5))
 	require.Error(t, err)
 	assert.Equal(t, 1, srv5.posts(), "5xx não permite retry mesmo com parte enviada")
+	assert.Equal(t, 3, srv5.downloads(), "as três partes inline são buscadas antes do POST")
 	assert.EqualError(t, err, "OpenAI completion failed: API error (500)")
 	v6prAssertNoEcho(t, err)
 
 	// Invalid JSON in a 200: decode failure never redoes the POST.
-	srvBad := newV6PRServer(t, v6prReply{http.StatusOK, v6prBrokenBody})
+	srvBad := newV6PRMediaServer(t, v6prReply{http.StatusOK, v6prBrokenBody})
 	pBad := v6prProvider(srvBad.srv.URL, "", true)
 	_, err = pBad.Complete(ctx, v6prRequest(srvBad))
 	require.Error(t, err)
 	assert.Equal(t, 1, srvBad.posts(), "200 com JSON inválido nunca refaz")
+	assert.Equal(t, 3, srvBad.downloads(), "as três partes inline são buscadas antes do POST")
 	assert.EqualError(t, err, "OpenAI completion failed: invalid custom OpenAI response")
 	assert.NotContains(t, err.Error(), v6prSecret, "erro sem eco do corpo inválido")
 
 	// Transport failure: the local RoundTripper counts and fails with a sentinel
 	// URL; the attempt is never repeated and the error stays sanitized.
-	srvT := newV6PRServer(t, v6prReply{http.StatusOK, v6prChatOK})
+	srvT := newV6PRMediaServer(t, v6prReply{http.StatusOK, v6prChatOK})
 	pT := v6prProvider(srvT.srv.URL, "", true)
 	rt := &v6prRoundTripper{}
 	pT.client.httpClient.Transport = rt
@@ -633,6 +744,7 @@ func v6prNegatives(t *testing.T, ctx context.Context) {
 	require.Error(t, err)
 	assert.Equal(t, 1, rt.count(), "erro de transporte não permite retry")
 	assert.Zero(t, srvT.posts(), "a falha acontece antes do servidor")
+	assert.Equal(t, 3, srvT.downloads(), "as três partes inline são buscadas antes do POST")
 	for _, forbidden := range []string{v6prTransportHost, "dial", "127.0.0.1"} {
 		assert.NotContains(t, err.Error(), forbidden, "erro de transporte sanitizado (R9)")
 	}
@@ -671,9 +783,9 @@ func v6prNativeNoRetry(t *testing.T, ctx context.Context) {
 // v6prLogMatrix applies the revision-2 ID matrix through the public Complete:
 // the control case carries three canonical UUIDs (including the ID of a sent
 // image) and each ID field separately receives a signed URL and a Bearer
-// credential with distinct sentinels. The retry event JSON must carry only
-// status, attachment count and the canonical message_id — and the video
-// degradation event must stay free of secrets too.
+// credential with distinct sentinels. The inline fixture degrades nothing, so
+// no degradation event is emitted; the retry event JSON must carry only
+// status, attachment count (three) and the canonical message_id.
 func v6prLogMatrix(t *testing.T, ctx context.Context) {
 	t.Helper()
 	if os.Getenv(v6prLogChild) != "1" {
@@ -685,19 +797,15 @@ func v6prLogMatrix(t *testing.T, ctx context.Context) {
 
 		retries := v6prLogEvents(t, text, v6prRetryLog)
 		require.Len(t, retries, 7, "um evento de retry por execução: controle + 6 mutações")
-		degradations := v6prLogEvents(t, text, v6prDegradedLog)
-		require.Len(t, degradations, 7, "um evento de degradação do vídeo por execução")
+		assert.Empty(t, v6prLogEvents(t, text, v6prDegradedLog),
+			"o fixture inline não degrada mais: nenhum evento de degradação")
 
 		for i := range retries {
 			// Runs 1 and 2 mutate req.MessageID: the field must be omitted.
 			v6prAssertMessageID(t, retries[i], i != 1 && i != 2, "retry")
-			v6prAssertMessageID(t, degradations[i], i != 1 && i != 2, "degradação")
 			v6prAssertIDKeys(t, retries[i], "retry")
-			v6prAssertIDKeys(t, degradations[i], "degradação")
 			assert.EqualValues(t, http.StatusBadRequest, retries[i]["status"], "retry %d: status da primeira tentativa", i)
-			assert.EqualValues(t, 2, retries[i]["attachment_count"], "retry %d: duas partes enviadas", i)
-			assert.Equal(t, "video", degradations[i]["type"], "degradação %d: tipo seguro", i)
-			assert.Equal(t, "unsupported_type", degradations[i]["reason"], "degradação %d: motivo fechado", i)
+			assert.EqualValues(t, 3, retries[i]["attachment_count"], "retry %d: três partes enviadas", i)
 		}
 		assert.Contains(t, text, `"message_id":"`+v6prMessageID+`"`)
 
@@ -718,7 +826,7 @@ func v6prLogMatrix(t *testing.T, ctx context.Context) {
 
 	require.NoError(t, logger.Init("warn", "json"))
 	run := func(mutate func(*service.CompletionRequest)) {
-		srv := newV6PRServer(t,
+		srv := newV6PRMediaServer(t,
 			v6prReply{http.StatusBadRequest, v6prFailBody},
 			v6prReply{http.StatusOK, v6prChatOK},
 		)
@@ -730,6 +838,7 @@ func v6prLogMatrix(t *testing.T, ctx context.Context) {
 		_, err := p.Complete(ctx, req)
 		require.NoError(t, err, "400 com partes permite o retry; depois 200")
 		require.Equal(t, 2, srv.posts(), "dois POSTs por execução")
+		require.Equal(t, 3, srv.downloads(), "três GETs por execução")
 	}
 
 	run(nil) // controle: três UUIDs canônicos, incluindo o ID da imagem enviada
