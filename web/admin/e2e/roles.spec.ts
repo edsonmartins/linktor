@@ -213,8 +213,8 @@ test.describe('Roles Page', () => {
 
     await expect(page.getByRole('heading', { name: 'Roles' })).toBeVisible({ timeout: 15000 })
 
-    // Pencil button on a custom role gets accessible name "Save" via title attr.
-    await page.getByRole('row', { name: 'Support Agent' }).getByRole('button', { name: 'Save' }).click()
+    // Pencil button on a custom role gets accessible name "Edit" via aria-label.
+    await page.getByRole('row', { name: 'Support Agent' }).getByRole('button', { name: 'Edit' }).click()
 
     const dialog = page.getByRole('dialog')
     await expect(dialog.getByRole('heading', { name: 'Edit role' })).toBeVisible()
@@ -250,7 +250,7 @@ test.describe('Roles Page', () => {
 
     await page
       .getByRole('row', { name: 'Administrator' })
-      .getByRole('button', { name: 'System roles cannot be edited' })
+      .getByRole('button', { name: 'Edit' })
       .click()
 
     const dialog = page.getByRole('dialog')

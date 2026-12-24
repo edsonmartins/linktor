@@ -1,6 +1,6 @@
 'use client'
 
-import { Search, Pencil, Trash2, MoreVertical, CheckCircle, XCircle, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Search, Pencil, Trash2, CheckCircle, XCircle, ChevronLeft, ChevronRight } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -13,12 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
+import { SimpleTooltip } from '@/components/ui/tooltip'
 import { truncate } from '@/lib/utils'
 import type { KnowledgeItem } from '@/types'
 
@@ -135,26 +130,24 @@ export function KnowledgeItemTable({
                     )}
                   </TableCell>
                   <TableCell>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" className="h-8 w-8">
-                          <MoreVertical className="h-4 w-4" />
+                    <div className="flex justify-end gap-1">
+                      <SimpleTooltip content="Edit">
+                        <Button variant="ghost" size="icon" onClick={() => onEdit(item)} aria-label="Edit">
+                          <Pencil className="h-4 w-4" />
                         </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => onEdit(item)}>
-                          <Pencil className="mr-2 h-4 w-4" />
-                          Edit
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
+                      </SimpleTooltip>
+                      <SimpleTooltip content="Delete">
+                        <Button
+                          variant="ghost"
+                          size="icon"
                           onClick={() => onDelete(item)}
+                          aria-label="Delete"
                           className="text-destructive"
                         >
-                          <Trash2 className="mr-2 h-4 w-4" />
-                          Delete
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </SimpleTooltip>
+                    </div>
                   </TableCell>
                 </TableRow>
               ))

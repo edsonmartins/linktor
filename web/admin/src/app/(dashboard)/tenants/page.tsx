@@ -4,11 +4,14 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslations } from 'next-intl'
 import {
+  Ban,
   Building2,
   ChevronLeft,
   ChevronRight,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
 } from 'lucide-react'
 import { Header } from '@/components/layout/header'
@@ -42,6 +45,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { EmptyArt } from '@/components/ui/empty-art'
+import { SimpleTooltip } from '@/components/ui/tooltip'
 import { toastError, toastSuccess } from '@/hooks/use-toast'
 import { ApiError, tenantsApi } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
@@ -230,35 +234,41 @@ export default function TenantsPage() {
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex justify-end gap-1">
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                aria-label={t('actions.edit')}
-                                onClick={() => {
-                                  setEditing(tenant)
-                                  setFormOpen(true)
-                                }}
-                              >
-                                {t('actions.edit')}
-                              </Button>
+                              <SimpleTooltip content={t('actions.edit')}>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label={t('actions.edit')}
+                                  onClick={() => {
+                                    setEditing(tenant)
+                                    setFormOpen(true)
+                                  }}
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </Button>
+                              </SimpleTooltip>
                               {tenant.status === 'active' ? (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  aria-label={t('actions.deactivate')}
-                                  onClick={() => setStatusTarget(tenant)}
-                                >
-                                  {t('actions.deactivate')}
-                                </Button>
+                                <SimpleTooltip content={t('actions.deactivate')}>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={t('actions.deactivate')}
+                                    onClick={() => setStatusTarget(tenant)}
+                                  >
+                                    <Ban className="h-4 w-4" />
+                                  </Button>
+                                </SimpleTooltip>
                               ) : (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  aria-label={t('actions.reactivate')}
-                                  onClick={() => setStatusTarget(tenant)}
-                                >
-                                  {t('actions.reactivate')}
-                                </Button>
+                                <SimpleTooltip content={t('actions.reactivate')}>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={t('actions.reactivate')}
+                                    onClick={() => setStatusTarget(tenant)}
+                                  >
+                                    <RotateCcw className="h-4 w-4" />
+                                  </Button>
+                                </SimpleTooltip>
                               )}
                             </div>
                           </TableCell>

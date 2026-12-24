@@ -18,6 +18,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { SimpleTooltip } from '@/components/ui/tooltip'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -215,15 +216,17 @@ export default function SandboxAllowlistPage() {
                     {formatDate(entry.created_at)}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="text-destructive"
-                      onClick={() => setToRemove(entry)}
-                      aria-label={t('remove')}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
+                    <SimpleTooltip content={t('remove')}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="text-destructive"
+                        onClick={() => setToRemove(entry)}
+                        aria-label={t('remove')}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </SimpleTooltip>
                   </TableCell>
                 </TableRow>
               ))}
