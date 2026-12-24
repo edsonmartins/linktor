@@ -3,13 +3,13 @@ import { setupSuperAdminAuth, makeTenant, makeOwner, mockTenantsBackend } from '
 
 async function openEditDialog(page: Page) {
   await page.goto('/tenants')
-  await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+  await expect(page.getByRole('heading', { name: 'Organizations' })).toBeVisible({ timeout: 15000 })
   await page
     .getByRole('row')
     .filter({ hasText: 'Acme Corp' })
     .getByRole('button', { name: 'Edit' })
     .click()
-  const dialog = page.getByRole('dialog', { name: 'Edit tenant' })
+  const dialog = page.getByRole('dialog', { name: 'Edit organization' })
   await expect(dialog).toBeVisible()
   return dialog
 }
@@ -26,7 +26,7 @@ test.describe('Tenant owner management', () => {
 
     const dialog = await openEditDialog(page)
     const ownerSection = dialog.getByRole('region', { name: 'Owner' })
-    await expect(ownerSection.getByText('This tenant has no owner yet')).toBeVisible()
+    await expect(ownerSection.getByText('This organization has no owner yet')).toBeVisible()
 
     await ownerSection.locator('#owner-name').fill('Dona Maria')
     await ownerSection.locator('#owner-email').fill('maria@empresa.com')
@@ -85,7 +85,7 @@ test.describe('Tenant owner management', () => {
 
     const dialog = await openEditDialog(page)
     const ownerSection = dialog.getByRole('region', { name: 'Owner' })
-    await expect(ownerSection.getByText('This tenant has no owner yet')).toBeVisible()
+    await expect(ownerSection.getByText('This organization has no owner yet')).toBeVisible()
     backend.owners['t-1'] = makeOwner({
       tenant_id: 't-1',
       name: 'Dona Maria',
@@ -97,7 +97,7 @@ test.describe('Tenant owner management', () => {
     await ownerSection.locator('#owner-password').fill('senha-inicial')
     await ownerSection.getByRole('button', { name: 'Create owner' }).click()
 
-    await expect(ownerSection.getByText('This tenant already has an owner')).toBeVisible()
+    await expect(ownerSection.getByText('This organization already has an owner')).toBeVisible()
   })
 
   test('resets the owner password', async ({ page }) => {

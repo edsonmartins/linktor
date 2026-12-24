@@ -36,10 +36,10 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
     const tenantCalls = spyRequests(page, TENANT_API_RE)
 
     await page.goto('/tenants')
-    await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: 'Organizations' })).toBeVisible({ timeout: 15000 })
     await expect(page.getByText('Super Admin', { exact: true })).toBeVisible()
     await expect(page.getByText('superadmin@platform.local', { exact: true })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Tenants' })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Organizations' })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Observability' })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Conversations' })).toHaveCount(0)
     await expect(page.getByRole('link', { name: 'Channels' })).toHaveCount(0)
@@ -57,7 +57,7 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
 
     await page.goto('/conversations')
     await expect(page).toHaveURL(/\/tenants$/, { timeout: 15000 })
-    await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: 'Organizations' })).toBeVisible({ timeout: 15000 })
     expect(tenantCalls).toEqual([])
   })
 
@@ -96,7 +96,7 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
     await page.fill('input[type="password"]', 'super-secret')
     await page.click('button[type="submit"]')
     await expect(page).toHaveURL(/\/tenants$/, { timeout: 15000 })
-    await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: 'Organizations' })).toBeVisible({ timeout: 15000 })
   })
 
   for (const role of ['admin', 'owner'] as const) {
@@ -109,7 +109,7 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
       await expect(page.getByRole('link', { name: 'Conversations' })).toBeVisible({ timeout: 15000 })
       await expect(page.getByRole('link', { name: 'Channels' })).toBeVisible()
       await expect(page.getByRole('link', { name: 'Team' })).toBeVisible()
-      await expect(page.getByRole('link', { name: 'Tenants' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Organizations' })).toHaveCount(0)
       await expect(page.getByRole('link', { name: 'Observability' })).toHaveCount(0)
 
       await page.goto('/tenants')
