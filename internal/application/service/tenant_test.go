@@ -2,9 +2,14 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,4 +110,82 @@ func TestTenantService_GetUsage_NotFound(t *testing.T) {
 	_, err := svc.GetUsage(context.Background(), "nonexistent")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Tenant not found")
+}
+
+// tenantRaceRepo simula a corrida em que outra requisição ganha o INSERT do
+// slug: o repositório devolve conflito tipado, que o serviço deve propagar.
+type tenantRaceRepo struct {
+	repository.TenantRepository
+}
+
+func (tenantRaceRepo) Create(context.Context, *entity.Tenant) error {
+	return apperrors.Conflict("duplicate")
+}
+
+func TestTenantPlatform(t *testing.T) {
+	s, r, _ := setupTenantService()
+	ctx := t.Context()
+	x, err := s.Create(ctx, " Acme ", "acme", nil)
+	require.NoError(t, err)
+	require.NoError(t, uuid.Validate(x.ID))
+	require.Equal(t, "Acme", x.Name)
+	require.Equal(t, entity.PlanFree, x.Plan)
+	require.Equal(t, entity.TenantStatusActive, x.Status)
+	require.Equal(t, entity.GetPlanLimits(entity.PlanFree), x.Limits)
+	require.Equal(t, map[string]string{}, x.Settings)
+	require.Equal(t, x, r.Tenants[x.ID])
+	_, err = s.Create(ctx, "Dup", "acme", nil)
+	require.Equal(t, apperrors.ErrCodeConflict, apperrors.GetAppError(err).Code)
+	race := NewTenantService(tenantRaceRepo{r}, nil, nil, nil)
+	_, err = race.Create(ctx, "Race", "race", nil)
+	require.Equal(t, apperrors.ErrCodeConflict, apperrors.GetAppError(err).Code)
+	xs, n, err := s.List(ctx, repository.NewListParams(), "active", "  ACME ")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	require.Equal(t, []*entity.Tenant{x}, xs)
+	x.Plan = entity.PlanProfessional
+	x.Limits = &entity.TenantLimits{MaxUsers: 73}
+	x.Settings = map[string]string{"old": "stay"}
+	x.UpdatedAt = time.Unix(1, 0)
+	for _, st := range []entity.TenantStatus{"suspended", "active", "cancelled"} {
+		got, err := s.UpdatePlatform(ctx, x.ID, PlatformTenantInput{Status: &st})
+		require.NoError(t, err)
+		require.Equal(t, st, got.Status)
+		require.Equal(t, "acme", got.Slug)
+		require.Equal(t, entity.PlanProfessional, got.Plan)
+		require.Equal(t, &entity.TenantLimits{MaxUsers: 73}, got.Limits)
+		require.Equal(t, map[string]string{"old": "stay"}, got.Settings)
+		require.True(t, got.UpdatedAt.After(time.Unix(1, 0)))
+	}
+	r.ReturnError = apperrors.Internal("offline")
+	_, err = s.Create(ctx, "Busy", "busy", nil)
+	require.ErrorIs(t, err, r.ReturnError)
+	_, err = s.GetPlatform(ctx, x.ID)
+	require.ErrorIs(t, err, r.ReturnError)
+	_, err = s.UpdatePlatform(ctx, x.ID, PlatformTenantInput{})
+	require.ErrorIs(t, err, r.ReturnError)
+	_, _, err = s.List(ctx, repository.NewListParams(), "", "")
+	require.ErrorIs(t, err, r.ReturnError)
+}
+
+func TestTenantPlatformValidation(t *testing.T) {
+	s, r, _ := setupTenantService()
+	for _, v := range [][2]string{
+		{" ", "ok"},
+		{strings.Repeat("é", 256), "ok"},
+		{"X", ""},
+		{"X", "UP"},
+		{"X", "-a"},
+		{"X", "a-"},
+		{"X", "a--b"},
+		{"X", "a_b"},
+		{"X", " a "},
+		{"X", strings.Repeat("a", 101)},
+	} {
+		_, err := s.Create(t.Context(), v[0], v[1], nil)
+		require.True(t, apperrors.IsValidation(err), v)
+	}
+	require.Empty(t, r.Tenants)
+	_, err := s.Create(t.Context(), strings.Repeat("é", 255), strings.Repeat("a", 100), nil)
+	require.NoError(t, err)
 }

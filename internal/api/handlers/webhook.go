@@ -29,6 +29,7 @@ import (
 	"github.com/msgfy/linktor/internal/adapters/teams"
 	"github.com/msgfy/linktor/internal/adapters/telegram"
 	whatsappofficial "github.com/msgfy/linktor/internal/adapters/whatsapp_official"
+	"github.com/msgfy/linktor/internal/api/middleware"
 	appservice "github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
@@ -1296,61 +1297,95 @@ func (h *WebhookHandler) TeamsWebhook(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// TeamsWebhookShared handles the multi-tenant Teams ownership model: one Azure
+// sharedTeamsDelivery is the resolved delivery stashed by PrepareTeamsShared
+// for the terminal TeamsWebhookShared handler.
+type sharedTeamsDelivery struct {
+	channel  *entity.Channel
+	activity teams.Activity
+}
+
+// sharedTeamsKey is the per-request context key for the resolved shared Teams
+// delivery. Set once by PrepareTeamsShared; never re-resolved downstream.
+const sharedTeamsKey = "linktor.teams.delivery"
+
+// PrepareTeamsShared handles the multi-tenant Teams ownership model: one Azure
 // bot app (one Bot Framework messaging endpoint) serves many tenants. There is
 // no channelId in the URL, so the channel is resolved from the request itself —
 // the token's audience (the bot app id) plus the Activity's AAD tenant — and the
-// token is then fully validated against the resolved channel's app id.
+// token is then fully validated against the resolved channel's app id. It then
+// gates the delivery on the tenant being active and stashes the resolved
+// delivery for TeamsWebhookShared, which must be registered after this
+// preparator (and dedup).
+func (h *WebhookHandler) PrepareTeamsShared(tenants repository.TenantRepository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		rawBody, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "failed to read body"})
+			return
+		}
+
+		var activity teams.Activity
+		if err := json.Unmarshal(rawBody, &activity); err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid activity payload"})
+			return
+		}
+
+		// Read the audience UNVERIFIED only to find the channel; the token is fully
+		// validated (JWKS) against that channel's app id below before we trust it.
+		appID := teams.UnverifiedAudience(c.GetHeader("Authorization"))
+		if appID == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bot connector token"})
+			return
+		}
+
+		candidates, err := h.channelRepo.FindAllByType(c.Request.Context(), teams.ChannelType)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "channel lookup failed"})
+			return
+		}
+		// SECURITY (trust boundary of the shared-app model): the Bot Connector JWT
+		// only proves issuer + signature + audience (the shared app_id); it does NOT
+		// cryptographically bind the AAD org tenant, which is read from the request
+		// body (channelData.tenant.id). A holder of any valid token for the shared
+		// app can therefore claim another tenant's id. This is inherent to running a
+		// single multi-tenant bot registration across tenants — tenants that share
+		// one app registration are within ONE trust boundary. For strict per-tenant
+		// isolation, use the per-channel endpoint (/webhooks/teams/:channelId) with a
+		// distinct app registration per tenant. The serviceUrl allowlist in
+		// processTeamsActivity prevents this from escalating into bearer-token
+		// exfiltration regardless.
+		channel := teams.MatchSharedChannel(candidates, appID, activity.AADTenant())
+		if channel == nil {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "no teams channel for this bot/tenant"})
+			return
+		}
+
+		if err := h.teamsValidator.Validate(c.Request.Context(), c.GetHeader("Authorization"), channel.Credentials[teams.CredAppID]); err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid bot connector token"})
+			return
+		}
+
+		if !middleware.AllowWebhookTenant(c, tenants, channel.TenantID) {
+			return
+		}
+
+		// Restore the original bytes so downstream handlers (dedup hash, terminal
+		// handler) see the untouched payload.
+		c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+		c.Set(sharedTeamsKey, sharedTeamsDelivery{channel: channel, activity: activity})
+		c.Next()
+	}
+}
+
+// TeamsWebhookShared is the terminal handler of the shared Teams route: it runs
+// only after PrepareTeamsShared (and dedup) resolved the delivery. It preserves
+// the original log/ack behavior: processing errors are logged away and a 200 is
+// returned so the Bot Connector does not retry storm.
 func (h *WebhookHandler) TeamsWebhookShared(c *gin.Context) {
-	rawBody, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read body"})
-		return
-	}
+	d := c.MustGet(sharedTeamsKey).(sharedTeamsDelivery)
 
-	var activity teams.Activity
-	if err := json.Unmarshal(rawBody, &activity); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid activity payload"})
-		return
-	}
-
-	// Read the audience UNVERIFIED only to find the channel; the token is fully
-	// validated (JWKS) against that channel's app id below before we trust it.
-	appID := teams.UnverifiedAudience(c.GetHeader("Authorization"))
-	if appID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing bot connector token"})
-		return
-	}
-
-	candidates, err := h.channelRepo.FindAllByType(c.Request.Context(), teams.ChannelType)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "channel lookup failed"})
-		return
-	}
-	// SECURITY (trust boundary of the shared-app model): the Bot Connector JWT
-	// only proves issuer + signature + audience (the shared app_id); it does NOT
-	// cryptographically bind the AAD org tenant, which is read from the request
-	// body (channelData.tenant.id). A holder of any valid token for the shared
-	// app can therefore claim another tenant's id. This is inherent to running a
-	// single multi-tenant bot registration across tenants — tenants that share
-	// one app registration are within ONE trust boundary. For strict per-tenant
-	// isolation, use the per-channel endpoint (/webhooks/teams/:channelId) with a
-	// distinct app registration per tenant. The serviceUrl allowlist in
-	// processTeamsActivity prevents this from escalating into bearer-token
-	// exfiltration regardless.
-	channel := teams.MatchSharedChannel(candidates, appID, activity.AADTenant())
-	if channel == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "no teams channel for this bot/tenant"})
-		return
-	}
-
-	if err := h.teamsValidator.Validate(c.Request.Context(), c.GetHeader("Authorization"), channel.Credentials[teams.CredAppID]); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid bot connector token"})
-		return
-	}
-
-	if activity.Type == "message" {
-		if err := h.processTeamsActivity(c.Request.Context(), channel, &activity); err != nil {
+	if d.activity.Type == "message" {
+		if err := h.processTeamsActivity(c.Request.Context(), d.channel, &d.activity); err != nil {
 			_ = err // log-and-continue; ack so the Bot Connector does not retry storm
 		}
 	}

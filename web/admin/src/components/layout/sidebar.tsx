@@ -11,7 +11,7 @@ import { SimpleTooltip } from '@/components/ui/tooltip'
 import { useAuthStore, useUser } from '@/stores/auth-store'
 import { useUIStore, useSidebarCollapsed, useUnreadCount } from '@/stores/ui-store'
 import { VersionsDialog } from './versions-dialog'
-import { isAdmin } from '@/lib/rbac'
+import { isAdmin, isPlatformOnlyRoute, isSuperAdmin } from '@/lib/rbac'
 import { navGroups, settingsItem, type NavItem } from './nav-config'
 
 /**
@@ -30,12 +30,17 @@ export function Sidebar() {
   const unreadCount = useUnreadCount()
   const toggleSidebar = useUIStore((s) => s.toggleSidebar)
 
-  // Hide admin-only entries from non-admin roles (the API enforces this too).
+  // super_admin sees only platform routes; tenant roles never see them.
   const userIsAdmin = isAdmin(user?.role)
+  const userIsSuperAdmin = isSuperAdmin(user?.role)
   const visibleGroups = navGroups
     .map((group) => ({
       ...group,
-      items: group.items.filter((item) => !item.adminOnly || userIsAdmin),
+      items: group.items.filter((item) =>
+        isPlatformOnlyRoute(item.href)
+          ? userIsSuperAdmin
+          : !userIsSuperAdmin && (!item.adminOnly || userIsAdmin)
+      ),
     }))
     .filter((group) => group.items.length > 0)
 
@@ -100,7 +105,11 @@ export function Sidebar() {
       data-collapsed={collapsed || undefined}
     >
       {/* Brand */}
-      <Link href="/dashboard" className="lk-sidebar-brand" aria-label="Linktor">
+      <Link
+        href={userIsSuperAdmin ? '/tenants' : '/dashboard'}
+        className="lk-sidebar-brand"
+        aria-label="Linktor"
+      >
         {/* The mark has wide transparent margins, hence the oversized box. */}
         <Image
           src="/images/logo_linktor_single.png"
@@ -127,7 +136,11 @@ export function Sidebar() {
         ))}
       </nav>
 
-      <div className="border-t border-[var(--sb-divider)] px-2.5 pt-2">{renderItem(settingsItem)}</div>
+      {!userIsSuperAdmin && (
+        <div className="border-t border-[var(--sb-divider)] px-2.5 pt-2">
+          {renderItem(settingsItem)}
+        </div>
+      )}
 
       {/* Who is signed in, versions and logout */}
       <div className="lk-sidebar-user" data-collapsed={collapsed || undefined}>

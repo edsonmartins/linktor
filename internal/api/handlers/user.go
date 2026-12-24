@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"encoding/json"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -70,12 +73,60 @@ type CreateUserRequest struct {
 	Role     string `json:"role" binding:"required,oneof=agent supervisor admin"`
 }
 
+// UnmarshalJSON trims the email before Gin validates it; lowercasing remains
+// the service helper's responsibility. The local type avoids recursing here.
+func (req *CreateUserRequest) UnmarshalJSON(data []byte) error {
+	type payload CreateUserRequest
+	if err := json.Unmarshal(data, (*payload)(req)); err != nil {
+		return err
+	}
+	req.Email = strings.TrimSpace(req.Email)
+	return nil
+}
+
 // UpdateUserRequest represents an update user request
 type UpdateUserRequest struct {
 	Name      *string `json:"name"`
-	Role      *string `json:"role"`
+	Role      *string `json:"role,omitempty" binding:"omitempty,oneof=agent supervisor admin"`
 	AvatarURL *string `json:"avatar_url"`
-	Status    *string `json:"status"`
+	Status    *string `json:"status,omitempty" binding:"omitempty,oneof=active inactive suspended"`
+}
+
+// UnmarshalJSON distinguishes an absent role/status from an explicit null:
+// encoding/json turns both into nil pointers, so null is rejected here, at the
+// HTTP boundary, before the service writes anything.
+func (req *UpdateUserRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name      *string         `json:"name"`
+		Role      json.RawMessage `json:"role"`
+		AvatarURL *string         `json:"avatar_url"`
+		Status    json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	req.Name = raw.Name
+	req.AvatarURL = raw.AvatarURL
+	var err error
+	if req.Role, err = decodeOptionalString(raw.Role, "role"); err != nil {
+		return err
+	}
+	req.Status, err = decodeOptionalString(raw.Status, "status")
+	return err
+}
+
+func decodeOptionalString(raw json.RawMessage, field string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(string(raw)) == "null" {
+		return nil, fmt.Errorf("%s cannot be null", field)
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 // List godoc
@@ -287,9 +338,14 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	// Prevent self-deletion
+	// Self-deletion stays blocked, but the persisted role is consulted first so
+	// an owner gets the 403 owner guard instead of the 400 self-delete error.
 	currentUserID := middleware.GetUserID(c)
 	if id == currentUserID {
+		if _, err := h.userService.GetManageableTenantUser(c.Request.Context(), tenantID, id); err != nil {
+			RespondError(c, err)
+			return
+		}
 		RespondValidationError(c, "Cannot delete your own account", nil)
 		return
 	}

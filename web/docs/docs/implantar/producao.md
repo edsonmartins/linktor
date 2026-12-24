@@ -134,6 +134,7 @@ chmod 600 /opt/linktor/.env
 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | `openssl rand -base64 48` para a senha | Mínimo de 8 caracteres na senha. |
 | `MINIO_BUCKET` | — | `linktor-media` por padrão. |
 | `BACKEND_IMAGE_TAG`, `ADMIN_IMAGE_TAG`, `LANDING_IMAGE_TAG` | — | Tag das imagens. O deploy automatizado reescreve estas linhas. |
+| `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` | — | Opcional. Cria/atualiza o `super_admin` da plataforma no boot (idempotente; mínimo 6 caracteres na senha). |
 | `BACKUP_*` | — | Veja [Backup e atualização](./backup-e-atualizacao.md). |
 
 :::warning `CRYPTO_ENCRYPTION_KEY` não está no `.env.example`
@@ -211,9 +212,14 @@ Git (`deploy/traefik/.gitignore`).
 
 ## 7. Primeiro boot e primeiro usuário
 
-Em modo `release` o backend **não cria dados iniciais**, e a API não tem rota para cadastrar tenant.
-O único caminho que existe no código é ligar o seed no primeiro boot, com `LINKTOR_SEED_DEMO=true`.
-O Compose de produção não repassa essa variável, então use um arquivo de sobreposição temporário:
+Em modo `release` o backend **não cria dados de demonstração**. Para criar o super admin da
+plataforma, defina `SEED_SUPER_ADMIN_EMAIL` e `SEED_SUPER_ADMIN_PASSWORD` no `.env` (mínimo 6
+caracteres na senha); o `docker-compose.prod.yml` as repassa ao backend, que garante um único
+`super_admin` ativo no boot (idempotente, mesmo com base populada). Entre com ele e crie as
+organizações e seus owners pela tela `/tenants`.
+
+O seed de demonstração continua disponível com `LINKTOR_SEED_DEMO=true`. O Compose de produção não
+repassa essa variável, então use um arquivo de sobreposição temporário:
 
 ```yaml title="/opt/linktor/deploy/docker-compose.seed.yml"
 services:

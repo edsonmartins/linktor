@@ -107,6 +107,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/callsignal"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/gateway"
 	"github.com/msgfy/linktor/internal/infrastructure/config"
@@ -168,12 +169,9 @@ func main() {
 	}
 
 	// Seed demo data only outside release mode, unless explicitly enabled.
-	if cfg.Server.Mode != "release" || os.Getenv("LINKTOR_SEED_DEMO") == "true" {
-		if err := db.Seed(context.Background()); err != nil {
-			logger.Error("Failed to seed database: " + err.Error())
-		}
-	} else {
-		logger.Info("Skipping demo database seed in release mode")
+	demo := cfg.Server.Mode != "release" || os.Getenv("LINKTOR_SEED_DEMO") == "true"
+	if err := seedStartup(context.Background(), db, demo); err != nil {
+		logger.Error("Failed to seed database: " + err.Error())
 	}
 
 	// Initialize NATS (optional - will work without it but messaging features disabled)
@@ -230,7 +228,7 @@ func main() {
 	// Initialize services
 	logger.Info("Initializing services...")
 	normalizer := service.NewMessageNormalizer()
-	authService := service.NewAuthService(userRepo, &cfg.JWT)
+	authService := service.NewAuthService(userRepo, &cfg.JWT, tenantRepo)
 	userService := service.NewUserService(userRepo, tenantRepo)
 	apiKeyService := service.NewAPIKeyService(apiKeyRepo)
 
@@ -466,6 +464,9 @@ func main() {
 		// observability log store so the admin channel-log viewer shows why a
 		// message did or did not reach the channel.
 		outboundWorker.SetChannelLogger(channelActivityLogger{svc: observabilityService, source: entity.LogSourceChannel})
+		// Tenant inactive guard for outbound delivery: consulted before each
+		// delivery; an inactive tenant is not retried.
+		outboundWorker.SetTenantChecker(service.TenantAccess{Repo: tenantRepo})
 		if mediaSigner != nil {
 			outboundWorker.SetMediaURLSigner(mediaSigner.SignURL)
 		}
@@ -637,7 +638,7 @@ func main() {
 	conversationHandler := handlers.NewConversationHandler(conversationService, escalateConversationUC)
 
 	// Create message service and handler
-	messageService := service.NewMessageService(messageRepo, conversationRepo, channelRepo, contactRepo, producer)
+	messageService := service.NewMessageService(messageRepo, conversationRepo, channelRepo, contactRepo, producer, tenantRepo)
 	// Synchronous sandbox recipient check (UX): the API rejects immediately;
 	// the authoritative guard remains in the outbound delivery funnel.
 	messageService.SetSandboxAllowlist(sandboxAllowlistRepo)
@@ -900,7 +901,7 @@ func main() {
 	// Create VRE handler (if VRE service is available)
 	var vreHandler *handlers.VREHandler
 	if vreService != nil {
-		vreHandler = handlers.NewVREHandler(vreService, producer)
+		vreHandler = handlers.NewVREHandler(vreService, producer, channelRepo)
 	}
 
 	// Create OAuth handler
@@ -938,7 +939,7 @@ func main() {
 	// Initialize Agent WebSocket Hub
 	logger.Info("Starting Agent WebSocket Hub...")
 	agentHub := handlers.GetAgentHub()
-	wsHandler := handlers.NewWebSocketHandler(agentHub, cfg.JWT.Secret)
+	wsHandler := handlers.NewWebSocketHandler(agentHub)
 
 	// Start message consumers (only if NATS is available)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1271,539 +1272,55 @@ func main() {
 		api.GET("/media/*key", authMiddleware.OptionalAuthenticate(), mediaHandler.Serve)
 
 		// Webhook routes (auth via signature verification)
-		webhooks := api.Group("/webhooks")
-		if rateLimiter != nil {
-			webhooks.Use(rateLimiter.LimitByKey(func(c *gin.Context) string {
-				return "webhook:" + c.ClientIP()
-			}))
-		}
-		if rateLimiter != nil {
-			webhookDedup := middleware.NewWebhookDedup(rateRedis, 6*time.Hour)
-			webhooks.Use(webhookDedup.Middleware("global"))
-			logger.Info("Webhook deduplication enabled (Redis-backed, 6h TTL)")
-		}
-		{
-			webhooks.Any("/whatsapp/:channelId", webhookHandler.WhatsAppWebhook)
-			webhooks.POST("/direto/:channelId", webhookHandler.DiretoWebhook)
-			webhooks.POST("/telegram/:channelId", webhookHandler.TelegramWebhook)
-			webhooks.POST("/teams/:channelId", webhookHandler.TeamsWebhook)
-			// Multi-tenant Teams: one shared Bot Framework messaging endpoint (no
-			// channelId) resolves the channel from the token audience + AAD tenant.
-			webhooks.POST("/teams", webhookHandler.TeamsWebhookShared)
-			webhooks.POST("/slack/:channelId", webhookHandler.SlackWebhook)
-			webhooks.Any("/twilio/:channelId", webhookHandler.TwilioWebhook)
-			webhooks.Any("/sms/:channelId", webhookHandler.TwilioWebhook) // Alias for Twilio
-			webhooks.Any("/facebook/:channelId", webhookHandler.FacebookWebhook)
-			webhooks.Any("/messenger/:channelId", webhookHandler.FacebookWebhook) // Alias for Facebook
-			webhooks.Any("/instagram/:channelId", webhookHandler.InstagramWebhook)
-			webhooks.Any("/rcs/:channelId", webhookHandler.RCSWebhook)
-			webhooks.Any("/voice/:channelId", webhookHandler.VoiceWebhook)
-			webhooks.Any("/email/:channelId", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/sendgrid", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/mailgun", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/ses", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/postmark", webhookHandler.EmailWebhook)
-			webhooks.POST("/generic/:channelId", webhookHandler.GenericWebhook)
-			webhooks.POST("/status/:channelId", webhookHandler.StatusCallback)
+		registerWebhookRoutes(api, rateLimiter, rateRedis, channelRepo, tenantRepo, webhookHandler, paymentsHandler, callingHandler, ctwaHandler)
 
-			// WhatsApp-specific webhooks
-			webhooks.POST("/payments/:channelId", paymentsHandler.HandleWebhook)
-			webhooks.POST("/calls/:channelId", callingHandler.HandleWebhook)
-			webhooks.POST("/ctwa/:channelId", ctwaHandler.ProcessReferralWebhook)
-		}
-
-		// Protected routes
-		protected := api.Group("")
-		protected.Use(authMiddleware.Authenticate())
-		if apiRateLimiter != nil {
-			protected.Use(apiRateLimiter.Limit())
-		}
-		{
-			// User info
-			protected.GET("/me", authHandler.Me)
-			protected.PUT("/me", authHandler.UpdateMe)
-			protected.PUT("/me/password", authHandler.ChangePassword)
-
-			// WebChat widget token: an authenticated backend mints a short-lived
-			// signed token for its browser widget, which then opens the public
-			// /ws/:channelId WebSocket. Enforcement is opt-in: the WS handler only
-			// requires a token when the channel has a widget_secret configured.
-			protected.POST("/webchat/:channelId/widget-token", func(c *gin.Context) {
-				tenantID := middleware.MustGetTenantID(c)
-				if tenantID == "" {
-					return
-				}
-				ch, err := channelService.GetByTenantAndID(c.Request.Context(), tenantID, c.Param("channelId"))
-				if err != nil {
-					handlers.RespondError(c, err)
-					return
-				}
-				if ch.Type != entity.ChannelTypeWebChat {
-					c.JSON(http.StatusBadRequest, gin.H{"error": "not a webchat channel"})
-					return
-				}
-				secret := ch.Config["widget_secret"]
-				if secret == "" {
-					secret = ch.Credentials["widget_secret"]
-				}
-				if secret == "" {
-					c.JSON(http.StatusBadRequest, gin.H{"error": "widget_secret not configured for this channel"})
-					return
-				}
-				tok, err := webchat.IssueWidgetToken(ch.ID, secret, webchat.DefaultWidgetTokenTTL, time.Now())
-				if err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue widget token"})
-					return
-				}
-				c.JSON(http.StatusOK, gin.H{"token": tok, "expires_in": int(webchat.DefaultWidgetTokenTTL.Seconds())})
-			})
-
-			// Media URLs: issue signed (expiring) URLs for stored media, and
-			// revoke a key or a tenant/channel prefix for good.
-			protected.POST("/media/sign", authMiddleware.RequireScope(middleware.ScopeConversationsRead), mediaHandler.Sign)
-			protected.POST("/media/revoke", authMiddleware.RequireRole("admin", "owner", middleware.APIKeyRole), authMiddleware.RequireScope(middleware.ScopeConversationsWrite), auditMw.Record(), mediaHandler.Revoke)
-
-			// Tenant/Organization
-			protected.GET("/tenant", tenantHandler.Get)
-			protected.PUT("/tenant", authMiddleware.RequireRole("admin", "owner"), auditMw.Record(), tenantHandler.Update)
-			protected.GET("/tenant/usage", tenantHandler.GetUsage)
-
-			// Conversations
-			conversations := protected.Group("/conversations")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			conversations.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeConversationsRead, middleware.ScopeConversationsWrite))
-			{
-				conversations.GET("", conversationHandler.List)
-				conversations.POST("", conversationHandler.Create)
-				conversations.GET("/:id", conversationHandler.Get)
-				conversations.PUT("/:id", conversationHandler.Update)
-				// Exclusão é irreversível e leva as mensagens por cascata, então
-				// não basta o escopo do grupo: agente não apaga (seu papel tem
-				// read+update em conversations), e a chamada fica no log de
-				// auditoria. O grupo audita só esta rota — auditar o grupo todo
-				// registraria cada mensagem enviada.
-				conversations.DELETE("/:id",
-					authMiddleware.RequireRole("admin", "owner", "supervisor", middleware.APIKeyRole),
-					auditMw.Record(),
-					conversationHandler.Delete)
-				conversations.POST("/:id/assign", conversationHandler.Assign)
-				conversations.POST("/:id/resolve", conversationHandler.Resolve)
-				conversations.POST("/:id/reopen", conversationHandler.Reopen)
-				conversations.GET("/:id/escalation-context", conversationHandler.GetEscalationContext)
-				conversations.POST("/:id/escalate", conversationHandler.Escalate)
-				// Messages within a conversation
-				conversations.GET("/:id/messages", messageHandler.List)
-				// Outbound message actions all require the messages:send scope for
-				// API-key callers: sending a message, reacting to one, and uploading
-				// media to attach to an outgoing message.
-				conversations.POST("/:id/messages", authMiddleware.RequireScope(middleware.ScopeMessagesSend), messageHandler.Send)
-				conversations.POST("/:id/messages/:messageId/reactions", authMiddleware.RequireScope(middleware.ScopeMessagesSend), messageHandler.SendReaction)
-				// Upload media to attach to an outgoing message. Kept off the
-				// /messages/:messageId path so the static segment doesn't collide
-				// with the :messageId wildcard in gin's route tree.
-				conversations.POST("/:id/attachments", authMiddleware.RequireScope(middleware.ScopeMessagesSend), attachmentHandler.Upload)
-			}
-
-			// Messages (direct access by ID)
-			protected.GET("/messages/:id", messageHandler.Get)
-			// Envio direto (canal + destinatário), sem que o chamador precise
-			// conhecer uma conversa. Fica fora do grupo /conversations de
-			// propósito: exige messages:send, não conversations:write — enviar
-			// uma mensagem não deve conceder permissão de editar conversas.
-			protected.POST("/messages/send", authMiddleware.RequireScope(middleware.ScopeMessagesSend), messageHandler.SendDirect)
-			// Envio a um JID de grupo. Registrada aqui, e não no grupo /channels,
-			// porque lá herdava channels:write: enviar mensagem passava a exigir
-			// (e implicitamente conceder) permissão para editar canais.
-			protected.POST("/channels/:id/groups/:groupId/messages",
-				authMiddleware.RequireScope(middleware.ScopeMessagesSend),
-				auditMw.Record(),
-				groupHandler.SendMessage)
-
-			// Contacts
-			contacts := protected.Group("/contacts")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			contacts.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeContactsRead, middleware.ScopeContactsWrite))
-			contacts.Use(auditMw.Record())
-			{
-				contacts.GET("", contactHandler.List)
-				contacts.POST("", contactHandler.Create)
-				contacts.GET("/:id", contactHandler.Get)
-				contacts.PUT("/:id", contactHandler.Update)
-				contacts.DELETE("/:id", contactHandler.Delete)
-				contacts.POST("/:id/identities", contactHandler.AddIdentity)
-				contacts.DELETE("/:id/identities/:identityId", contactHandler.RemoveIdentity)
-			}
-
-			// Channels
-			channels := protected.Group("/channels")
-			channels.Use(auditMw.Record())
-			// API-key scope gate (no-op for human/JWT callers): GET needs
-			// channels:read, mutations need channels:write. Applied at the group
-			// so every channel route — present and future — is covered.
-			channels.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeChannelsRead, middleware.ScopeChannelsWrite))
-			{
-				channels.GET("", channelHandler.List)
-				channels.POST("", channelHandler.Create)
-				// Specific routes must come before generic /:id
-				channels.POST("/reencrypt", authMiddleware.RequireRole("admin", "owner"), channelHandler.Reencrypt)
-				channels.POST("/test", channelHandler.TestConnection)
-				channels.POST("/test-whatsapp", channelHandler.TestWhatsAppConnection)
-				channels.POST("/test-telegram", channelHandler.TestTelegramConnection)
-				channels.POST("/test-twilio", channelHandler.TestTwilioConnection)
-				channels.POST("/test-facebook", channelHandler.TestFacebookConnection)
-				channels.POST("/test-instagram", channelHandler.TestInstagramConnection)
-				channels.POST("/test-teams", channelHandler.TestTeamsConnection)
-				channels.POST("/test-slack", channelHandler.TestSlackConnection)
-				channels.POST("/test-mattermost", channelHandler.TestMattermostConnection)
-				channels.POST("/test-email", channelHandler.TestEmailConnection)
-				channels.PUT("/:id/status", channelHandler.UpdateStatus)
-				channels.PUT("/:id/enabled", channelHandler.UpdateEnabled)
-				channels.POST("/:id/connect", channelHandler.Connect)
-				channels.POST("/:id/pair", channelHandler.RequestPairCode)
-				channels.POST("/:id/passkey/response", channelHandler.SubmitPasskeyResponse)
-				channels.POST("/:id/disconnect", channelHandler.Disconnect)
-				channels.POST("/:id/bridge-token", authMiddleware.RequireRole("admin", "owner"), channelHandler.GenerateBridgeToken)
-				channels.GET("/:id/bridge-health", func(c *gin.Context) {
-					tenantID := middleware.MustGetTenantID(c)
-					if tenantID == "" {
-						return
-					}
-					if _, err := channelService.GetByTenantAndID(c.Request.Context(), tenantID, c.Param("id")); err != nil {
-						handlers.RespondError(c, err)
-						return
-					}
-					c.JSON(http.StatusOK, gatewayHandler.HealthForChannel(c.Param("id")))
-				})
-				// A agenda do aparelho pareado. Antes das rotas genéricas de
-				// `/:id`, como as demais específicas deste bloco.
-				channels.GET("/:id/contacts", channelHandler.ListDeviceContacts)
-				// A foto de um contato, consultada na sessão do WhatsApp do canal.
-				// Dado de contato: pede contacts:read além do channels:read do grupo.
-				channels.GET("/:id/contacts/:contact/avatar",
-					authMiddleware.RequireScope(middleware.ScopeContactsRead),
-					channelHandler.GetContactAvatar)
-				// A rota de envio a grupo (POST /:id/groups/:groupId/messages) é
-				// registrada fora deste grupo, com messages:send — ver acima.
-				// WhatsApp Coexistence routes
-				channels.GET("/:id/coexistence-status", waEmbeddedSignupHandler.GetCoexistenceStatus)
-				channels.POST("/:id/subscribe-echoes", waEmbeddedSignupHandler.SubscribeMessageEchoes)
-				// Generic routes last
-				channels.GET("/:id", channelHandler.Get)
-				channels.PUT("/:id", channelHandler.Update)
-				channels.DELETE("/:id", channelHandler.Delete)
-			}
-
-			// OAuth routes for Facebook/Instagram
-			oauth := protected.Group("/oauth")
-			{
-				// Facebook OAuth
-				oauth.POST("/facebook/login", oauthHandler.FacebookLogin)
-				oauth.POST("/facebook/callback", oauthHandler.FacebookCallback)
-
-				// Instagram OAuth
-				oauth.POST("/instagram/login", oauthHandler.InstagramLogin)
-				oauth.POST("/instagram/callback", oauthHandler.InstagramCallback)
-
-				// WhatsApp Embedded Signup (Coexistence)
-				waEmbedded := oauth.Group("/whatsapp/embedded-signup")
-				{
-					waEmbedded.POST("/start", waEmbeddedSignupHandler.StartEmbeddedSignup)
-					waEmbedded.POST("/callback", waEmbeddedSignupHandler.CompleteEmbeddedSignup)
-					waEmbedded.POST("/create-channel", waEmbeddedSignupHandler.CreateCoexistenceChannel)
-				}
-
-				// Channel creation from OAuth
-				oauth.POST("/channels", oauthHandler.CreateChannel)
-
-				// Token refresh
-				oauth.POST("/refresh", oauthHandler.RefreshToken)
-			}
-
-			// Bots
-			bots := protected.Group("/bots")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			bots.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeBotsRead, middleware.ScopeBotsWrite))
-			{
-				bots.GET("", botHandler.List)
-				bots.POST("", botHandler.Create)
-				bots.GET("/:id", botHandler.Get)
-				bots.PUT("/:id", botHandler.Update)
-				bots.DELETE("/:id", botHandler.Delete)
-				bots.POST("/:id/activate", botHandler.Activate)
-				bots.POST("/:id/deactivate", botHandler.Deactivate)
-				bots.POST("/:id/channels", botHandler.AssignChannel)
-				bots.DELETE("/:id/channels/:channelId", botHandler.UnassignChannel)
-				bots.PUT("/:id/config", botHandler.UpdateConfig)
-				bots.POST("/:id/escalation-rules", botHandler.AddEscalationRule)
-				bots.POST("/:id/test", botHandler.Test)
-			}
-
-			// AI
-			registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)
-
-			// Knowledge Bases
-			knowledge := protected.Group("/knowledge-bases")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			knowledge.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeKnowledgeRead, middleware.ScopeKnowledgeWrite))
-			{
-				knowledge.GET("", knowledgeHandler.ListKnowledgeBases)
-				knowledge.POST("", knowledgeHandler.CreateKnowledgeBase)
-				knowledge.GET("/:id", knowledgeHandler.GetKnowledgeBase)
-				knowledge.PUT("/:id", knowledgeHandler.UpdateKnowledgeBase)
-				knowledge.DELETE("/:id", knowledgeHandler.DeleteKnowledgeBase)
-				knowledge.GET("/:id/items", knowledgeHandler.ListItems)
-				knowledge.POST("/:id/items", knowledgeHandler.AddItem)
-				knowledge.POST("/:id/items/bulk", knowledgeHandler.BulkAddItems)
-				knowledge.GET("/:id/items/:itemId", knowledgeHandler.GetItem)
-				knowledge.PUT("/:id/items/:itemId", knowledgeHandler.UpdateItem)
-				knowledge.DELETE("/:id/items/:itemId", knowledgeHandler.DeleteItem)
-				knowledge.POST("/:id/search", knowledgeHandler.Search)
-				knowledge.POST("/:id/regenerate-embeddings", knowledgeHandler.RegenerateEmbeddings)
-			}
-
-			// Observability
-			observability := protected.Group("/observability")
-			observability.Use(authMiddleware.RequireRole("admin", "owner"))
-			{
-				observability.GET("/logs", observabilityHandler.GetLogs)
-				observability.POST("/logs/cleanup", observabilityHandler.CleanupLogs)
-				observability.GET("/queue", observabilityHandler.GetQueueStats)
-				observability.GET("/queue/:stream", observabilityHandler.GetStreamInfo)
-				observability.POST("/queue/reset-consumer", observabilityHandler.ResetConsumer)
-				observability.GET("/stats", observabilityHandler.GetSystemStats)
-				observability.GET("/whatsapp-version", handlers.GetWhatsAppClientVersion)
-				observability.POST("/whatsapp-version/check", handlers.CheckWhatsAppClientVersion)
-			}
-
-			// Flows (Conversational Decision Trees)
-			flows := protected.Group("/flows")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			flows.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeFlowsRead, middleware.ScopeFlowsWrite))
-			{
-				flows.GET("", flowHandler.List)
-				flows.POST("", flowHandler.Create)
-				flows.GET("/:id", flowHandler.Get)
-				flows.PUT("/:id", flowHandler.Update)
-				flows.DELETE("/:id", flowHandler.Delete)
-				flows.POST("/:id/activate", flowHandler.Activate)
-				flows.POST("/:id/deactivate", flowHandler.Deactivate)
-				flows.POST("/:id/test", flowHandler.Test)
-			}
-
-			// WhatsApp Templates
-			templates := protected.Group("/templates")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			templates.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeTemplatesRead, middleware.ScopeTemplatesWrite))
-			{
-				templates.GET("", templateHandler.List)
-				templates.POST("", templateHandler.Create)
-				templates.DELETE("", templateHandler.BulkDelete)
-				templates.GET("/library", templateHandler.ListLibrary)
-				templates.POST("/library", templateHandler.CreateFromLibrary)
-				templates.GET("/:id", templateHandler.Get)
-				templates.PATCH("/:id", templateHandler.Edit)
-				templates.DELETE("/:id", templateHandler.Delete)
-				templates.POST("/:id/refresh", templateHandler.Refresh)
-				templates.POST("/sync/:channelId", templateHandler.Sync)
-				templates.GET("/namespace/:channel_id", templateHandler.FetchNamespace)
-			}
-
-			// Analytics
-			analyticsRoutes := protected.Group("/analytics")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			analyticsRoutes.Use(authMiddleware.RequireScope(middleware.ScopeAnalyticsRead))
-			{
-				analyticsRoutes.GET("/overview", analyticsHandler.GetOverview)
-				analyticsRoutes.GET("/conversations", analyticsHandler.GetConversations)
-				analyticsRoutes.GET("/flows", analyticsHandler.GetFlows)
-				analyticsRoutes.GET("/escalations", analyticsHandler.GetEscalations)
-				analyticsRoutes.GET("/channels", analyticsHandler.GetChannels)
-			}
-
-			// WhatsApp Analytics (per-channel)
-			waAnalytics := protected.Group("/channels/:id/analytics")
-			{
-				waAnalytics.GET("/conversations", whatsappAnalyticsHandler.GetConversationAnalytics)
-				waAnalytics.GET("/phone", whatsappAnalyticsHandler.GetPhoneNumberAnalytics)
-				waAnalytics.GET("/templates/:templateId", whatsappAnalyticsHandler.GetTemplateAnalytics)
-				waAnalytics.GET("/stats", whatsappAnalyticsHandler.GetAggregatedStats)
-				waAnalytics.GET("/export", whatsappAnalyticsHandler.ExportAnalytics)
-				waAnalytics.GET("/dashboard", whatsappAnalyticsHandler.GetDashboardData)
-			}
-
-			// WhatsApp Flows (Meta API)
-			waFlows := protected.Group("/whatsapp/flows")
-			{
-				waFlows.POST("", whatsappFlowsHandler.CreateFlow)
-				waFlows.PUT("/:id", whatsappFlowsHandler.UpdateFlow)
-				waFlows.DELETE("/:id", whatsappFlowsHandler.DeleteFlow)
-				waFlows.POST("/:id/publish", whatsappFlowsHandler.PublishFlow)
-				waFlows.GET("/:id/preview", whatsappFlowsHandler.GetFlowPreview)
-				waFlows.POST("/sync", whatsappFlowsHandler.SyncFlows)
-			}
-
-			// Orders (commerce)
-			orderRoutes := protected.Group("/orders")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			orderRoutes.Use(authMiddleware.RequireScopeByMethod(middleware.ScopeOrdersRead, middleware.ScopeOrdersWrite))
-			{
-				orderRoutes.GET("", orderHandler.ListOrders)
-				orderRoutes.GET("/stats", orderHandler.GetOrderStats)
-				orderRoutes.GET("/:orderId", orderHandler.GetOrder)
-				orderRoutes.GET("/:orderId/history", orderHandler.GetOrderHistory)
-				orderRoutes.PATCH("/:orderId/status", orderHandler.UpdateOrderStatus)
-				orderRoutes.PATCH("/:orderId/shipping", orderHandler.UpdateShipping)
-				orderRoutes.POST("/:orderId/cancel", orderHandler.CancelOrder)
-			}
-			protected.GET("/customers/:phone/orders", orderHandler.GetCustomerOrders)
-
-			// Payments (per-channel)
-			paymentsRoutes := protected.Group("/channels/:id/payments")
-			{
-				paymentsRoutes.POST("", paymentsHandler.CreatePayment)
-				paymentsRoutes.GET("/stats", paymentsHandler.GetPaymentStats)
-				paymentsRoutes.GET("/:paymentId", paymentsHandler.GetPayment)
-				paymentsRoutes.GET("/reference/:referenceId", paymentsHandler.GetPaymentByReference)
-				paymentsRoutes.POST("/:paymentId/refund", paymentsHandler.ProcessRefund)
-				paymentsRoutes.GET("/customer/:phone", paymentsHandler.GetCustomerPayments)
-			}
-
-			// Calling (per-channel)
-			callingRoutes := protected.Group("/channels/:id/calls")
-			{
-				callingRoutes.GET("", callingHandler.GetRecentCalls)
-				callingRoutes.POST("", callingHandler.InitiateCall)
-				callingRoutes.GET("/stats", callingHandler.GetCallStats)
-				callingRoutes.GET("/phone/:phone", callingHandler.GetCallsByPhone)
-				callingRoutes.GET("/:callId", callingHandler.GetCall)
-				callingRoutes.POST("/:callId/end", callingHandler.EndCall)
-				callingRoutes.GET("/:callId/quality", callingHandler.GetCallQuality)
-				callingRoutes.GET("/:callId/recording", callingHandler.GetCallRecording)
-				// Recusa de chamada que toca num aparelho conectado (bridge ou
-				// sessão embutida); a API oficial tem fluxo próprio.
-				callingRoutes.POST("/:callId/reject", rejectCallHandler(channelService, callTracker))
-			}
-
-			// CTWA (Click-to-WhatsApp Ads)
-			ctwaRoutes := protected.Group("/channels/:id/ctwa")
-			{
-				ctwaRoutes.GET("/stats", ctwaHandler.GetStats)
-				ctwaRoutes.GET("/dashboard", ctwaHandler.GetDashboard)
-				ctwaRoutes.GET("/report", ctwaHandler.GenerateReport)
-				ctwaRoutes.GET("/top-ads", ctwaHandler.GetTopAds)
-				ctwaRoutes.GET("/free-window/:phone", ctwaHandler.GetFreeWindow)
-				ctwaRoutes.GET("/referrals/:referralId", ctwaHandler.GetReferral)
-				ctwaRoutes.GET("/referrals/phone/:phone", ctwaHandler.GetReferralByPhone)
-				ctwaRoutes.GET("/referrals/:referralId/conversions", ctwaHandler.GetConversionsByReferral)
-				ctwaRoutes.GET("/campaigns/:campaignId/referrals", ctwaHandler.GetReferralsByCampaign)
-				ctwaRoutes.POST("/conversions", ctwaHandler.TrackConversion)
-				ctwaRoutes.GET("/conversions/:conversionId", ctwaHandler.GetConversion)
-			}
-
-			// VRE (Visual Response Engine)
-			if vreHandler != nil {
-				vreRoutes := protected.Group("/vre")
-				{
-					vreRoutes.POST("/render", vreHandler.Render)
-					vreRoutes.POST("/render-and-send", vreHandler.RenderAndSend)
-					vreRoutes.GET("/templates", vreHandler.ListTemplates)
-					vreRoutes.GET("/templates/:id/preview", vreHandler.PreviewTemplate)
-					vreRoutes.POST("/templates/:id", vreHandler.UploadTemplate)
-					vreRoutes.GET("/config", vreHandler.GetBrandConfig)
-					vreRoutes.PUT("/config", vreHandler.UpdateBrandConfig)
-					vreRoutes.DELETE("/cache", vreHandler.InvalidateCache)
-				}
-			}
-
-			// User management (admin only)
-			users := protected.Group("/users")
-			users.Use(authMiddleware.RequireRole("admin", "owner"))
-			users.Use(auditMw.Record())
-			{
-				users.GET("", userHandler.List)
-				users.POST("", userHandler.Create)
-				users.GET("/:id", userHandler.Get)
-				users.PUT("/:id", userHandler.Update)
-				users.DELETE("/:id", userHandler.Delete)
-			}
-
-			// API keys (admin only)
-			apiKeys := protected.Group("/api-keys")
-			apiKeys.Use(authMiddleware.RequireRole("admin", "owner"))
-			{
-				apiKeys.GET("", apiKeyHandler.List)
-				apiKeys.POST("", apiKeyHandler.Create)
-				apiKeys.DELETE("/:id", apiKeyHandler.Delete)
-			}
-
-			// Canned responses (quick replies)
-			canned := protected.Group("/canned-responses")
-			{
-				canned.GET("", cannedHandler.List)
-				canned.POST("", permission.Require(entity.ResourceCanned, entity.ActionCreate), cannedHandler.Create)
-				canned.GET("/use/:shortcut", cannedHandler.Use)
-				canned.GET("/:id", cannedHandler.Get)
-				canned.PUT("/:id", permission.Require(entity.ResourceCanned, entity.ActionUpdate), cannedHandler.Update)
-				canned.DELETE("/:id", permission.Require(entity.ResourceCanned, entity.ActionDelete), cannedHandler.Delete)
-			}
-
-			// RBAC roles (admin only)
-			roles := protected.Group("/roles")
-			roles.Use(authMiddleware.RequireRole("admin", "owner"))
-			{
-				roles.GET("/catalog", roleHandler.Catalog)
-				roles.GET("", roleHandler.List)
-				roles.POST("", roleHandler.Create)
-				roles.GET("/:id", roleHandler.Get)
-				roles.PUT("/:id", roleHandler.Update)
-				roles.DELETE("/:id", roleHandler.Delete)
-			}
-
-			// Tenant operational settings (assignment + SLA)
-			settings := protected.Group("/settings")
-			{
-				settings.GET("", settingsHandler.Get)
-				settings.PUT("", authMiddleware.RequireRole("admin", "owner"), settingsHandler.Update)
-				settings.GET("/ai-providers", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.List)
-				settings.PUT("/ai-providers/:provider/token", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.SetToken)
-				settings.DELETE("/ai-providers/:provider/token", authMiddleware.RequireRole("admin", "owner"), aiProviderCredentialHandler.DeleteToken)
-			}
-			// Auto-assign a conversation to an available agent now
-			protected.POST("/conversations/:id/auto-assign", settingsHandler.AutoAssign)
-
-			// Audit trail (admin only)
-			audit := protected.Group("/audit-logs")
-			audit.Use(authMiddleware.RequireRole("admin", "owner"))
-			{
-				audit.GET("", auditHandler.List)
-			}
-
-			// Sandbox recipient allowlist (INV-017). Admin only: the allowlist
-			// is the security boundary keeping synthetic traffic away from real
-			// recipients, so editing it is a privileged operation.
-			sandboxAllowlist := protected.Group("/sandbox/allowlist")
-			sandboxAllowlist.Use(authMiddleware.RequireRole("admin", "owner"))
-			{
-				sandboxAllowlist.GET("", sandboxAllowlistHandler.List)
-				sandboxAllowlist.POST("", sandboxAllowlistHandler.Add)
-				sandboxAllowlist.DELETE("/:id", sandboxAllowlistHandler.Remove)
-			}
-
-			// Bulk campaigns
-			campaigns := protected.Group("/campaigns")
-			{
-				campaigns.GET("", campaignHandler.List)
-				campaigns.POST("", permission.Require(entity.ResourceCampaigns, entity.ActionCreate), campaignHandler.Create)
-				campaigns.GET("/:id", campaignHandler.Get)
-				campaigns.GET("/:id/recipients", campaignHandler.ListRecipients)
-				campaigns.POST("/:id/start", permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), campaignHandler.Start)
-				campaigns.POST("/:id/retry", permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), campaignHandler.Retry)
-				campaigns.POST("/:id/cancel", permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), campaignHandler.Cancel)
-			}
-		}
-
-		// Agent WebSocket (JWT via query param)
-		protected.GET("/ws", wsHandler.HandleConnection)
+		// Protected routes: shared authentication, rate limit and tenant guard.
+		// Platform routes (specs 02/05, e.g. /admin/tenants) mount on
+		// groups.platform, which inherits auth + role + platform-scope guards.
+		groups := registerAccessGroups(api, authMiddleware, apiRateLimiter, authHandler, observabilityHandler, handlers.NewAdminTenantHandler(tenantService))
+		registerOwnerRoutes(groups.platform, handlers.NewPlatformOwnerHandler(userService))
+		registerTenantRoutes(groups.protected, tenantRouteDeps{
+			aiHandler:                   aiHandler,
+			aiProviderCredentialHandler: aiProviderCredentialHandler,
+			analyticsHandler:            analyticsHandler,
+			apiKeyHandler:               apiKeyHandler,
+			attachmentHandler:           attachmentHandler,
+			auditHandler:                auditHandler,
+			auditMw:                     auditMw,
+			authMiddleware:              authMiddleware,
+			botHandler:                  botHandler,
+			callingHandler:              callingHandler,
+			callTracker:                 callTracker,
+			campaignHandler:             campaignHandler,
+			cannedHandler:               cannedHandler,
+			channelHandler:              channelHandler,
+			channelService:              channelService,
+			contactHandler:              contactHandler,
+			conversationHandler:         conversationHandler,
+			ctwaHandler:                 ctwaHandler,
+			flowHandler:                 flowHandler,
+			gatewayHandler:              gatewayHandler,
+			groupHandler:                groupHandler,
+			knowledgeHandler:            knowledgeHandler,
+			mediaHandler:                mediaHandler,
+			messageHandler:              messageHandler,
+			oauthHandler:                oauthHandler,
+			orderHandler:                orderHandler,
+			paymentsHandler:             paymentsHandler,
+			permission:                  permission,
+			roleHandler:                 roleHandler,
+			sandboxAllowlistHandler:     sandboxAllowlistHandler,
+			settingsHandler:             settingsHandler,
+			templateHandler:             templateHandler,
+			tenantHandler:               tenantHandler,
+			tenantRepo:                  tenantRepo,
+			userHandler:                 userHandler,
+			vreHandler:                  vreHandler,
+			waEmbeddedSignupHandler:     waEmbeddedSignupHandler,
+			whatsappAnalyticsHandler:    whatsappAnalyticsHandler,
+			whatsappFlowsHandler:        whatsappFlowsHandler,
+			wsHandler:                   wsHandler,
+		})
 	}
 
 	// Serve static widget files
@@ -1872,6 +1389,633 @@ func main() {
 	}
 
 	logger.Info("Server exited properly")
+}
+
+// seedStartup seeds the demo dataset outside release mode; release deployments
+// only get the platform bootstrap (super admin), never demo data.
+func seedStartup(ctx context.Context, db *database.PostgresDB, demo bool) error {
+	if demo {
+		return db.Seed(ctx)
+	}
+	logger.Info("Skipping demo database seed in release mode")
+	return db.SeedSuperAdmin(ctx)
+}
+
+type accessGroups struct {
+	platform  *gin.RouterGroup
+	protected *gin.RouterGroup
+}
+
+// registerAccessGroups builds the authenticated route groups under api:
+// profile routes plus the platform group (super_admin + platform scope, the
+// single mount point for tracks B/E) and the tenant group (RequireTenantUser).
+func registerAccessGroups(api *gin.RouterGroup, auth *middleware.AuthMiddleware, limiter *middleware.RateLimiter,
+	profile *handlers.AuthHandler, obs *handlers.ObservabilityHandler, admin *handlers.AdminTenantHandler) accessGroups {
+	authenticated := api.Group("", auth.Authenticate())
+	if limiter != nil {
+		authenticated.Use(limiter.Limit())
+	}
+	authenticated.GET("/me", profile.Me)
+	authenticated.PUT("/me", profile.UpdateMe)
+	authenticated.PUT("/me/password", profile.ChangePassword)
+
+	// platform is returned as groups.platform, the single mount point in main
+	// for platform routes (specs 02/05), including /admin/tenants and
+	// /admin/tenants/:id/owner; it inherits these guards.
+	platform := authenticated.Group("", auth.RequireRole(string(entity.UserRoleSuperAdmin)), middleware.RequirePlatformScope())
+
+	tenants := platform.Group("/admin/tenants")
+	tenants.POST("", admin.Create)
+	tenants.GET("", admin.List)
+	tenants.GET("/:id", admin.Get)
+	tenants.PUT("/:id", admin.Update)
+
+	observability := platform.Group("/observability")
+	observability.GET("/logs", obs.GetLogs)
+	observability.POST("/logs/cleanup", obs.CleanupLogs)
+	observability.GET("/queue", obs.GetQueueStats)
+	observability.GET("/queue/:stream", obs.GetStreamInfo)
+	observability.POST("/queue/reset-consumer", obs.ResetConsumer)
+	observability.GET("/stats", obs.GetSystemStats)
+	observability.GET("/whatsapp-version", handlers.GetWhatsAppClientVersion)
+	observability.POST("/whatsapp-version/check", handlers.CheckWhatsAppClientVersion)
+
+	protected := authenticated.Group("", middleware.RequireTenantUser())
+	return accessGroups{platform: platform, protected: protected}
+}
+
+// registerOwnerRoutes mounts the platform owner provisioning routes (spec 05)
+// on the single platform group, so they inherit its auth, role and platform-
+// scope guards instead of a parallel group.
+func registerOwnerRoutes(platform *gin.RouterGroup, h *handlers.PlatformOwnerHandler) {
+	h.Register(platform)
+}
+
+// registerWebhookRoutes mounts the provider webhooks under /webhooks: rate
+// limit, active-tenant guard, Redis dedup on both delivery groups and the
+// shared Teams endpoint, followed by the per-channel (:channelId) routes.
+func registerWebhookRoutes(api *gin.RouterGroup, rateLimiter *middleware.RateLimiter, rateRedis *redisv9.Client,
+	channelRepo repository.ChannelRepository, tenantRepo repository.TenantRepository,
+	webhookHandler *handlers.WebhookHandler, paymentsHandler *handlers.PaymentsHandler,
+	callingHandler *handlers.CallingHandler, ctwaHandler *handlers.CTWAHandler) {
+	hooks := api.Group("/webhooks")
+	if rateLimiter != nil {
+		hooks.Use(rateLimiter.LimitByKey(func(c *gin.Context) string {
+			return "webhook:" + c.ClientIP()
+		}))
+	}
+	hooks.Use(middleware.RequireActiveTenant(channelRepo, tenantRepo))
+	shared := hooks.Group("", webhookHandler.PrepareTeamsShared(tenantRepo))
+	webhooks := hooks.Group("")
+	if rateLimiter != nil {
+		dedup := middleware.NewWebhookDedup(rateRedis, 6*time.Hour).Middleware("global")
+		shared.Use(dedup)
+		webhooks.Use(dedup)
+		logger.Info("Webhook deduplication enabled (Redis-backed, 6h TTL)")
+	}
+	// Multi-tenant Teams: one shared Bot Framework messaging endpoint (no
+	// channelId) resolves the channel from the token audience + AAD tenant.
+	shared.POST("/teams", webhookHandler.TeamsWebhookShared)
+	{
+		webhooks.Any("/whatsapp/:channelId", webhookHandler.WhatsAppWebhook)
+		webhooks.POST("/direto/:channelId", webhookHandler.DiretoWebhook)
+		webhooks.POST("/telegram/:channelId", webhookHandler.TelegramWebhook)
+		webhooks.POST("/teams/:channelId", webhookHandler.TeamsWebhook)
+		webhooks.POST("/slack/:channelId", webhookHandler.SlackWebhook)
+		webhooks.Any("/twilio/:channelId", webhookHandler.TwilioWebhook)
+		webhooks.Any("/sms/:channelId", webhookHandler.TwilioWebhook) // Alias for Twilio
+		webhooks.Any("/facebook/:channelId", webhookHandler.FacebookWebhook)
+		webhooks.Any("/messenger/:channelId", webhookHandler.FacebookWebhook) // Alias for Facebook
+		webhooks.Any("/instagram/:channelId", webhookHandler.InstagramWebhook)
+		webhooks.Any("/rcs/:channelId", webhookHandler.RCSWebhook)
+		webhooks.Any("/voice/:channelId", webhookHandler.VoiceWebhook)
+		webhooks.Any("/email/:channelId", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/sendgrid", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/mailgun", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/ses", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/postmark", webhookHandler.EmailWebhook)
+		webhooks.POST("/generic/:channelId", webhookHandler.GenericWebhook)
+		webhooks.POST("/status/:channelId", webhookHandler.StatusCallback)
+
+		// WhatsApp-specific webhooks
+		webhooks.POST("/payments/:channelId", paymentsHandler.HandleWebhook)
+		webhooks.POST("/calls/:channelId", callingHandler.HandleWebhook)
+		webhooks.POST("/ctwa/:channelId", ctwaHandler.ProcessReferralWebhook)
+	}
+}
+
+// tenantRouteDeps carries every collaborator the tenant route block needs.
+type tenantRouteDeps struct {
+	aiHandler                   *handlers.AIHandler
+	aiProviderCredentialHandler *handlers.AIProviderCredentialHandler
+	analyticsHandler            *handlers.AnalyticsHandler
+	apiKeyHandler               *handlers.APIKeyHandler
+	attachmentHandler           *handlers.AttachmentHandler
+	auditHandler                *handlers.AuditHandler
+	auditMw                     *middleware.AuditMiddleware
+	authMiddleware              *middleware.AuthMiddleware
+	botHandler                  *handlers.BotHandler
+	callingHandler              *handlers.CallingHandler
+	callTracker                 *callsignal.Tracker
+	campaignHandler             *handlers.CampaignHandler
+	cannedHandler               *handlers.CannedResponseHandler
+	channelHandler              *handlers.ChannelHandler
+	channelService              *service.ChannelService
+	contactHandler              *handlers.ContactHandler
+	conversationHandler         *handlers.ConversationHandler
+	ctwaHandler                 *handlers.CTWAHandler
+	flowHandler                 *handlers.FlowHandler
+	gatewayHandler              *gateway.Handler
+	groupHandler                *handlers.GroupHandler
+	knowledgeHandler            *handlers.KnowledgeHandler
+	mediaHandler                *handlers.MediaHandler
+	messageHandler              *handlers.MessageHandler
+	oauthHandler                *handlers.OAuthHandler
+	orderHandler                *handlers.OrderHandler
+	paymentsHandler             *handlers.PaymentsHandler
+	permission                  *middleware.PermissionMiddleware
+	roleHandler                 *handlers.RoleHandler
+	sandboxAllowlistHandler     *handlers.SandboxAllowlistHandler
+	settingsHandler             *handlers.SettingsHandler
+	templateHandler             *handlers.TemplateHandler
+	tenantHandler               *handlers.TenantHandler
+	tenantRepo                  repository.TenantRepository
+	userHandler                 *handlers.UserHandler
+	vreHandler                  *handlers.VREHandler
+	waEmbeddedSignupHandler     *handlers.WhatsAppEmbeddedSignupHandler
+	whatsappAnalyticsHandler    *handlers.WhatsAppAnalyticsHandler
+	whatsappFlowsHandler        *handlers.WhatsAppFlowsHandler
+	wsHandler                   *handlers.WebSocketHandler
+}
+
+// registerTenantRoutes registers the tenant routes on the protected group.
+func registerTenantRoutes(protected *gin.RouterGroup, deps tenantRouteDeps) {
+	// WebChat widget token: an authenticated backend mints a short-lived
+	// signed token for its browser widget, which then opens the public
+	// /ws/:channelId WebSocket. Enforcement is opt-in: the WS handler only
+	// requires a token when the channel has a widget_secret configured.
+	protected.POST("/webchat/:channelId/widget-token", func(c *gin.Context) {
+		tenantID := middleware.MustGetTenantID(c)
+		if tenantID == "" {
+			return
+		}
+		ch, err := deps.channelService.GetByTenantAndID(c.Request.Context(), tenantID, c.Param("channelId"))
+		if err != nil {
+			handlers.RespondError(c, err)
+			return
+		}
+		if ch.Type != entity.ChannelTypeWebChat {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "not a webchat channel"})
+			return
+		}
+		secret := ch.Config["widget_secret"]
+		if secret == "" {
+			secret = ch.Credentials["widget_secret"]
+		}
+		if secret == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "widget_secret not configured for this channel"})
+			return
+		}
+		tok, err := webchat.IssueWidgetToken(ch.ID, secret, webchat.DefaultWidgetTokenTTL, time.Now())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue widget token"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"token": tok, "expires_in": int(webchat.DefaultWidgetTokenTTL.Seconds())})
+	})
+
+	// Media URLs: issue signed (expiring) URLs for stored media, and
+	// revoke a key or a tenant/channel prefix for good.
+	protected.POST("/media/sign", deps.authMiddleware.RequireScope(middleware.ScopeConversationsRead), deps.mediaHandler.Sign)
+	protected.POST("/media/revoke", deps.authMiddleware.RequireRole("admin", "owner", middleware.APIKeyRole), deps.authMiddleware.RequireScope(middleware.ScopeConversationsWrite), deps.auditMw.Record(), deps.mediaHandler.Revoke)
+
+	// Tenant/Organization
+	protected.GET("/tenant", deps.tenantHandler.Get)
+	protected.PUT("/tenant", deps.authMiddleware.RequireRole("admin", "owner"), deps.auditMw.Record(), deps.tenantHandler.Update)
+	protected.GET("/tenant/usage", deps.tenantHandler.GetUsage)
+
+	// Conversations
+	conversations := protected.Group("/conversations")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	conversations.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeConversationsRead, middleware.ScopeConversationsWrite))
+	{
+		conversations.GET("", deps.conversationHandler.List)
+		conversations.POST("", deps.conversationHandler.Create)
+		conversations.GET("/:id", deps.conversationHandler.Get)
+		conversations.PUT("/:id", deps.conversationHandler.Update)
+		// Exclusão é irreversível e leva as mensagens por cascata, então
+		// não basta o escopo do grupo: agente não apaga (seu papel tem
+		// read+update em conversations), e a chamada fica no log de
+		// auditoria. O grupo audita só esta rota — auditar o grupo todo
+		// registraria cada mensagem enviada.
+		conversations.DELETE("/:id",
+			deps.authMiddleware.RequireRole("admin", "owner", "supervisor", middleware.APIKeyRole),
+			deps.auditMw.Record(),
+			deps.conversationHandler.Delete)
+		conversations.POST("/:id/assign", deps.conversationHandler.Assign)
+		conversations.POST("/:id/resolve", deps.conversationHandler.Resolve)
+		conversations.POST("/:id/reopen", deps.conversationHandler.Reopen)
+		conversations.GET("/:id/escalation-context", deps.conversationHandler.GetEscalationContext)
+		conversations.POST("/:id/escalate", deps.conversationHandler.Escalate)
+		// Messages within a conversation
+		conversations.GET("/:id/messages", deps.messageHandler.List)
+		// Outbound message actions all require the messages:send scope for
+		// API-key callers: sending a message, reacting to one, and uploading
+		// media to attach to an outgoing message.
+		conversations.POST("/:id/messages", deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend), deps.messageHandler.Send)
+		conversations.POST("/:id/messages/:messageId/reactions", deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend), deps.messageHandler.SendReaction)
+		// Upload media to attach to an outgoing message. Kept off the
+		// /messages/:messageId path so the static segment doesn't collide
+		// with the :messageId wildcard in gin's route tree.
+		conversations.POST("/:id/attachments", deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend), deps.attachmentHandler.Upload)
+	}
+
+	// Messages (direct access by ID)
+	protected.GET("/messages/:id", deps.messageHandler.Get)
+	// Envio direto (canal + destinatário), sem que o chamador precise
+	// conhecer uma conversa. Fica fora do grupo /conversations de
+	// propósito: exige messages:send, não conversations:write — enviar
+	// uma mensagem não deve conceder permissão de editar conversas.
+	protected.POST("/messages/send", deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend), deps.messageHandler.SendDirect)
+	// Envio a um JID de grupo. Registrada aqui, e não no grupo /channels,
+	// porque lá herdava channels:write: enviar mensagem passava a exigir
+	// (e implicitamente conceder) permissão para editar canais.
+	protected.POST("/channels/:id/groups/:groupId/messages",
+		deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend),
+		middleware.RequireActiveSender(deps.tenantRepo),
+		deps.auditMw.Record(),
+		deps.groupHandler.SendMessage)
+
+	// Contacts
+	contacts := protected.Group("/contacts")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	contacts.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeContactsRead, middleware.ScopeContactsWrite))
+	contacts.Use(deps.auditMw.Record())
+	{
+		contacts.GET("", deps.contactHandler.List)
+		contacts.POST("", deps.contactHandler.Create)
+		contacts.GET("/:id", deps.contactHandler.Get)
+		contacts.PUT("/:id", deps.contactHandler.Update)
+		contacts.DELETE("/:id", deps.contactHandler.Delete)
+		contacts.POST("/:id/identities", deps.contactHandler.AddIdentity)
+		contacts.DELETE("/:id/identities/:identityId", deps.contactHandler.RemoveIdentity)
+	}
+
+	// Channels
+	channels := protected.Group("/channels")
+	channels.Use(deps.auditMw.Record())
+	// API-key scope gate (no-op for human/JWT callers): GET needs
+	// channels:read, mutations need channels:write. Applied at the group
+	// so every channel route — present and future — is covered.
+	channels.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeChannelsRead, middleware.ScopeChannelsWrite))
+	{
+		channels.GET("", deps.channelHandler.List)
+		channels.POST("", deps.channelHandler.Create)
+		// Specific routes must come before generic /:id
+		channels.POST("/reencrypt", deps.authMiddleware.RequireRole("admin", "owner"), deps.channelHandler.Reencrypt)
+		channels.POST("/test", deps.channelHandler.TestConnection)
+		channels.POST("/test-whatsapp", deps.channelHandler.TestWhatsAppConnection)
+		channels.POST("/test-telegram", deps.channelHandler.TestTelegramConnection)
+		channels.POST("/test-twilio", deps.channelHandler.TestTwilioConnection)
+		channels.POST("/test-facebook", deps.channelHandler.TestFacebookConnection)
+		channels.POST("/test-instagram", deps.channelHandler.TestInstagramConnection)
+		channels.POST("/test-teams", deps.channelHandler.TestTeamsConnection)
+		channels.POST("/test-slack", deps.channelHandler.TestSlackConnection)
+		channels.POST("/test-mattermost", deps.channelHandler.TestMattermostConnection)
+		channels.POST("/test-email", deps.channelHandler.TestEmailConnection)
+		channels.PUT("/:id/status", deps.channelHandler.UpdateStatus)
+		channels.PUT("/:id/enabled", deps.channelHandler.UpdateEnabled)
+		channels.POST("/:id/connect", deps.channelHandler.Connect)
+		channels.POST("/:id/pair", deps.channelHandler.RequestPairCode)
+		channels.POST("/:id/passkey/response", deps.channelHandler.SubmitPasskeyResponse)
+		channels.POST("/:id/disconnect", deps.channelHandler.Disconnect)
+		channels.POST("/:id/bridge-token", deps.authMiddleware.RequireRole("admin", "owner"), deps.channelHandler.GenerateBridgeToken)
+		channels.GET("/:id/bridge-health", func(c *gin.Context) {
+			tenantID := middleware.MustGetTenantID(c)
+			if tenantID == "" {
+				return
+			}
+			if _, err := deps.channelService.GetByTenantAndID(c.Request.Context(), tenantID, c.Param("id")); err != nil {
+				handlers.RespondError(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, deps.gatewayHandler.HealthForChannel(c.Param("id")))
+		})
+		// A agenda do aparelho pareado. Antes das rotas genéricas de
+		// `/:id`, como as demais específicas deste bloco.
+		channels.GET("/:id/contacts", deps.channelHandler.ListDeviceContacts)
+		// A foto de um contato, consultada na sessão do WhatsApp do canal.
+		// Dado de contato: pede contacts:read além do channels:read do grupo.
+		channels.GET("/:id/contacts/:contact/avatar",
+			deps.authMiddleware.RequireScope(middleware.ScopeContactsRead),
+			deps.channelHandler.GetContactAvatar)
+		// A rota de envio a grupo (POST /:id/groups/:groupId/messages) é
+		// registrada fora deste grupo, com messages:send — ver acima.
+		// WhatsApp Coexistence routes
+		channels.GET("/:id/coexistence-status", deps.waEmbeddedSignupHandler.GetCoexistenceStatus)
+		channels.POST("/:id/subscribe-echoes", deps.waEmbeddedSignupHandler.SubscribeMessageEchoes)
+		// Generic routes last
+		channels.GET("/:id", deps.channelHandler.Get)
+		channels.PUT("/:id", deps.channelHandler.Update)
+		channels.DELETE("/:id", deps.channelHandler.Delete)
+	}
+
+	// OAuth routes for Facebook/Instagram
+	oauth := protected.Group("/oauth")
+	{
+		// Facebook OAuth
+		oauth.POST("/facebook/login", deps.oauthHandler.FacebookLogin)
+		oauth.POST("/facebook/callback", deps.oauthHandler.FacebookCallback)
+
+		// Instagram OAuth
+		oauth.POST("/instagram/login", deps.oauthHandler.InstagramLogin)
+		oauth.POST("/instagram/callback", deps.oauthHandler.InstagramCallback)
+
+		// WhatsApp Embedded Signup (Coexistence)
+		waEmbedded := oauth.Group("/whatsapp/embedded-signup")
+		{
+			waEmbedded.POST("/start", deps.waEmbeddedSignupHandler.StartEmbeddedSignup)
+			waEmbedded.POST("/callback", deps.waEmbeddedSignupHandler.CompleteEmbeddedSignup)
+			waEmbedded.POST("/create-channel", deps.waEmbeddedSignupHandler.CreateCoexistenceChannel)
+		}
+
+		// Channel creation from OAuth
+		oauth.POST("/channels", deps.oauthHandler.CreateChannel)
+
+		// Token refresh
+		oauth.POST("/refresh", deps.oauthHandler.RefreshToken)
+	}
+
+	// Bots
+	bots := protected.Group("/bots")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	bots.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeBotsRead, middleware.ScopeBotsWrite))
+	{
+		bots.GET("", deps.botHandler.List)
+		bots.POST("", deps.botHandler.Create)
+		bots.GET("/:id", deps.botHandler.Get)
+		bots.PUT("/:id", deps.botHandler.Update)
+		bots.DELETE("/:id", deps.botHandler.Delete)
+		bots.POST("/:id/activate", deps.botHandler.Activate)
+		bots.POST("/:id/deactivate", deps.botHandler.Deactivate)
+		bots.POST("/:id/channels", deps.botHandler.AssignChannel)
+		bots.DELETE("/:id/channels/:channelId", deps.botHandler.UnassignChannel)
+		bots.PUT("/:id/config", deps.botHandler.UpdateConfig)
+		bots.POST("/:id/escalation-rules", deps.botHandler.AddEscalationRule)
+		bots.POST("/:id/test", deps.botHandler.Test)
+	}
+
+	// AI
+	registerAIRoutes(protected, deps.authMiddleware, deps.aiHandler, deps.botHandler)
+
+	// Knowledge Bases
+	knowledge := protected.Group("/knowledge-bases")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	knowledge.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeKnowledgeRead, middleware.ScopeKnowledgeWrite))
+	{
+		knowledge.GET("", deps.knowledgeHandler.ListKnowledgeBases)
+		knowledge.POST("", deps.knowledgeHandler.CreateKnowledgeBase)
+		knowledge.GET("/:id", deps.knowledgeHandler.GetKnowledgeBase)
+		knowledge.PUT("/:id", deps.knowledgeHandler.UpdateKnowledgeBase)
+		knowledge.DELETE("/:id", deps.knowledgeHandler.DeleteKnowledgeBase)
+		knowledge.GET("/:id/items", deps.knowledgeHandler.ListItems)
+		knowledge.POST("/:id/items", deps.knowledgeHandler.AddItem)
+		knowledge.POST("/:id/items/bulk", deps.knowledgeHandler.BulkAddItems)
+		knowledge.GET("/:id/items/:itemId", deps.knowledgeHandler.GetItem)
+		knowledge.PUT("/:id/items/:itemId", deps.knowledgeHandler.UpdateItem)
+		knowledge.DELETE("/:id/items/:itemId", deps.knowledgeHandler.DeleteItem)
+		knowledge.POST("/:id/search", deps.knowledgeHandler.Search)
+		knowledge.POST("/:id/regenerate-embeddings", deps.knowledgeHandler.RegenerateEmbeddings)
+	}
+
+	// Flows (Conversational Decision Trees)
+	flows := protected.Group("/flows")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	flows.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeFlowsRead, middleware.ScopeFlowsWrite))
+	{
+		flows.GET("", deps.flowHandler.List)
+		flows.POST("", deps.flowHandler.Create)
+		flows.GET("/:id", deps.flowHandler.Get)
+		flows.PUT("/:id", deps.flowHandler.Update)
+		flows.DELETE("/:id", deps.flowHandler.Delete)
+		flows.POST("/:id/activate", deps.flowHandler.Activate)
+		flows.POST("/:id/deactivate", deps.flowHandler.Deactivate)
+		flows.POST("/:id/test", deps.flowHandler.Test)
+	}
+
+	// WhatsApp Templates
+	templates := protected.Group("/templates")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	templates.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeTemplatesRead, middleware.ScopeTemplatesWrite))
+	{
+		templates.GET("", deps.templateHandler.List)
+		templates.POST("", deps.templateHandler.Create)
+		templates.DELETE("", deps.templateHandler.BulkDelete)
+		templates.GET("/library", deps.templateHandler.ListLibrary)
+		templates.POST("/library", deps.templateHandler.CreateFromLibrary)
+		templates.GET("/:id", deps.templateHandler.Get)
+		templates.PATCH("/:id", deps.templateHandler.Edit)
+		templates.DELETE("/:id", deps.templateHandler.Delete)
+		templates.POST("/:id/refresh", deps.templateHandler.Refresh)
+		templates.POST("/sync/:channelId", deps.templateHandler.Sync)
+		templates.GET("/namespace/:channel_id", deps.templateHandler.FetchNamespace)
+	}
+
+	// Analytics
+	analyticsRoutes := protected.Group("/analytics")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	analyticsRoutes.Use(deps.authMiddleware.RequireScope(middleware.ScopeAnalyticsRead))
+	{
+		analyticsRoutes.GET("/overview", deps.analyticsHandler.GetOverview)
+		analyticsRoutes.GET("/conversations", deps.analyticsHandler.GetConversations)
+		analyticsRoutes.GET("/flows", deps.analyticsHandler.GetFlows)
+		analyticsRoutes.GET("/escalations", deps.analyticsHandler.GetEscalations)
+		analyticsRoutes.GET("/channels", deps.analyticsHandler.GetChannels)
+	}
+
+	// WhatsApp Analytics (per-channel)
+	waAnalytics := protected.Group("/channels/:id/analytics")
+	{
+		waAnalytics.GET("/conversations", deps.whatsappAnalyticsHandler.GetConversationAnalytics)
+		waAnalytics.GET("/phone", deps.whatsappAnalyticsHandler.GetPhoneNumberAnalytics)
+		waAnalytics.GET("/templates/:templateId", deps.whatsappAnalyticsHandler.GetTemplateAnalytics)
+		waAnalytics.GET("/stats", deps.whatsappAnalyticsHandler.GetAggregatedStats)
+		waAnalytics.GET("/export", deps.whatsappAnalyticsHandler.ExportAnalytics)
+		waAnalytics.GET("/dashboard", deps.whatsappAnalyticsHandler.GetDashboardData)
+	}
+
+	// WhatsApp Flows (Meta API)
+	waFlows := protected.Group("/whatsapp/flows")
+	{
+		waFlows.POST("", deps.whatsappFlowsHandler.CreateFlow)
+		waFlows.PUT("/:id", deps.whatsappFlowsHandler.UpdateFlow)
+		waFlows.DELETE("/:id", deps.whatsappFlowsHandler.DeleteFlow)
+		waFlows.POST("/:id/publish", deps.whatsappFlowsHandler.PublishFlow)
+		waFlows.GET("/:id/preview", deps.whatsappFlowsHandler.GetFlowPreview)
+		waFlows.POST("/sync", deps.whatsappFlowsHandler.SyncFlows)
+	}
+
+	// Orders (commerce)
+	orderRoutes := protected.Group("/orders")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	orderRoutes.Use(deps.authMiddleware.RequireScopeByMethod(middleware.ScopeOrdersRead, middleware.ScopeOrdersWrite))
+	{
+		orderRoutes.GET("", deps.orderHandler.ListOrders)
+		orderRoutes.GET("/stats", deps.orderHandler.GetOrderStats)
+		orderRoutes.GET("/:orderId", deps.orderHandler.GetOrder)
+		orderRoutes.GET("/:orderId/history", deps.orderHandler.GetOrderHistory)
+		orderRoutes.PATCH("/:orderId/status", deps.orderHandler.UpdateOrderStatus)
+		orderRoutes.PATCH("/:orderId/shipping", deps.orderHandler.UpdateShipping)
+		orderRoutes.POST("/:orderId/cancel", deps.orderHandler.CancelOrder)
+	}
+	protected.GET("/customers/:phone/orders", deps.orderHandler.GetCustomerOrders)
+
+	// Payments (per-channel)
+	paymentsRoutes := protected.Group("/channels/:id/payments")
+	{
+		paymentsRoutes.POST("", deps.paymentsHandler.CreatePayment)
+		paymentsRoutes.GET("/stats", deps.paymentsHandler.GetPaymentStats)
+		paymentsRoutes.GET("/:paymentId", deps.paymentsHandler.GetPayment)
+		paymentsRoutes.GET("/reference/:referenceId", deps.paymentsHandler.GetPaymentByReference)
+		paymentsRoutes.POST("/:paymentId/refund", deps.paymentsHandler.ProcessRefund)
+		paymentsRoutes.GET("/customer/:phone", deps.paymentsHandler.GetCustomerPayments)
+	}
+
+	// Calling (per-channel)
+	callingRoutes := protected.Group("/channels/:id/calls")
+	{
+		callingRoutes.GET("", deps.callingHandler.GetRecentCalls)
+		callingRoutes.POST("", deps.callingHandler.InitiateCall)
+		callingRoutes.GET("/stats", deps.callingHandler.GetCallStats)
+		callingRoutes.GET("/phone/:phone", deps.callingHandler.GetCallsByPhone)
+		callingRoutes.GET("/:callId", deps.callingHandler.GetCall)
+		callingRoutes.POST("/:callId/end", deps.callingHandler.EndCall)
+		callingRoutes.GET("/:callId/quality", deps.callingHandler.GetCallQuality)
+		callingRoutes.GET("/:callId/recording", deps.callingHandler.GetCallRecording)
+		// Recusa de chamada que toca num aparelho conectado (bridge ou
+		// sessão embutida); a API oficial tem fluxo próprio.
+		callingRoutes.POST("/:callId/reject", rejectCallHandler(deps.channelService, deps.callTracker))
+	}
+
+	// CTWA (Click-to-WhatsApp Ads)
+	ctwaRoutes := protected.Group("/channels/:id/ctwa")
+	{
+		ctwaRoutes.GET("/stats", deps.ctwaHandler.GetStats)
+		ctwaRoutes.GET("/dashboard", deps.ctwaHandler.GetDashboard)
+		ctwaRoutes.GET("/report", deps.ctwaHandler.GenerateReport)
+		ctwaRoutes.GET("/top-ads", deps.ctwaHandler.GetTopAds)
+		ctwaRoutes.GET("/free-window/:phone", deps.ctwaHandler.GetFreeWindow)
+		ctwaRoutes.GET("/referrals/:referralId", deps.ctwaHandler.GetReferral)
+		ctwaRoutes.GET("/referrals/phone/:phone", deps.ctwaHandler.GetReferralByPhone)
+		ctwaRoutes.GET("/referrals/:referralId/conversions", deps.ctwaHandler.GetConversionsByReferral)
+		ctwaRoutes.GET("/campaigns/:campaignId/referrals", deps.ctwaHandler.GetReferralsByCampaign)
+		ctwaRoutes.POST("/conversions", deps.ctwaHandler.TrackConversion)
+		ctwaRoutes.GET("/conversions/:conversionId", deps.ctwaHandler.GetConversion)
+	}
+
+	// VRE (Visual Response Engine)
+	if deps.vreHandler != nil {
+		vreRoutes := protected.Group("/vre")
+		{
+			vreRoutes.POST("/render", deps.vreHandler.Render)
+			vreRoutes.POST("/render-and-send", deps.vreHandler.RenderAndSend)
+			vreRoutes.GET("/templates", deps.vreHandler.ListTemplates)
+			vreRoutes.GET("/templates/:id/preview", deps.vreHandler.PreviewTemplate)
+			vreRoutes.POST("/templates/:id", deps.vreHandler.UploadTemplate)
+			vreRoutes.GET("/config", deps.vreHandler.GetBrandConfig)
+			vreRoutes.PUT("/config", deps.vreHandler.UpdateBrandConfig)
+			vreRoutes.DELETE("/cache", deps.vreHandler.InvalidateCache)
+		}
+	}
+
+	// User management (admin only)
+	users := protected.Group("/users")
+	users.Use(deps.authMiddleware.RequireRole("admin", "owner"))
+	users.Use(deps.auditMw.Record())
+	{
+		users.GET("", deps.userHandler.List)
+		users.POST("", deps.userHandler.Create)
+		users.GET("/:id", deps.userHandler.Get)
+		users.PUT("/:id", deps.userHandler.Update)
+		users.DELETE("/:id", deps.userHandler.Delete)
+	}
+
+	// API keys (admin only)
+	apiKeys := protected.Group("/api-keys")
+	apiKeys.Use(deps.authMiddleware.RequireRole("admin", "owner"))
+	{
+		apiKeys.GET("", deps.apiKeyHandler.List)
+		apiKeys.POST("", deps.apiKeyHandler.Create)
+		apiKeys.DELETE("/:id", deps.apiKeyHandler.Delete)
+	}
+
+	// Canned responses (quick replies)
+	canned := protected.Group("/canned-responses")
+	{
+		canned.GET("", deps.cannedHandler.List)
+		canned.POST("", deps.permission.Require(entity.ResourceCanned, entity.ActionCreate), deps.cannedHandler.Create)
+		canned.GET("/use/:shortcut", deps.cannedHandler.Use)
+		canned.GET("/:id", deps.cannedHandler.Get)
+		canned.PUT("/:id", deps.permission.Require(entity.ResourceCanned, entity.ActionUpdate), deps.cannedHandler.Update)
+		canned.DELETE("/:id", deps.permission.Require(entity.ResourceCanned, entity.ActionDelete), deps.cannedHandler.Delete)
+	}
+
+	// RBAC roles (admin only)
+	roles := protected.Group("/roles")
+	roles.Use(deps.authMiddleware.RequireRole("admin", "owner"))
+	{
+		roles.GET("/catalog", deps.roleHandler.Catalog)
+		roles.GET("", deps.roleHandler.List)
+		roles.POST("", deps.roleHandler.Create)
+		roles.GET("/:id", deps.roleHandler.Get)
+		roles.PUT("/:id", deps.roleHandler.Update)
+		roles.DELETE("/:id", deps.roleHandler.Delete)
+	}
+
+	// Tenant operational settings (assignment + SLA)
+	settings := protected.Group("/settings")
+	{
+		settings.GET("", deps.settingsHandler.Get)
+		settings.PUT("", deps.authMiddleware.RequireRole("admin", "owner"), deps.settingsHandler.Update)
+		settings.GET("/ai-providers", deps.authMiddleware.RequireRole("admin", "owner"), deps.aiProviderCredentialHandler.List)
+		settings.PUT("/ai-providers/:provider/token", deps.authMiddleware.RequireRole("admin", "owner"), deps.aiProviderCredentialHandler.SetToken)
+		settings.DELETE("/ai-providers/:provider/token", deps.authMiddleware.RequireRole("admin", "owner"), deps.aiProviderCredentialHandler.DeleteToken)
+	}
+	// Auto-assign a conversation to an available agent now
+	protected.POST("/conversations/:id/auto-assign", deps.settingsHandler.AutoAssign)
+
+	// Audit trail (admin only)
+	audit := protected.Group("/audit-logs")
+	audit.Use(deps.authMiddleware.RequireRole("admin", "owner"))
+	{
+		audit.GET("", deps.auditHandler.List)
+	}
+
+	// Sandbox recipient allowlist (INV-017). Admin only: the allowlist
+	// is the security boundary keeping synthetic traffic away from real
+	// recipients, so editing it is a privileged operation.
+	sandboxAllowlist := protected.Group("/sandbox/allowlist")
+	sandboxAllowlist.Use(deps.authMiddleware.RequireRole("admin", "owner"))
+	{
+		sandboxAllowlist.GET("", deps.sandboxAllowlistHandler.List)
+		sandboxAllowlist.POST("", deps.sandboxAllowlistHandler.Add)
+		sandboxAllowlist.DELETE("/:id", deps.sandboxAllowlistHandler.Remove)
+	}
+
+	// Bulk campaigns
+	campaigns := protected.Group("/campaigns")
+	{
+		campaigns.GET("", deps.campaignHandler.List)
+		campaigns.POST("", deps.permission.Require(entity.ResourceCampaigns, entity.ActionCreate), deps.campaignHandler.Create)
+		campaigns.GET("/:id", deps.campaignHandler.Get)
+		campaigns.GET("/:id/recipients", deps.campaignHandler.ListRecipients)
+		campaigns.POST("/:id/start", deps.permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), deps.campaignHandler.Start)
+		campaigns.POST("/:id/retry", deps.permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), deps.campaignHandler.Retry)
+		campaigns.POST("/:id/cancel", deps.permission.Require(entity.ResourceCampaigns, entity.ActionUpdate), deps.campaignHandler.Cancel)
+	}
+
+	// Agent WebSocket: identity comes from the authenticated context, not the query string.
+	protected.GET("/ws", deps.wsHandler.HandleConnection)
 }
 
 func registerWhatsAppAdvancedClients(

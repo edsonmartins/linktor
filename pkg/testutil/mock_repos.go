@@ -12,6 +12,45 @@ import (
 	"github.com/msgfy/linktor/pkg/errors"
 )
 
+// List filtra por status, busca case-insensitive em Name e Slug, ordena por
+// CreatedAt DESC com desempate por ID ASC e pagina com Offset/Limit; o total
+// é contado antes da paginação.
+func (m *MockTenantRepository) List(ctx context.Context, p *repository.ListParams, status entity.TenantStatus, q string) ([]*entity.Tenant, int64, error) {
+	if m.ReturnError != nil {
+		return nil, 0, m.ReturnError
+	}
+	xs := []*entity.Tenant{}
+	q = strings.ToLower(q)
+	for _, x := range m.Tenants {
+		if status != "" && x.Status != status {
+			continue
+		}
+		if strings.Contains(strings.ToLower(x.Name), q) || strings.Contains(strings.ToLower(x.Slug), q) {
+			xs = append(xs, x)
+		}
+	}
+	sort.Slice(xs, func(i, j int) bool {
+		if xs[i].CreatedAt.Equal(xs[j].CreatedAt) {
+			return xs[i].ID < xs[j].ID
+		}
+		return xs[i].CreatedAt.After(xs[j].CreatedAt)
+	})
+	start := min(p.Offset(), len(xs))
+	return xs[start:min(start+p.Limit(), len(xs))], int64(len(xs)), nil
+}
+
+func (m *MockUserRepository) FindOwnerByTenant(ctx context.Context, tenantID string) (*entity.User, error) {
+	if m.ReturnError != nil {
+		return nil, m.ReturnError
+	}
+	for _, u := range m.Users {
+		if u.TenantID == tenantID && u.Role == entity.UserRoleOwner {
+			return cloneUser(u), nil
+		}
+	}
+	return nil, errors.New(errors.ErrCodeUserNotFound, "Owner not found")
+}
+
 // ============================================================================
 // MockContactRepository
 // ============================================================================

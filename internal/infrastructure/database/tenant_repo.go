@@ -3,10 +3,12 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/pkg/errors"
 )
 
@@ -36,9 +38,10 @@ func (r *TenantRepository) Create(ctx context.Context, tenant *entity.Tenant) er
 		INSERT INTO tenants (
 			id, name, slug, plan, status, settings, limits, created_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (slug) DO NOTHING
 	`
 
-	_, err = r.db.Pool.Exec(ctx, query,
+	result, err := r.db.Pool.Exec(ctx, query,
 		tenant.ID,
 		tenant.Name,
 		tenant.Slug,
@@ -52,6 +55,10 @@ func (r *TenantRepository) Create(ctx context.Context, tenant *entity.Tenant) er
 
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create tenant")
+	}
+
+	if result.RowsAffected() == 0 {
+		return errors.Conflict("Tenant slug already exists")
 	}
 
 	return nil
@@ -93,6 +100,49 @@ func (r *TenantRepository) FindBySlug(ctx context.Context, slug string) (*entity
 	}
 
 	return tenant, nil
+}
+
+// List lists tenants filtered by status and a case-insensitive search on
+// name and slug, ordered by created_at DESC, id ASC, with pagination.
+// The returned slice is never nil.
+func (r *TenantRepository) List(ctx context.Context, p *repository.ListParams, status entity.TenantStatus, q string) ([]*entity.Tenant, int64, error) {
+	const where = `
+		FROM tenants
+		WHERE ($1::text = '' OR status = $1)
+			AND (name ILIKE $2 OR slug ILIKE $2)
+	`
+	// Escape LIKE wildcards; the replacer does not reprocess its output.
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+
+	var total int64
+	if err := r.db.Pool.QueryRow(ctx, "SELECT count(*)"+where, string(status), pattern).Scan(&total); err != nil {
+		return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to count tenants")
+	}
+
+	rows, err := r.db.Pool.Query(ctx, `
+		SELECT id, name, slug, plan, status, settings, limits, created_at, updated_at
+	`+where+`
+		ORDER BY created_at DESC, id ASC
+		LIMIT $3 OFFSET $4
+	`, string(status), pattern, p.Limit(), p.Offset())
+	if err != nil {
+		return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to list tenants")
+	}
+	defer rows.Close()
+
+	out := make([]*entity.Tenant, 0)
+	for rows.Next() {
+		x, err := r.scanTenant(rows)
+		if err != nil {
+			return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to scan tenant")
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, errors.Wrap(err, errors.ErrCodeInternal, "failed to read tenants")
+	}
+
+	return out, total, nil
 }
 
 // Update updates a tenant

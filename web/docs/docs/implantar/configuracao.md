@@ -132,9 +132,12 @@ procedimento completo está em [Backup e atualização](./backup-e-atualizacao.m
 |---|---|---|
 | `LINKTOR_SEED_DEMO` | vazio | `true` executa o seed também em `release`. Fora de `release` o seed sempre é tentado. |
 | `SEED_ADMIN_PASSWORD` | vazio | Senha de `admin@demo.com` e `agent@demo.com`. Vazia: senha aleatória, impressa uma vez no log. |
+| `SEED_SUPER_ADMIN_EMAIL` | vazio | E-mail do super admin da plataforma (perfil `super_admin`, fora de tenant; tela `/tenants`). Definido com a senha, o seed garante um único `super_admin` ativo (idempotente, mesmo com base populada); sem as duas, nada é criado (aviso no log). O `docker-compose.yml` (local) e o `deploy/docker-compose.prod.yml` as repassam do `.env` ao container. |
+| `SEED_SUPER_ADMIN_PASSWORD` | vazio | Senha do super admin da plataforma (mínimo 6 caracteres; validada no bootstrap). |
 | `SEED_RESET_DESTRUCTIVE` | vazio | `true` **apaga** mensagens, conversas, contatos, canais, usuários e tenants antes de recriar o seed. Só tem efeito quando a tabela `users` está vazia. Nunca use fora de desenvolvimento. |
 
-O seed só age quando a tabela `users` está vazia.
+O seed de demonstração só age quando a tabela `users` está vazia; o bootstrap do super admin roda
+mesmo com a base populada.
 
 ## Mídia e armazenamento
 
@@ -298,6 +301,7 @@ outro nome) aos containers.
 | `LINKTOR_MINIO_ENDPOINT`, `LINKTOR_MINIO_ACCESS_KEY`, `LINKTOR_MINIO_SECRET_KEY`, `LINKTOR_MINIO_BUCKET`, `LINKTOR_MINIO_USE_SSL` | `minio:9000`, `linktor`, `linktor123`, `linktor-media`, `false` | `MINIO_*` |
 | `LINKTOR_MEDIA_SIGNING_SECRET`, `LINKTOR_MEDIA_URL_TTL`, `LINKTOR_MEDIA_UNSIGNED_UNTIL` | vazio, `168h`, vazio | `MEDIA_*` |
 | `SEED_ADMIN_PASSWORD` | vazio | `SEED_ADMIN_PASSWORD` |
+| `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` | vazio | `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` |
 | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_WS_URL`, `NEXT_PUBLIC_WEBHOOK_BASE_URL` | apontam para `localhost` na porta da API | Argumentos de build do painel |
 
 Banco, Redis, NATS, segredo JWT e modo (`debug`) são fixos nesse arquivo.
@@ -316,6 +320,7 @@ Lidas de `/opt/linktor/.env`.
 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Usuário root do MinIO e `MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` |
 | `MINIO_BUCKET` | `MINIO_BUCKET` (padrão `linktor-media`) |
 | `BACKEND_IMAGE_TAG`, `ADMIN_IMAGE_TAG`, `LANDING_IMAGE_TAG` | Tag de cada imagem (padrão `latest`) |
+| `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` | `SEED_SUPER_ADMIN_EMAIL`, `SEED_SUPER_ADMIN_PASSWORD` (em release só roda o bootstrap do super admin) |
 | `BACKUP_DIR`, `BACKUP_RETENTION_DAYS`, `BACKUP_S3_ENDPOINT`, `BACKUP_S3_BUCKET`, `BACKUP_S3_ACCESS_KEY`, `BACKUP_S3_SECRET_KEY` | Lidas só por `deploy/scripts/backup.sh` |
 
 `ACME_EMAIL` consta no `.env.example` mas não é usada por nenhum serviço.

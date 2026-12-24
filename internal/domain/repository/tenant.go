@@ -17,6 +17,9 @@ type TenantRepository interface {
 	// FindBySlug finds a tenant by slug
 	FindBySlug(ctx context.Context, slug string) (*entity.Tenant, error)
 
+	// List lists tenants filtered by status and search term, paginated, with the total count
+	List(ctx context.Context, params *ListParams, status entity.TenantStatus, q string) ([]*entity.Tenant, int64, error)
+
 	// Update updates a tenant
 	Update(ctx context.Context, tenant *entity.Tenant) error
 

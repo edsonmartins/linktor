@@ -149,3 +149,14 @@ func (r *Resolver) Invalidate(channelID string) {
 	delete(r.cache, channelID)
 	r.mu.Unlock()
 }
+
+// TenantOf returns the tenant that owns channelID. It reads the channel from
+// the repository rather than the sender cache so the ownership check applies
+// even when the sender is served from cache.
+func (r *Resolver) TenantOf(ctx context.Context, channelID string) (string, error) {
+	channel, err := r.channelRepo.FindByID(ctx, channelID)
+	if err != nil {
+		return "", err
+	}
+	return channel.TenantID, nil
+}

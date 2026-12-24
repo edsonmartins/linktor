@@ -2,8 +2,12 @@ package service
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/pkg/errors"
@@ -55,6 +59,97 @@ func (s *TenantService) GetByID(ctx context.Context, id string) (*entity.Tenant,
 		return nil, errors.New(errors.ErrCodeTenantNotFound, "Tenant not found")
 	}
 	return tenant, nil
+}
+
+// PlatformTenantInput represents input for a platform-level tenant update.
+// Slug, plan and limits are immutable here; nil fields are left untouched.
+type PlatformTenantInput struct {
+	Name     *string
+	Status   *entity.TenantStatus
+	Settings map[string]string
+}
+
+var tenantSlugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+func validTenantName(name string) bool {
+	return name != "" && utf8.RuneCountInString(name) <= 255
+}
+
+func validTenantStatus(st entity.TenantStatus) bool {
+	return st == entity.TenantStatusActive || st == entity.TenantStatusSuspended || st == entity.TenantStatusCancelled
+}
+
+// Create creates a tenant with the free plan. The slug uniqueness check
+// propagates the repository's typed conflict, so the race loser still gets a
+// 409 without comparing messages.
+func (s *TenantService) Create(ctx context.Context, name, slug string, settings map[string]string) (*entity.Tenant, error) {
+	name = strings.TrimSpace(name)
+	if !validTenantName(name) || len(slug) > 100 || !tenantSlugPattern.MatchString(slug) {
+		return nil, errors.Validation("Invalid tenant name or slug")
+	}
+	_, err := s.tenantRepo.FindBySlug(ctx, slug)
+	if err == nil {
+		return nil, errors.Conflict("Tenant slug already exists")
+	}
+	if app := errors.GetAppError(err); app == nil || app.Code != errors.ErrCodeTenantNotFound {
+		return nil, err
+	}
+	x := entity.NewTenant(name, slug, entity.PlanFree)
+	x.ID = uuid.NewString()
+	if settings != nil {
+		x.Settings = settings
+	}
+	if err := s.tenantRepo.Create(ctx, x); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// List lists tenants filtered by status and search term, paginated.
+func (s *TenantService) List(ctx context.Context, p *repository.ListParams, status entity.TenantStatus, q string) ([]*entity.Tenant, int64, error) {
+	if status != "" && !validTenantStatus(status) {
+		return nil, 0, errors.Validation("Invalid tenant status")
+	}
+	return s.tenantRepo.List(ctx, p, status, strings.TrimSpace(q))
+}
+
+// GetPlatform returns a tenant by its canonical UUID, without the legacy
+// all-errors-are-404 conversion of GetByID.
+func (s *TenantService) GetPlatform(ctx context.Context, id string) (*entity.Tenant, error) {
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		return nil, errors.New(errors.ErrCodeTenantNotFound, "Tenant not found")
+	}
+	return s.tenantRepo.FindByID(ctx, id)
+}
+
+// UpdatePlatform applies a platform-level update, preserving slug, plan,
+// limits and settings unless replaced, and always advancing UpdatedAt.
+func (s *TenantService) UpdatePlatform(ctx context.Context, id string, in PlatformTenantInput) (*entity.Tenant, error) {
+	x, err := s.GetPlatform(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	next := *x
+	if in.Name != nil {
+		next.Name = strings.TrimSpace(*in.Name)
+		if !validTenantName(next.Name) {
+			return nil, errors.Validation("Invalid tenant name")
+		}
+	}
+	if in.Status != nil {
+		if !validTenantStatus(*in.Status) {
+			return nil, errors.Validation("Invalid tenant status")
+		}
+		next.Status = *in.Status
+	}
+	if in.Settings != nil {
+		next.Settings = in.Settings
+	}
+	next.UpdatedAt = time.Now()
+	if err := s.tenantRepo.Update(ctx, &next); err != nil {
+		return nil, err
+	}
+	return &next, nil
 }
 
 // Update updates a tenant

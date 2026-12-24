@@ -144,7 +144,8 @@
       "service": "Atendimento",
       "automation": "Canais e automação",
       "insights": "Análise",
-      "admin": "Administração"
+      "admin": "Administração",
+      "platform": "Plataforma"
     },
     "dashboard": "Dashboard",
     "conversations": "Conversas",
@@ -165,7 +166,8 @@
     "roles": "Papéis",
     "operations": "Operações",
     "audit": "Auditoria",
-    "sandboxAllowlist": "Allowlist de Teste"
+    "sandboxAllowlist": "Allowlist de Teste",
+    "tenants": "Tenants"
   },
   "auth": {
     "login": "Entrar",
@@ -2338,6 +2340,115 @@
     "removed": "Destinatário removido",
     "removedDesc": "{recipient} não recebe mais em canais sandbox.",
     "scopedTo": "Canal: {channel}"
+  },
+  "tenants": {
+    "title": "Tenants",
+    "subtitle": "Gerencie os tenants da plataforma e seus owners.",
+    "newTenant": "Novo tenant",
+    "editTenant": "Editar tenant",
+    "searchPlaceholder": "Buscar por nome ou slug",
+    "filterByStatus": "Filtrar por status",
+    "filter": {
+      "all": "Todos os status",
+      "active": "Ativo",
+      "inactive": "Inativo",
+      "cancelled": "Cancelado"
+    },
+    "columns": {
+      "name": "Nome",
+      "slug": "Slug",
+      "plan": "Plano",
+      "status": "Status",
+      "createdAt": "Criado em",
+      "actions": "Ações"
+    },
+    "status": {
+      "active": "Ativo",
+      "suspended": "Suspenso",
+      "cancelled": "Cancelado"
+    },
+    "actions": {
+      "edit": "Editar",
+      "deactivate": "Inativar",
+      "reactivate": "Reativar"
+    },
+    "deactivateTitle": "Inativar tenant",
+    "deactivateConfirm": "Inativar o tenant \"{name}\"? Os usuários perderão o acesso; nenhum dado é apagado.",
+    "reactivateTitle": "Reativar tenant",
+    "reactivateConfirm": "Reativar o tenant \"{name}\"?",
+    "empty": "Nenhum tenant encontrado",
+    "emptyHint": "Crie o primeiro tenant para começar.",
+    "loadError": "Não foi possível carregar os tenants.",
+    "retry": "Tentar novamente",
+    "accessDenied": "Acesso negado",
+    "accessDeniedDescription": "Você não tem permissão para gerenciar tenants.",
+    "toast": {
+      "created": "Tenant criado",
+      "updated": "Tenant atualizado",
+      "deactivated": "Tenant inativado",
+      "reactivated": "Tenant reativado"
+    },
+    "form": {
+      "name": "Nome",
+      "namePlaceholder": "Nome da empresa",
+      "slug": "Slug",
+      "slugPlaceholder": "nome-da-empresa",
+      "slugHint": "Letras minúsculas, números e hífen",
+      "slugImmutable": "O slug não pode ser alterado após a criação",
+      "status": "Status",
+      "settings": "Configurações",
+      "settingsHint": "Pares chave/valor opcionais",
+      "settingKey": "Chave",
+      "settingValue": "Valor",
+      "addSetting": "Adicionar configuração",
+      "removeSetting": "Remover",
+      "save": "Salvar",
+      "saving": "Salvando...",
+      "errors": {
+        "nameRequired": "Nome é obrigatório",
+        "slugInvalid": "Use apenas letras minúsculas, números e hífen",
+        "slugTaken": "Este slug já está em uso",
+        "notFound": "Tenant não encontrado",
+        "forbidden": "Acesso negado",
+        "generic": "Algo deu errado"
+      }
+    },
+    "owner": {
+      "title": "Owner",
+      "noOwner": "Este tenant ainda não tem owner",
+      "createOwner": "Criar owner",
+      "creating": "Criando...",
+      "name": "Nome",
+      "email": "E-mail",
+      "password": "Senha inicial",
+      "passwordHint": "Mínimo de 8 caracteres",
+      "resetPassword": "Redefinir senha",
+      "resetPasswordTitle": "Redefinir senha do owner",
+      "newPassword": "Nova senha",
+      "resetPasswordSuccess": "Senha do owner atualizada",
+      "deactivate": "Desativar",
+      "reactivate": "Reativar",
+      "deactivateTitle": "Desativar owner",
+      "deactivateConfirm": "Desativar o owner \"{name}\"?",
+      "reactivateTitle": "Reativar owner",
+      "reactivateConfirm": "Reativar o owner \"{name}\"?",
+      "created": "Owner criado",
+      "deactivated": "Owner desativado",
+      "reactivated": "Owner reativado",
+      "loadError": "Não foi possível carregar o owner.",
+      "statusActive": "Ativo",
+      "statusInactive": "Inativo",
+      "errors": {
+        "nameRequired": "Nome é obrigatório",
+        "emailInvalid": "Informe um e-mail válido",
+        "passwordMin": "A senha deve ter pelo menos 8 caracteres",
+        "alreadyHasOwner": "Este tenant já tem um owner",
+        "emailInUse": "Este e-mail já está em uso",
+        "notFound": "Owner não encontrado",
+        "forbidden": "Acesso negado",
+        "generic": "Algo deu errado"
+      }
+    }
   },
   "messageFailure": {
     "title": "Falha no envio",

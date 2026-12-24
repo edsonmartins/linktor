@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  Building2,
   FileText,
   FlaskConical,
   GitBranch,
@@ -48,6 +49,14 @@ export interface NavGroup {
 
 export const navGroups: NavGroup[] = [
   {
+    key: 'platform',
+    accent: 'blue',
+    items: [
+      { labelKey: 'tenants', href: '/tenants', icon: Building2 },
+      { labelKey: 'observability', href: '/observability', icon: Activity },
+    ],
+  },
+  {
     key: 'service',
     accent: 'lime',
     items: [
@@ -75,7 +84,6 @@ export const navGroups: NavGroup[] = [
     accent: 'violet',
     items: [
       { labelKey: 'analytics', href: '/analytics', icon: BarChart3 },
-      { labelKey: 'observability', href: '/observability', icon: Activity, adminOnly: true },
     ],
   },
   {

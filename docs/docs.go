@@ -24,6 +24,686 @@ const docTemplate = `{
     "host": "[[.Host]]",
     "basePath": "[[.BasePath]]",
     "paths": {
+        "/admin/tenants": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "admin-tenants"
+                ],
+                "summary": "List tenants for platform super_admin",
+                "parameters": [
+                    {
+                        "minimum": 1,
+                        "type": "integer",
+                        "default": 1,
+                        "description": "Page",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "maximum": 100,
+                        "minimum": 1,
+                        "type": "integer",
+                        "default": 20,
+                        "description": "Page size",
+                        "name": "page_size",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "active",
+                            "suspended",
+                            "cancelled"
+                        ],
+                        "type": "string",
+                        "description": "Status",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Literal case-insensitive name or slug",
+                        "name": "q",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "$ref": "#/definitions/entity.Tenant"
+                                            }
+                                        },
+                                        "meta": {
+                                            "$ref": "#/definitions/handlers.MetaResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Platform super_admin only. Lowercase slug with single hyphens; plan is forbidden.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "admin-tenants"
+                ],
+                "summary": "Create a free active tenant",
+                "parameters": [
+                    {
+                        "description": "Tenant",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.CreateAdminTenantRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/entity.Tenant"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/tenants/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "admin-tenants"
+                ],
+                "summary": "Get a tenant for platform super_admin",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/entity.Tenant"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Omitted fields stay unchanged. Settings replace the entire map. Slug, plan and limits are forbidden.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "admin-tenants"
+                ],
+                "summary": "Update, suspend or reactivate a tenant as platform super_admin",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Partial update",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.UpdateAdminTenantRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/entity.Tenant"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/tenants/{id}/owner": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Returns the owner of a tenant, including inactive owners",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "platform"
+                ],
+                "summary": "Get tenant owner",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/handlers.UserResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Creates the initial owner for a tenant; tenant_id and role in the body are ignored",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "platform"
+                ],
+                "summary": "Create tenant owner",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Initial owner",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.CreatePlatformOwnerRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/handlers.UserResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "402": {
+                        "description": "Payment Required",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/tenants/{id}/owner/password": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Sets a new owner password without the current one",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "platform"
+                ],
+                "summary": "Reset tenant owner password",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "New password",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.OwnerPasswordRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/handlers.OwnerPasswordResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/tenants/{id}/owner/status": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Toggles the owner login status; role in the body is ignored",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "platform"
+                ],
+                "summary": "Activate or deactivate tenant owner",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Tenant UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Owner status",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.OwnerStatusRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/handlers.UserResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/ai/custom-models": {
             "post": {
                 "security": [
@@ -11578,6 +12258,14 @@ const docTemplate = `{
                 "custom_api_key": {
                     "type": "string"
                 },
+                "custom_api_key_revision": {
+                    "description": "CustomAPIKeyRevision is a non-secret counter advanced by the SQL UPDATE\nwhenever the stored custom credential changes. The admin echoes it back\non save so a cross-session token replacement cannot ride an old probe\nsuccess (the backend 409s instead). Never holds key material.",
+                    "type": "integer"
+                },
+                "custom_api_style": {
+                    "description": "CustomAPIStyle selects the custom endpoint API: \"chat_completions\" or\n\"responses\". Empty means the legacy default chat_completions.",
+                    "type": "string"
+                },
                 "custom_base_url": {
                     "description": "Custom provider (AIProviderCustom): OpenAI-compatible endpoint configured\nper bot. CustomAPIKey is encrypted at rest by BotRepository (when an\nencryptor is configured) and redacted from API responses by Bot.MarshalJSON.",
                     "type": "string"
@@ -11610,6 +12298,10 @@ const docTemplate = `{
                 },
                 "max_tokens": {
                     "type": "integer"
+                },
+                "provider_api_key": {
+                    "description": "ProviderAPIKey is a per-bot credential override for the bot's provider,\nencrypted at rest by BotRepository (when an encryptor is configured)\nand redacted from API responses by Bot.MarshalJSON.",
+                    "type": "string"
                 },
                 "system_prompt": {
                     "type": "string"
@@ -13068,6 +13760,15 @@ const docTemplate = `{
                 "created_at": {
                     "type": "string"
                 },
+                "delivery_error": {
+                    "type": "string"
+                },
+                "delivery_external_id": {
+                    "type": "string"
+                },
+                "delivery_status": {
+                    "type": "string"
+                },
                 "filename": {
                     "type": "string"
                 },
@@ -13085,6 +13786,9 @@ const docTemplate = `{
                 },
                 "mime_type": {
                     "type": "string"
+                },
+                "position": {
+                    "type": "integer"
                 },
                 "size_bytes": {
                     "type": "integer"
@@ -13270,6 +13974,21 @@ const docTemplate = `{
                     "type": "integer"
                 }
             }
+        },
+        "entity.Plan": {
+            "type": "string",
+            "enum": [
+                "free",
+                "starter",
+                "professional",
+                "enterprise"
+            ],
+            "x-enum-varnames": [
+                "PlanFree",
+                "PlanStarter",
+                "PlanProfessional",
+                "PlanEnterprise"
+            ]
         },
         "entity.QueueStats": {
             "type": "object",
@@ -13865,6 +14584,41 @@ const docTemplate = `{
                 "TemplateStatusArchived"
             ]
         },
+        "entity.Tenant": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "limits": {
+                    "$ref": "#/definitions/entity.TenantLimits"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "plan": {
+                    "$ref": "#/definitions/entity.Plan"
+                },
+                "settings": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "slug": {
+                    "type": "string"
+                },
+                "status": {
+                    "$ref": "#/definitions/entity.TenantStatus"
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        },
         "entity.TenantBrandConfig": {
             "type": "object",
             "properties": {
@@ -13917,6 +14671,36 @@ const docTemplate = `{
                     "type": "string"
                 }
             }
+        },
+        "entity.TenantLimits": {
+            "type": "object",
+            "properties": {
+                "max_channels": {
+                    "type": "integer"
+                },
+                "max_contacts": {
+                    "type": "integer"
+                },
+                "max_messages_per_month": {
+                    "type": "integer"
+                },
+                "max_users": {
+                    "type": "integer"
+                }
+            }
+        },
+        "entity.TenantStatus": {
+            "type": "string",
+            "enum": [
+                "active",
+                "suspended",
+                "cancelled"
+            ],
+            "x-enum-varnames": [
+                "TenantStatusActive",
+                "TenantStatusSuspended",
+                "TenantStatusCancelled"
+            ]
         },
         "entity.Tool": {
             "type": "object",
@@ -14006,6 +14790,19 @@ const docTemplate = `{
                 "TransitionConditionContains",
                 "TransitionConditionRegex",
                 "TransitionConditionEntity"
+            ]
+        },
+        "entity.UserStatus": {
+            "type": "string",
+            "enum": [
+                "active",
+                "inactive",
+                "suspended"
+            ],
+            "x-enum-varnames": [
+                "UserStatusActive",
+                "UserStatusInactive",
+                "UserStatusSuspended"
             ]
         },
         "entity.VRENodeConfig": {
@@ -14204,6 +15001,29 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.CreateAdminTenantRequest": {
+            "type": "object",
+            "required": [
+                "name",
+                "slug"
+            ],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "maxLength": 255
+                },
+                "settings": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "slug": {
+                    "type": "string",
+                    "maxLength": 100
+                }
+            }
+        },
         "handlers.CreateBotRequest": {
             "type": "object",
             "required": [
@@ -14214,6 +15034,10 @@ const docTemplate = `{
             ],
             "properties": {
                 "custom_api_key": {
+                    "type": "string"
+                },
+                "custom_api_style": {
+                    "description": "CustomAPIStyle selects the OpenAI-compatible request shape\n(\"chat_completions\" | \"responses\"); empty = legacy chat_completions.",
                     "type": "string"
                 },
                 "custom_base_url": {
@@ -14231,6 +15055,10 @@ const docTemplate = `{
                 },
                 "provider": {
                     "description": "openai, anthropic, ollama, custom, openrouter, opencode-go, opencode-zen",
+                    "type": "string"
+                },
+                "provider_api_key": {
+                    "description": "ProviderAPIKey is the optional per-bot credential override for the\nbot's provider. Not accepted for custom, which authenticates with\ncustom_api_key.",
                     "type": "string"
                 },
                 "system_prompt": {
@@ -14441,6 +15269,27 @@ const docTemplate = `{
                 "type": {
                     "description": "faq, documents, website",
                     "type": "string"
+                }
+            }
+        },
+        "handlers.CreatePlatformOwnerRequest": {
+            "type": "object",
+            "required": [
+                "email",
+                "name",
+                "password"
+            ],
+            "properties": {
+                "email": {
+                    "type": "string",
+                    "format": "email"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "password": {
+                    "type": "string",
+                    "minLength": 8
                 }
             }
         },
@@ -14743,6 +15592,45 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.OwnerPasswordRequest": {
+            "type": "object",
+            "required": [
+                "password"
+            ],
+            "properties": {
+                "password": {
+                    "type": "string",
+                    "minLength": 8
+                }
+            }
+        },
+        "handlers.OwnerPasswordResponse": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.OwnerStatusRequest": {
+            "type": "object",
+            "required": [
+                "status"
+            ],
+            "properties": {
+                "status": {
+                    "enum": [
+                        "active",
+                        "inactive"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/entity.UserStatus"
+                        }
+                    ]
+                }
+            }
+        },
         "handlers.PaginatedPagination": {
             "type": "object",
             "properties": {
@@ -14992,9 +15880,40 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.UpdateAdminTenantRequest": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "maxLength": 255
+                },
+                "settings": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "status": {
+                    "enum": [
+                        "active",
+                        "suspended",
+                        "cancelled"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/entity.TenantStatus"
+                        }
+                    ]
+                }
+            }
+        },
         "handlers.UpdateBotConfigRequest": {
             "type": "object",
             "properties": {
+                "clear_provider_api_key": {
+                    "description": "ClearProviderAPIKey explicitly removes the stored override.",
+                    "type": "boolean"
+                },
                 "confidence_threshold": {
                     "type": "number"
                 },
@@ -15003,6 +15922,10 @@ const docTemplate = `{
                 },
                 "custom_api_key": {
                     "description": "CustomAPIKey: empty or \"__redacted__\" preserves the stored token.",
+                    "type": "string"
+                },
+                "custom_api_style": {
+                    "description": "CustomAPIStyle selects the OpenAI-compatible request shape\n(\"chat_completions\" | \"responses\"); nil keeps the stored value.",
                     "type": "string"
                 },
                 "custom_base_url": {
@@ -15026,6 +15949,10 @@ const docTemplate = `{
                 "model": {
                     "type": "string"
                 },
+                "provider_api_key": {
+                    "description": "ProviderAPIKey: empty or \"__redacted__\" preserves the stored override.",
+                    "type": "string"
+                },
                 "system_prompt": {
                     "type": "string"
                 },
@@ -15047,8 +15974,20 @@ const docTemplate = `{
         "handlers.UpdateBotRequest": {
             "type": "object",
             "properties": {
+                "clear_provider_api_key": {
+                    "description": "ClearProviderAPIKey explicitly removes the stored override.",
+                    "type": "boolean"
+                },
                 "custom_api_key": {
                     "description": "CustomAPIKey: empty or \"__redacted__\" preserves the stored token.",
+                    "type": "string"
+                },
+                "custom_api_key_revision": {
+                    "description": "CustomAPIKeyRevision echoes the revision of the stored credential loaded\nwith the bot; when set, a mismatch rejects the write with a conflict.",
+                    "type": "integer"
+                },
+                "custom_api_style": {
+                    "description": "CustomAPIStyle selects the OpenAI-compatible request shape\n(\"chat_completions\" | \"responses\"); nil keeps the stored value.",
                     "type": "string"
                 },
                 "custom_base_url": {
@@ -15067,7 +16006,18 @@ const docTemplate = `{
                 "name": {
                     "type": "string"
                 },
+                "original_custom_api_style": {
+                    "type": "string"
+                },
+                "original_custom_base_url": {
+                    "description": "OriginalCustomBaseURL and OriginalCustomAPIStyle carry the raw loaded\nendpoint settings the caller's probe was bound to. When present, a\nconcurrent stored URL/style change rejects the write with a conflict;\nomitted, the guard stays off.",
+                    "type": "string"
+                },
                 "provider": {
+                    "type": "string"
+                },
+                "provider_api_key": {
+                    "description": "ProviderAPIKey: empty or \"__redacted__\" preserves the stored override.",
                     "type": "string"
                 },
                 "system_prompt": {
@@ -15245,10 +16195,20 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "role": {
-                    "type": "string"
+                    "type": "string",
+                    "enum": [
+                        "agent",
+                        "supervisor",
+                        "admin"
+                    ]
                 },
                 "status": {
-                    "type": "string"
+                    "type": "string",
+                    "enum": [
+                        "active",
+                        "inactive",
+                        "suspended"
+                    ]
                 }
             }
         },

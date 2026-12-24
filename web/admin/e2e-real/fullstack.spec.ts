@@ -33,9 +33,7 @@ import {
   findTemplateByName,
   findUserByEmail,
   getAnalyticsOverview,
-  getObservabilityLogs,
-  getObservabilityQueue,
-  getObservabilityStats,
+  expectObservabilityDenied,
   changeMyPassword,
   deleteApiKeyByID,
   deleteTemplateByID,
@@ -151,60 +149,15 @@ test.describe('Admin Full Stack', () => {
     await assertNoApplicationError(page)
   })
 
-  test('loads observability page against the real API', async ({ page, request }) => {
-    await getObservabilityLogs(request)
-    await loginWithRealApi(page)
-
-    await page.goto('/observability')
-    await expect(page.getByRole('heading', { name: 'Observability', level: 1 })).toBeVisible()
-    await expect(page.getByRole('tab', { name: /Logs/i })).toBeVisible()
-    await expect(page.getByRole('heading', { name: /Channel Logs/i })).toBeVisible()
-    await assertNoApplicationError(page)
-  })
-
-  test('switches observability tabs against the real API', async ({ page, request }) => {
-    await getObservabilityQueue(request)
-    await getObservabilityStats(request, 'day')
-    await loginWithRealApi(page)
-
-    await page.goto('/observability')
-
-    const queueResponse = page.waitForResponse((response) =>
-      response.url().includes('/api/v1/observability/queue') &&
-      response.status() === 200
-    )
-    await page.getByRole('tab', { name: /Message Queues/i }).click()
-    await queueResponse
-    await expect(page.getByText(/LINKTOR_MESSAGES|No streams found/i).first()).toBeVisible()
-
-    const statsResponse = page.waitForResponse((response) =>
-      response.url().includes('/api/v1/observability/stats') &&
-      response.url().includes('period=day') &&
-      response.status() === 200
-    )
-    await page.getByRole('tab', { name: /Statistics/i }).click()
-    await statsResponse
-    await expect(page.getByRole('tabpanel', { name: /Statistics/i })).toBeVisible()
-    await expect(page.getByText(/Connected Channels/i).first()).toBeVisible()
-    await assertNoApplicationError(page)
-  })
-
-  test('changes observability statistics period against the real API', async ({ page }) => {
-    await loginWithRealApi(page)
-    await page.goto('/observability')
-    await page.getByRole('tab', { name: /Statistics/i }).click()
-
-    const statsResponse = page.waitForResponse((response) =>
-      response.url().includes('/api/v1/observability/stats') &&
-      response.url().includes('period=week') &&
-      response.status() === 200
-    )
-
-    await page.getByRole('combobox').click()
-    await page.getByRole('option', { name: /Last 7 Days/i }).click()
-    await statsResponse
-    await expect(page.getByRole('combobox')).toContainText(/Last 7 Days/i)
-    await assertNoApplicationError(page)
+  test('denies observability API to the tenant admin against the real API', async ({ request }) => {
+    for (const path of [
+      'logs?limit=1',
+      'queue',
+      'stats?period=day',
+      'stats?period=week',
+    ] as const) {
+      await expectObservabilityDenied(request, path)
+    }
   })
 
   test('loads channels page against the real API', async ({ page }) => {
