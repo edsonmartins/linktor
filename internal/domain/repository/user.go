@@ -39,6 +39,9 @@ type UserRepository interface {
 	// UpdatePassword updates only the password hash
 	UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error
 
+	// UpdateProfileNameEmail checks global email uniqueness and updates the tenant user atomically.
+	UpdateProfileNameEmail(ctx context.Context, id, tenantID, name, email string) error
+
 	// UpdateStatus updates only the user status
 	UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error
 

@@ -2432,6 +2432,8 @@
       "created": "Owner criado",
       "deactivated": "Owner desativado",
       "reactivated": "Owner reativado",
+      "editTitle": "Editar owner",
+      "updated": "Owner atualizado",
       "loadError": "Não foi possível carregar o owner.",
       "statusActive": "Ativo",
       "statusInactive": "Inativo",

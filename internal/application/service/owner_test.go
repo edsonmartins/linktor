@@ -90,6 +90,51 @@ func TestOwnerService(t *testing.T) {
 	}
 	_, err = create(b, "other@test.org", "12345678")
 	code(err, app.ErrCodeQuotaExceeded)
+	root := &entity.User{ID: "root", TenantID: "", Name: "Root", Email: "root@test.org", Role: entity.UserRoleSuperAdmin}
+	users.Users[root.ID] = root
+	code(users.UpdateProfileNameEmail(ctx, root.ID, "", "Hijack", "hijack@test.org"), app.ErrCodeUserNotFound)
+	require.Equal(t, "Root", users.Users[root.ID].Name)
+	require.Equal(t, "root@test.org", users.Users[root.ID].Email)
+	require.Zero(t, users.Users[root.ID].UpdatedAt)
+
+	users.Users["taken"] = &entity.User{ID: "taken", TenantID: b, Email: "taken@test.org", Role: entity.UserRoleAgent}
+	_, err = s.UpdateOwnerForTenant(ctx, uuid.NewString(), "Ana", "ana@test.org")
+	code(err, app.ErrCodeTenantNotFound)
+	_, err = s.UpdateOwnerForTenant(ctx, b, "Ana", "ana@test.org")
+	code(err, app.ErrCodeUserNotFound)
+	_, err = s.UpdateOwnerForTenant(ctx, a, "   ", "ana@test.org")
+	code(err, app.ErrCodeValidation)
+	_, err = s.UpdateOwnerForTenant(ctx, a, "Ana", " TAKEN@test.org ")
+	code(err, app.ErrCodeConflict)
+	beforeHash := users.Users[u.ID].PasswordHash
+	updated, err := s.UpdateOwnerForTenant(ctx, a, " Maria Editada ", " MARIA@test.org ")
+	require.NoError(t, err)
+	require.Equal(t, "Maria Editada", updated.Name)
+	require.Equal(t, "maria@test.org", updated.Email)
+	require.Equal(t, entity.UserRoleOwner, updated.Role)
+	require.Equal(t, entity.UserStatusActive, updated.Status)
+	require.Equal(t, beforeHash, updated.PasswordHash)
+
+	// Duplicado legado: FindByEmail devolve o próprio owner, mas outro usuário
+	// também usa o e-mail e o update deve ser recusado.
+	users.Users["legacy"] = &entity.User{ID: "legacy", TenantID: "zzz", Email: "maria@test.org", Role: entity.UserRoleAgent}
+	found, err := users.FindByEmail(ctx, "maria@test.org")
+	require.NoError(t, err)
+	require.Equal(t, u.ID, found.ID)
+	_, err = s.UpdateOwnerForTenant(ctx, a, "Maria Editada", " MARIA@test.org ")
+	code(err, app.ErrCodeConflict)
+
+	updated, err = s.UpdateOwnerForTenant(ctx, a, "Ana", " ANA@Test.Org ")
+	require.NoError(t, err)
+	require.Equal(t, "Ana", updated.Name)
+	require.Equal(t, "ana@test.org", updated.Email)
+	require.Equal(t, beforeHash, updated.PasswordHash)
+	require.Equal(t, "ana@test.org", users.Users[u.ID].Email)
+	result, err := auth.Login(ctx, "ANA@test.org", "abcdefgh")
+	require.NoError(t, err)
+	require.Equal(t, a, result.User.TenantID)
+	_, err = auth.Login(ctx, "maria@test.org", "abcdefgh")
+	code(err, app.ErrCodeInvalidCredentials)
 	users.ReturnError = app.Internal("db")
 	_, err = create(b, "other@test.org", "12345678")
 	code(err, app.ErrCodeInternal)

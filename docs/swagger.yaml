@@ -3640,6 +3640,17 @@ definitions:
       name:
         type: string
     type: object
+  handlers.UpdatePlatformOwnerRequest:
+    properties:
+      email:
+        format: email
+        type: string
+      name:
+        type: string
+    required:
+    - email
+    - name
+    type: object
   handlers.UpdateStatusRequest:
     properties:
       status:
@@ -4433,6 +4444,64 @@ paths:
       security:
       - BearerAuth: []
       summary: Create tenant owner
+      tags:
+      - platform
+    put:
+      consumes:
+      - application/json
+      description: Updates the owner name and email; role, status and password are
+        unchanged
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Owner name and email
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.UpdatePlatformOwnerRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Update tenant owner
       tags:
       - platform
   /admin/tenants/{id}/owner/password:

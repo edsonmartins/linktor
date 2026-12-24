@@ -2427,6 +2427,8 @@
       "created": "Owner created",
       "deactivated": "Owner deactivated",
       "reactivated": "Owner reactivated",
+      "editTitle": "Edit owner",
+      "updated": "Owner updated",
       "loadError": "Could not load owner.",
       "statusActive": "Active",
       "statusInactive": "Inactive",

@@ -70,6 +70,11 @@ export interface CreateTenantOwnerInput {
   password: string
 }
 
+export interface UpdateTenantOwnerInput {
+  name: string
+  email: string
+}
+
 export interface TenantLimits {
   max_channels: number
   max_users: number

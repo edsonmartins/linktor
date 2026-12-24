@@ -153,6 +153,26 @@ func (m *MockUserRepository) UpdatePassword(ctx context.Context, id, tenantID, p
 	return nil
 }
 
+func (m *MockUserRepository) UpdateProfileNameEmail(ctx context.Context, id, tenantID, name, email string) error {
+	if m.ReturnError != nil {
+		return m.ReturnError
+	}
+	user, ok := m.Users[id]
+	if tenantID == "" || !ok || user.TenantID != tenantID {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	for _, u := range m.Users {
+		if u.ID != id && strings.EqualFold(u.Email, email) {
+			return errors.New(errors.ErrCodeConflict, "Email already in use")
+		}
+	}
+	user.Name = name
+	user.Email = email
+	user.UpdatedAt = time.Now()
+	return nil
+}
+
 func (m *MockUserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
 	return m.UpdateProfileWithStatus(ctx, id, tenantID, nil, nil, nil, &status)
 }

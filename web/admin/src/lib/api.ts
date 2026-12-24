@@ -10,6 +10,7 @@ import type {
   Tenant,
   TenantOwner,
   UpdateTenantInput,
+  UpdateTenantOwnerInput,
 } from '@/types'
 
 // Flag to prevent multiple simultaneous refresh attempts
@@ -309,6 +310,8 @@ export const tenantsApi = {
     api.get<TenantOwner>(`/admin/tenants/${tenantId}/owner`),
   createOwner: (tenantId: string, input: CreateTenantOwnerInput) =>
     api.post<TenantOwner>(`/admin/tenants/${tenantId}/owner`, input),
+  updateOwner: (tenantId: string, input: UpdateTenantOwnerInput) =>
+    api.put<TenantOwner>(`/admin/tenants/${tenantId}/owner`, input),
   resetOwnerPassword: (tenantId: string, password: string) =>
     api.put<{ message?: string }>(`/admin/tenants/${tenantId}/owner/password`, { password }),
   setOwnerStatus: (tenantId: string, status: 'active' | 'inactive') =>

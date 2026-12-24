@@ -269,6 +269,50 @@ func (r *UserRepository) UpdatePassword(ctx context.Context, id, tenantID, passw
 	return nil
 }
 
+// UpdateProfileNameEmail serializes email changes with creates and other updates.
+func (r *UserRepository) UpdateProfileNameEmail(ctx context.Context, id, tenantID, name, email string) error {
+	if tenantID == "" {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update profile")
+	}
+	defer tx.Rollback(ctx)
+
+	key, err := lockEmail(ctx, tx, email)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to lock email")
+	}
+	var taken bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM users WHERE LOWER(email) = $1 AND id <> $2
+	)`, key, id).Scan(&taken); err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to check email")
+	}
+	if taken {
+		return errors.New(errors.ErrCodeConflict, "Email already in use")
+	}
+
+	result, err := tx.Exec(ctx, `
+		UPDATE users SET name = $3, email = $4, updated_at = now()
+		WHERE id = $1 AND tenant_id = $2
+	`, id, tenantID, name, key)
+
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update profile")
+	}
+
+	if result.RowsAffected() == 0 {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to commit profile update")
+	}
+	return nil
+}
+
 // UpdateStatus updates only the status, scoped to the tenant (INV-001
 // defense-in-depth).
 func (r *UserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
