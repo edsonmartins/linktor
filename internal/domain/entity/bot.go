@@ -17,6 +17,10 @@ const (
 // MaxBotModelLength matches the bots.model column size (VARCHAR(100)).
 const MaxBotModelLength = 100
 
+// DefaultMaxOutputTokens is the default output token budget for bots when
+// max_tokens is unset (zero). Explicit positive overrides are preserved.
+const DefaultMaxOutputTokens = 64000
+
 // AIProviderType represents the AI provider
 type AIProviderType string
 
@@ -240,7 +244,7 @@ func NewBot(tenantID, name string, botType BotType, provider AIProviderType, mod
 		Config: BotConfig{
 			SystemPrompt:        "You are a helpful customer service assistant.",
 			Temperature:         0.7,
-			MaxTokens:           1024,
+			MaxTokens:           DefaultMaxOutputTokens,
 			ConfidenceThreshold: 0.7,
 			EscalationRules:     []EscalationRule{},
 			FallbackMessage:     "I'm sorry, I couldn't understand your request. Let me connect you with a human agent.",

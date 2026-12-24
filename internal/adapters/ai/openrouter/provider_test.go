@@ -218,7 +218,7 @@ func TestOpenRouterProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
 		var got chatRequestBody
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
 		assert.Equal(t, "openai/gpt-4o-mini", got.Model)
-		assert.Equal(t, 1024, got.MaxTokens)
+		assert.Equal(t, 64000, got.MaxTokens)
 		assert.Equal(t, 0.7, got.Temperature)
 		require.Len(t, got.Messages, 2)
 		assert.Equal(t, "system", got.Messages[0].Role)
@@ -244,6 +244,27 @@ func TestOpenRouterProvider_Complete_MapsResponseAndDefaults(t *testing.T) {
 	assert.Equal(t, 12, resp.PromptTokens)
 	assert.Equal(t, 8, resp.CompTokens)
 	assert.Equal(t, "stop", resp.FinishReason)
+}
+
+func TestOpenRouterProvider_Complete_KeepsExplicitMaxTokens(t *testing.T) {
+	captured := make(chan chatRequestBody, 1)
+	server := newOpenRouterServer(t, emptyCatalogHandler, func(w http.ResponseWriter, r *http.Request) {
+		var got chatRequestBody
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		captured <- got
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionJSON("OK", "openai/gpt-4o-mini"))
+	})
+	defer server.Close()
+
+	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: server.URL})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Messages:  []service.Message{{Role: "user", Content: "Hi"}},
+		MaxTokens: 512,
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, 512, (<-captured).MaxTokens)
 }
 
 func TestOpenRouterProvider_Complete_SanitizesUpstreamError(t *testing.T) {

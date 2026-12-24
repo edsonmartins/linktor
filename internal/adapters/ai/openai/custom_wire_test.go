@@ -248,7 +248,7 @@ func TestV6Wire(t *testing.T) {
 				want: &ChatCompletionRequest{
 					Model:       "modelo-1",
 					Messages:    []ChatMessage{{Role: "user", Content: ""}},
-					MaxTokens:   1024,
+					MaxTokens:   64000,
 					Temperature: 0.7,
 				},
 			},
@@ -261,7 +261,7 @@ func TestV6Wire(t *testing.T) {
 				want: &ChatCompletionRequest{
 					Model:       "modelo-1",
 					Messages:    []ChatMessage{{Role: "user", Content: "ele disse \"olá\" e \\ barra\nlinha2\ttab 漢字 🎧"}},
-					MaxTokens:   1024,
+					MaxTokens:   64000,
 					Temperature: 0.7,
 				},
 			},
@@ -271,7 +271,7 @@ func TestV6Wire(t *testing.T) {
 				want: &ChatCompletionRequest{
 					Model:       "modelo-1",
 					Messages:    []ChatMessage{},
-					MaxTokens:   1024,
+					MaxTokens:   64000,
 					Temperature: 0.7,
 				},
 			},
@@ -284,7 +284,7 @@ func TestV6Wire(t *testing.T) {
 				want: &ChatCompletionRequest{
 					Model:       "modelo-1",
 					Messages:    []ChatMessage{{Role: "user", Content: "oi"}},
-					MaxTokens:   1024,
+					MaxTokens:   64000,
 					Temperature: 0.7,
 				},
 			},
@@ -326,7 +326,7 @@ func TestV6Wire(t *testing.T) {
 				},
 			},
 			{
-				name: "defaults_1024",
+				name: "defaults_64000",
 				req: &service.CompletionRequest{
 					Model:    "modelo-1",
 					Messages: []service.Message{{Role: "user", Content: "oi"}},
@@ -334,7 +334,7 @@ func TestV6Wire(t *testing.T) {
 				want: &ResponsesRequest{
 					Model:           "modelo-1",
 					Input:           []ChatMessage{{Role: "user", Content: "oi"}},
-					MaxOutputTokens: 1024,
+					MaxOutputTokens: 64000,
 				},
 			},
 		}
@@ -402,7 +402,7 @@ func TestV6Wire(t *testing.T) {
 		assert.Equal(t, v6wMustMarshal(t, &ChatCompletionRequest{
 			Model:       "modelo-1",
 			Messages:    []ChatMessage{{Role: "user", Content: "olha"}},
-			MaxTokens:   1024,
+			MaxTokens:   64000,
 			Temperature: 0.7,
 		}), got.body, "nativo nunca mapeia anexos (R1)")
 		assert.NotContains(t, string(got.body), "v6w-att-id-sentinel")

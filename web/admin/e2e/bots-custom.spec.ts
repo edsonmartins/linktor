@@ -249,7 +249,7 @@ test.describe('Bots — custom provider', () => {
 
     const apiStyleGroup = (dialog: Locator) => dialog.getByRole('radiogroup', { name: 'API style' })
 
-    test('shows the API style only for custom, resets to Responses and navigates by keyboard', async ({ page }) => {
+    test('shows the API style only for custom, defaults to Chat Completions and navigates by keyboard', async ({ page }) => {
       const discovery: Body[] = []
       await mockProviders(page, discovery)
       const dialog = await openCreateDialog(page)
@@ -257,30 +257,30 @@ test.describe('Bots — custom provider', () => {
 
       await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
       await expect(apiStyleGroup(dialog)).toBeVisible()
-      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
-      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'false')
+      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
+      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'false')
 
       // Click changes the selection (visible label of the Radix radio item).
-      await dialog.getByText('Chat Completions', { exact: true }).click()
-      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
+      await dialog.getByText('Responses', { exact: true }).click()
+      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
 
       await pickProvider(page, dialog, 'Custom', 'OpenAI', discovery)
       await expect(apiStyleGroup(dialog)).toHaveCount(0)
 
-      // Switching back to custom resets the style to Responses (R2).
+      // Switching back to custom resets the style to Chat Completions.
       await pickProvider(page, dialog, 'OpenAI', 'Custom', discovery)
-      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
+      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
 
       // Radix RadioGroup: Tab from the provider trigger focuses the checked
-      // radio (visible focus ring on the label) and ArrowLeft selects Chat.
+      // radio (visible focus ring on the label) and ArrowRight selects Responses.
       await dialog.getByRole('combobox').filter({ hasText: /^Custom$/ }).focus()
       await page.keyboard.press('Tab')
-      await expect(dialog.getByRole('radio', { name: 'Responses' })).toBeFocused()
-      const responsesLabel = dialog.locator('label').filter({ hasText: 'Responses' })
-      await expect(responsesLabel).toHaveClass(/focus-within:ring-2/)
-      await page.keyboard.press('ArrowLeft')
-      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
-      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'false')
+      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toBeFocused()
+      const chatLabel = dialog.locator('label').filter({ hasText: 'Chat Completions' })
+      await expect(chatLabel).toHaveClass(/focus-within:ring-2/)
+      await page.keyboard.press('ArrowRight')
+      await expect(dialog.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
+      await expect(dialog.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'false')
     })
 
     test('discovers models and posts the custom create payload', async ({ page }) => {
@@ -308,13 +308,13 @@ test.describe('Bots — custom provider', () => {
 
       // The create dialog sends the trimmed input verbatim; the backend
       // normalizes it before storing (…/v1/ → …/v1, verified in Go). The new
-      // bot validates and saves with the Responses style (R2).
+      // bot validates and saves with the Chat Completions style (default).
       await expect.poll(() => discovery).toEqual([
         {
           provider: 'custom',
           base_url: 'https://api.exemplo.com/v1/',
           api_key: 'nk-token-4',
-          api_style: 'responses',
+          api_style: 'chat_completions',
         },
       ])
       await expect(tokenAccepted(page)).toBeVisible()
@@ -328,7 +328,7 @@ test.describe('Bots — custom provider', () => {
           model: 'modelo-2',
           custom_base_url: 'https://api.exemplo.com/v1/',
           custom_api_key: 'nk-token-4',
-          custom_api_style: 'responses',
+          custom_api_style: 'chat_completions',
         },
       ])
       await expect(page.getByRole('dialog')).toHaveCount(0)
@@ -340,7 +340,7 @@ test.describe('Bots — custom provider', () => {
       await page.route('**/api/v1/bots', async (route) => {
         if (route.request().method() === 'POST') {
           created.push(JSON.parse(route.request().postData() ?? '{}'))
-          await fulfillJson(route, { success: true, data: customBot('https://api.exemplo.com/v1', 'chat_completions') }, 201)
+          await fulfillJson(route, { success: true, data: customBot('https://api.exemplo.com/v1', 'responses') }, 201)
           return
         }
         await fulfillJson(route, {
@@ -358,7 +358,7 @@ test.describe('Bots — custom provider', () => {
       await validateButton(dialog).click()
       await selectDiscoveredModel(page, dialog)
 
-      await dialog.getByText('Chat Completions', { exact: true }).click()
+      await dialog.getByText('Responses', { exact: true }).click()
       // Changing the style clears both the listed models and the selection.
       await expect(modelTrigger(dialog)).toHaveText('Select a model')
       await modelTrigger(dialog).click()
@@ -371,7 +371,7 @@ test.describe('Bots — custom provider', () => {
         provider: 'custom',
         base_url: 'https://api.exemplo.com/v1',
         api_key: 'nk-token-5',
-        api_style: 'chat_completions',
+        api_style: 'responses',
       })
       await selectDiscoveredModel(page, dialog)
       await dialog.getByRole('button', { name: 'Create Bot' }).click()
@@ -379,7 +379,7 @@ test.describe('Bots — custom provider', () => {
       expect(created[0]).toMatchObject({
         provider: 'custom',
         model: 'modelo-2',
-        custom_api_style: 'chat_completions',
+        custom_api_style: 'responses',
       })
     })
 
@@ -414,7 +414,7 @@ test.describe('Bots — custom provider', () => {
         await expect.poll(() => discovery).toHaveLength(i + 1)
         await expect(tokenRejected(page)).toBeVisible()
       }
-      expect(discovery).toEqual(rejected.map((base_url) => ({ provider: 'custom', base_url, api_style: 'responses' })))
+      expect(discovery).toEqual(rejected.map((base_url) => ({ provider: 'custom', base_url, api_style: 'chat_completions' })))
 
       // No discovered model: submit is blocked and nothing is created.
       await expect(dialog.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
@@ -423,6 +423,48 @@ test.describe('Bots — custom provider', () => {
   })
 
   test.describe('edit detail', () => {
+    const maxTokensCases: { name: string; maxTokens?: number; expected: string }[] = [
+      { name: 'zero', maxTokens: 0, expected: '64000' },
+      { name: 'absent', expected: '64000' },
+      { name: 'positive', maxTokens: 512, expected: '512' },
+    ]
+    for (const tc of maxTokensCases) {
+      test(`displays ${tc.expected} for ${tc.name} max_tokens`, async ({ page }) => {
+        const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+        const discovery: Body[] = []
+        const autoModels: Body[] = []
+        const bot = customBot('https://api.exemplo.com/v1')
+        if (tc.maxTokens === undefined) {
+          delete (bot.config as Partial<Bot['config']>).max_tokens
+        } else {
+          bot.config.max_tokens = tc.maxTokens
+        }
+        await mockBotDetail(page, bot, caps, autoModels)
+        await openBotDetail(page, bot, discovery, autoModels)
+
+        await expect(page.locator('input[type="number"]').first()).toHaveValue(tc.expected)
+      })
+    }
+
+    test('clearing and typing a new max_tokens keeps editing and saves the override', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const autoModels: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps, autoModels)
+      await openBotDetail(page, bot, discovery, autoModels)
+
+      const maxTokens = page.locator('input[type="number"]').first()
+      await expect(maxTokens).toHaveValue('1024')
+      await maxTokens.fill('')
+      await expect(maxTokens).toHaveValue('')
+      await maxTokens.pressSequentially('512')
+      await expect(maxTokens).toHaveValue('512')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 512 }])
+    })
+
     test('legacy custom bot loads Chat Completions and saves the chosen style in PUT /bots/:id', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []

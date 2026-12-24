@@ -87,9 +87,18 @@ func TestProvider_Complete(t *testing.T) {
 		},
 	}
 
+	captured := make(chan ChatCompletionRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "POST", r.Method)
 		assert.Equal(t, "/chat/completions", r.URL.Path)
+
+		var req ChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		captured <- req
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(mockResp)
@@ -118,17 +127,19 @@ func TestProvider_Complete(t *testing.T) {
 	assert.Equal(t, 10, resp.CompTokens)
 	assert.Equal(t, "stop", resp.FinishReason)
 	assert.Greater(t, resp.LatencyMs, int64(-1))
+	assert.Equal(t, 100, (<-captured).MaxTokens, "explicit max_tokens must be preserved")
 }
 
 func TestProvider_Complete_WithSystemPrompt(t *testing.T) {
+	captured := make(chan ChatCompletionRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req ChatCompletionRequest
-		json.NewDecoder(r.Body).Decode(&req)
-
-		// Should have system message prepended
-		require.NotEmpty(t, req.Messages)
-		assert.Equal(t, "system", req.Messages[0].Role)
-		assert.Equal(t, "You are helpful.", req.Messages[0].Content)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		captured <- req
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ChatCompletionResponse{
@@ -153,6 +164,12 @@ func TestProvider_Complete_WithSystemPrompt(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "Sure!", resp.Content)
+
+	got := <-captured
+	require.NotEmpty(t, got.Messages)
+	assert.Equal(t, "system", got.Messages[0].Role)
+	assert.Equal(t, "You are helpful.", got.Messages[0].Content)
+	assert.Equal(t, 64000, got.MaxTokens, "zero max_tokens must use the shared default")
 }
 
 func TestProvider_Complete_Error(t *testing.T) {

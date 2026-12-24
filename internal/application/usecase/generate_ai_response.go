@@ -214,7 +214,7 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	// Prepare completion request
 	maxTokens := bot.Config.MaxTokens
 	if maxTokens == 0 {
-		maxTokens = 1024
+		maxTokens = entity.DefaultMaxOutputTokens
 	}
 
 	temperature := bot.Config.Temperature

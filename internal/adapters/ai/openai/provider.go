@@ -151,7 +151,7 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	// Set defaults
 	maxTokens := req.MaxTokens
 	if maxTokens == 0 {
-		maxTokens = 1024
+		maxTokens = entity.DefaultMaxOutputTokens
 	}
 
 	temperature := req.Temperature

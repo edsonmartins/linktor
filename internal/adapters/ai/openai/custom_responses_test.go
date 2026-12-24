@@ -66,7 +66,7 @@ func TestProvider_Complete_CustomResponsesClampsMinOutputTokens(t *testing.T) {
 		{8, 16},
 		{16, 16},
 		{64, 64},
-		{0, 1024},
+		{0, 64000},
 	}
 	for _, tc := range cases {
 		var mu sync.Mutex

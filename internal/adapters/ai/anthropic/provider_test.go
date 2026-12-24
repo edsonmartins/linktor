@@ -109,6 +109,48 @@ func TestProvider_Complete(t *testing.T) {
 	assert.Greater(t, resp.LatencyMs, int64(-1))
 }
 
+func TestProvider_Complete_MaxTokensDefaultAndOverride(t *testing.T) {
+	cases := []struct {
+		name      string
+		maxTokens int
+		want      int
+	}{
+		{name: "zero uses shared default", maxTokens: 0, want: 64000},
+		{name: "positive override preserved", maxTokens: 512, want: 512},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			captured := make(chan MessageRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req MessageRequest
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				captured <- req
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(MessageResponse{
+					ID:         "msg_tokens",
+					Type:       "message",
+					Role:       "assistant",
+					Model:      "claude-3-5-sonnet-20241022",
+					StopReason: "end_turn",
+					Content:    []ContentBlock{{Type: "text", Text: "ok"}},
+				})
+			}))
+			defer server.Close()
+
+			p := NewProvider(&ProviderConfig{APIKey: "test-key", BaseURL: server.URL})
+			_, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Messages:  []service.Message{{Role: "user", Content: "Hi"}},
+				MaxTokens: tc.maxTokens,
+			})
+			require.NoError(t, err)
+
+			got := <-captured
+			assert.Equal(t, tc.want, got.MaxTokens)
+		})
+	}
+}
+
 func TestProvider_Complete_WithSystemPrompt(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req MessageRequest

@@ -99,7 +99,7 @@ Campos de `POST /bots`:
 | `model` | sim | Um modelo do provedor — consulte `GET /ai/providers` |
 | `system_prompt` | não | Instruções do bot. Há um prompt padrão em inglês se ausente |
 | `temperature` | não | Padrão `0.7` |
-| `max_tokens` | não | Padrão `1024` |
+| `max_tokens` | não | Padrão `64000` |
 
 :::note
 A criação não valida `type`, `provider` nem `model` contra as listas acima — um valor incorreto é
