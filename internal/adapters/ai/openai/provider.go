@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -143,25 +142,6 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
 
-	// Build messages for OpenAI
-	messages := make([]ChatMessage, 0, len(req.Messages)+1)
-
-	// Add system prompt if provided
-	if req.SystemPrompt != "" {
-		messages = append(messages, ChatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
-	}
-
-	// Convert messages
-	for _, msg := range req.Messages {
-		messages = append(messages, ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
-	}
-
 	// Determine model to use
 	model := req.Model
 	if model == "" {
@@ -179,40 +159,29 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		temperature = 0.7
 	}
 
-	// Custom Responses API: same completion contract, different endpoint/body.
-	// The Responses API rejects max_output_tokens below 16 (the same limit the
-	// [Validar] probe uses); clamp only here so Chat Completions keeps the
-	// configured max_tokens untouched.
-	if p.client.customEndpoint && p.customAPIStyle == entity.CustomAPIStyleResponses {
-		maxOutputTokens := maxTokens
-		if maxOutputTokens < custombody.ResponsesMinOutputTokens {
-			maxOutputTokens = custombody.ResponsesMinOutputTokens
-		}
-		resp, err := p.client.CreateResponse(ctx, &ResponsesRequest{
-			Model:           model,
-			Input:           messages,
-			MaxOutputTokens: maxOutputTokens,
+	// Every custom endpoint goes through the multimodal dispatch, which owns
+	// the single completion slot and wraps every failure once.
+	if p.client.customEndpoint {
+		return p.completeCustomMultimodal(ctx, req, model, maxTokens, temperature, startTime)
+	}
+
+	// Build messages for OpenAI
+	messages := make([]ChatMessage, 0, len(req.Messages)+1)
+
+	// Add system prompt if provided
+	if req.SystemPrompt != "" {
+		messages = append(messages, ChatMessage{
+			Role:    "system",
+			Content: req.SystemPrompt,
 		})
-		if err != nil {
-			return nil, fmt.Errorf("OpenAI completion failed: %w", err)
-		}
-		tokensUsed := resp.Usage.TotalTokens
-		if tokensUsed == 0 {
-			tokensUsed = resp.Usage.InputTokens + resp.Usage.OutputTokens
-		}
-		finishReason := "stop"
-		if resp.Status == "incomplete" {
-			finishReason = "length"
-		}
-		return &service.CompletionResponse{
-			Content:      resp.Text(),
-			Model:        resp.Model,
-			TokensUsed:   tokensUsed,
-			PromptTokens: resp.Usage.InputTokens,
-			CompTokens:   resp.Usage.OutputTokens,
-			FinishReason: finishReason,
-			LatencyMs:    time.Since(startTime).Milliseconds(),
-		}, nil
+	}
+
+	// Convert messages
+	for _, msg := range req.Messages {
+		messages = append(messages, ChatMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
 	}
 
 	// Build request

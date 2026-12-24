@@ -76,7 +76,7 @@ func TestHandleClientMessage_SameSessionKeepsOneConversation(t *testing.T) {
 	require.NoError(t, h.handleClientMessage(ctx, client, channel, &MessagePayload{
 		ID: "msg-4", ContentType: "audio", Content: "",
 		Attachments: []AttachmentPayload{{
-			Type: "audio", URL: "http://media.test/api/v1/media/webchat/ch-webchat/a.webm",
+			Type: "audio", URL: "http://media.test/api/v1/media/inbound/webchat/ch-webchat/a.webm",
 			Filename: "audio-1.webm", MimeType: "audio/webm", SizeBytes: 1234,
 		}},
 	}))

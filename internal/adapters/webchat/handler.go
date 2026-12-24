@@ -528,7 +528,7 @@ func (h *Handler) UploadMedia(c *gin.Context) {
 		return
 	}
 
-	key := fmt.Sprintf("webchat/%s/%s%s", channel.ID, uuid.New().String(), ext)
+	key := fmt.Sprintf("inbound/webchat/%s/%s%s", channel.ID, uuid.New().String(), ext)
 	url, err := h.store.Upload(c.Request.Context(), key, data, mimeType)
 	if err != nil {
 		log.Printf("[webchat] upload: falha ao gravar %s: %v", key, err)

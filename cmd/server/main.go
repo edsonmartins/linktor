@@ -588,6 +588,13 @@ func main() {
 	// consumers can fetch them. Optional: nil falls back to the provider URL.
 	// Também guarda os anexos enviados pelo widget do WebChat.
 	mediaStore := buildMediaStore()
+	// Wire multimodal inference before serving requests or consuming NATS.
+	// SetMultimodalDeps requires the message link lookup; any failure aborts
+	// the boot. The legacy bot path receives the same signer/base.
+	if err := generateAIResponseUC.SetMultimodalDeps(messageRepo, mediaStore, mediaSigner, aiEgressPolicy, mediaPublicBaseURL()); err != nil {
+		logger.Fatal("Failed to configure multimodal AI response: " + err.Error())
+	}
+	botService.SetMediaSigner(mediaSigner, mediaPublicBaseURL())
 
 	// Create WebChat handler
 	webchatHandler := webchat.NewHandler(
@@ -1186,35 +1193,7 @@ func main() {
 			}
 
 			// Subscribe to bot response requests
-			if err := aiConsumer.SubscribeBotResponse(ctx, func(ctx context.Context, req *nats.BotResponseRequest) error {
-				result, err := generateAIResponseUC.Execute(ctx, &usecase.GenerateAIResponseInput{
-					MessageID:      req.MessageID,
-					ConversationID: req.ConversationID,
-					TenantID:       req.TenantID,
-					ChannelID:      req.ChannelID,
-					Content:        req.Content,
-				})
-				if err != nil {
-					return err
-				}
-
-				// If response was generated, send it via the send message use case
-				if result != nil && result.Response != "" && !result.ShouldEscalate {
-					_, err = sendMessageUC.Execute(ctx, &usecase.SendMessageInput{
-						TenantID:       req.TenantID,
-						ConversationID: req.ConversationID,
-						SenderID:       req.BotID,
-						SenderType:     entity.SenderTypeBot,
-						ContentType:    entity.ContentTypeText,
-						Content:        result.Response,
-						Metadata: map[string]string{
-							"ai_model":      result.Model,
-							"ai_confidence": fmt.Sprintf("%.2f", result.Confidence),
-						},
-					})
-				}
-				return err
-			}); err != nil {
+			if err := aiConsumer.SubscribeBotResponse(ctx, botResponseCallback(generateAIResponseUC, sendMessageUC)); err != nil {
 				logger.Warn("Failed to subscribe to bot response: " + err.Error())
 			}
 
@@ -1560,21 +1539,7 @@ func main() {
 			}
 
 			// AI
-			ai := protected.Group("/ai")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
-			{
-				ai.GET("/providers", aiHandler.ListProviders)
-				ai.POST("/custom-models", botHandler.CustomModels)
-				ai.GET("/providers/:provider/models", aiHandler.GetModels)
-				ai.POST("/complete", aiHandler.Complete)
-				ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
-				ai.POST("/classify-intent", aiHandler.ClassifyIntent)
-				ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
-				ai.POST("/generate-response", aiHandler.GenerateResponse)
-				ai.POST("/analyze-message", aiHandler.AnalyzeMessage)
-				ai.POST("/escalate", aiHandler.Escalate)
-			}
+			registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)
 
 			// Knowledge Bases
 			knowledge := protected.Group("/knowledge-bases")
@@ -1845,13 +1810,7 @@ func main() {
 	router.Static("/widget", "./web/embed")
 
 	// Create HTTP server
-	srv := &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
+	srv := newHTTPServer(fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port), router)
 
 	// Start server in goroutine
 	go func() {
@@ -2320,6 +2279,43 @@ func statusEventPayload(messageID, channelID string, status *nats.StatusUpdate) 
 	return payload
 }
 
+// registerAIRoutes mounts the AI endpoints on the protected API group. The
+// production router and the server wiring test share this registration so the
+// published route and its ai:use scope gate are exercised through the real
+// middleware chain.
+func registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler) {
+	ai := protected.Group("/ai")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
+	{
+		ai.GET("/providers", aiHandler.ListProviders)
+		ai.POST("/custom-models", botHandler.CustomModels)
+		ai.GET("/providers/:provider/models", aiHandler.GetModels)
+		ai.POST("/complete", aiHandler.Complete)
+		ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
+		ai.POST("/classify-intent", aiHandler.ClassifyIntent)
+		ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
+		ai.POST("/generate-response", aiHandler.GenerateResponse)
+		ai.POST("/analyze-message", aiHandler.AnalyzeMessage)
+		ai.POST("/escalate", aiHandler.Escalate)
+	}
+}
+
+// newHTTPServer builds the production HTTP server. WithAIGenerateWriteBudget
+// wraps the router outside Gin so the AI generate-response budget starts before
+// routing/auth/body binding and bounds the body read to the pre-margin window;
+// 15s WriteTimeout keeps a 3s reserve to write the response (15 - min(3, 15/5)
+// = 12s budget). The NATS callback budget is independent and unchanged.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:         addr,
+		Handler:      handlers.WithAIGenerateWriteBudget(handler),
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+}
+
 // buildMediaStore constructs the optional inbound-media store from the
 // environment, preferring MinIO (S3-compatible) when configured and falling back
 // to a local filesystem store, then to nil. When nil, inbound media re-hosting
@@ -2380,6 +2376,81 @@ func statusEventType(status string) string {
 
 // ListParams alias for database package
 type ListParams = database.ListParams
+
+// botResponseTimeout bounds the whole callback (generation, downloads, uploads,
+// cleanup and outbound send). SubscribeBotResponse already derives deliveryCtx
+// from botResponseBudget(AckWait=60s)=50s; this cap is defense in depth:
+// WithTimeout never extends the parent deadline (effective = min of both) and
+// the NATS budget is not reduced.
+const botResponseTimeout = 50 * time.Second
+
+// botResponseSendInput maps a generated AI response (text and/or attachments)
+// to the outbound message sent to the contact. Attachment-only responses use
+// the first valid attachment type as ContentType; escalation/empty responses
+// are not sent.
+func botResponseSendInput(req *nats.BotResponseRequest, result *usecase.GenerateAIResponseOutput) (*usecase.SendMessageInput, bool) {
+	if result == nil || result.ShouldEscalate {
+		return nil, false
+	}
+	var attachments []*usecase.AttachmentInput
+	firstType := ""
+	for _, att := range result.Attachments {
+		if att == nil || att.Type == "" {
+			continue
+		}
+		attachments = append(attachments, att)
+		if firstType == "" {
+			firstType = att.Type
+		}
+	}
+	if result.Response == "" && firstType == "" {
+		return nil, false
+	}
+	contentType := entity.ContentTypeText
+	if result.Response == "" {
+		contentType = entity.ContentType(firstType)
+	}
+	return &usecase.SendMessageInput{
+		TenantID:       req.TenantID,
+		ConversationID: req.ConversationID,
+		SenderID:       req.BotID,
+		SenderType:     entity.SenderTypeBot,
+		ContentType:    contentType,
+		Content:        result.Response,
+		Metadata: map[string]string{
+			"ai_model":      result.Model,
+			"ai_confidence": fmt.Sprintf("%.2f", result.Confidence),
+		},
+		Attachments: attachments,
+	}, true
+}
+
+// botResponseCallbackWithTimeout is the callback shared with production and
+// tests; the timeout covers generation, downloads, uploads, cleanup and send.
+func botResponseCallbackWithTimeout(generate *usecase.GenerateAIResponseUseCase, send *usecase.SendMessageUseCase, timeout time.Duration) nats.BotResponseHandler {
+	return func(ctx context.Context, req *nats.BotResponseRequest) error {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		result, err := generate.Execute(ctx, &usecase.GenerateAIResponseInput{
+			MessageID:      req.MessageID,
+			ConversationID: req.ConversationID,
+			TenantID:       req.TenantID,
+			ChannelID:      req.ChannelID,
+			Content:        req.Content,
+		})
+		if err != nil {
+			return err
+		}
+		if input, ok := botResponseSendInput(req, result); ok {
+			_, err = send.Execute(ctx, input)
+		}
+		return err
+	}
+}
+
+func botResponseCallback(generate *usecase.GenerateAIResponseUseCase, send *usecase.SendMessageUseCase) nats.BotResponseHandler {
+	return botResponseCallbackWithTimeout(generate, send, botResponseTimeout)
+}
 
 // buildCustomAIProvider builds the per-bot OpenAI-compatible provider using the
 // deployment's outbound egress policy.

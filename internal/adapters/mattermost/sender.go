@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strings"
 
+	mediafetch "github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/internal/outbound"
 	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // SenderFactory builds stateless per-channel Senders for Mattermost.
@@ -47,7 +49,7 @@ func (s *mattermostSender) Send(ctx context.Context, msg *outbound.Message) (*ou
 		if postID, err := s.sendMedia(ctx, channelID, media); err == nil {
 			return &outbound.Receipt{ProviderMessageID: postID}, nil
 		} else {
-			logger.Warn("mattermost: native media upload failed, falling back to link: " + err.Error())
+			logger.Warn("mattermost: native media upload failed, falling back to link", zap.String("reason", mediafetch.ErrorReason(err)))
 		}
 	}
 
@@ -55,7 +57,7 @@ func (s *mattermostSender) Send(ctx context.Context, msg *outbound.Message) (*ou
 		if postID, err := s.sendMediaGroup(ctx, channelID, group); err == nil {
 			return &outbound.Receipt{ProviderMessageID: postID}, nil
 		} else {
-			logger.Warn("mattermost: native media group upload failed, falling back to links: " + err.Error())
+			logger.Warn("mattermost: native media group upload failed, falling back to links", zap.String("reason", mediafetch.ErrorReason(err)))
 		}
 	}
 
@@ -74,7 +76,7 @@ func (s *mattermostSender) Send(ctx context.Context, msg *outbound.Message) (*ou
 // sendMedia uploads the media as a native file attachment with the caption as
 // the post body, returning the post id.
 func (s *mattermostSender) sendMedia(ctx context.Context, channelID string, media outbound.Media) (string, error) {
-	data, filename, err := outbound.FetchMedia(ctx, media.URL, media.Filename)
+	data, filename, err := mediafetch.FetchMedia(ctx, media.URL, media.Filename)
 	if err != nil {
 		return "", err
 	}
@@ -93,7 +95,7 @@ func (s *mattermostSender) sendMediaGroup(ctx context.Context, channelID string,
 		if item.URL == "" {
 			return "", outbound.Permanentf("mattermost: media requires a URL")
 		}
-		data, filename, err := outbound.FetchMedia(ctx, item.URL, item.Filename)
+		data, filename, err := mediafetch.FetchMedia(ctx, item.URL, item.Filename)
 		if err != nil {
 			return "", err
 		}

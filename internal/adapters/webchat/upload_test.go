@@ -115,7 +115,7 @@ func TestUploadMedia_StoresImageAndAudio(t *testing.T) {
 			assert.Equal(t, tc.wantType, resp.Type)
 			assert.Equal(t, tc.filename, resp.Filename)
 			assert.Equal(t, int64(len("conteudo")), resp.SizeBytes)
-			assert.True(t, strings.HasPrefix(resp.URL, "http://media.test/api/v1/media/webchat/ch-webchat/"), resp.URL)
+			assert.True(t, strings.HasPrefix(resp.URL, "http://media.test/api/v1/media/inbound/webchat/ch-webchat/"), resp.URL)
 			// A extensão gravada vem do MIME, e o MIME devolvido é o base, sem parâmetros.
 			assert.True(t, strings.HasSuffix(resp.URL, tc.wantExt), resp.URL)
 			assert.Equal(t, strings.Split(tc.mime, ";")[0], resp.MimeType)

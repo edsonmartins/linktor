@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	mediafetch "github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/internal/outbound"
 )
 
@@ -104,8 +105,9 @@ func buildOutboundEmail(ctx context.Context, msg *outbound.Message) *OutboundEma
 		if m.URL == "" {
 			return
 		}
-		data, name, err := outbound.FetchMedia(ctx, m.URL, m.Filename)
+		data, name, err := mediafetch.FetchMedia(ctx, m.URL, m.Filename)
 		if err == nil && len(data) > 0 {
+			name = sanitizarNomeAnexo(name)
 			email.Attachments = append(email.Attachments, &Attachment{
 				Filename:    name,
 				ContentType: tipoDoConteudo(m.MimeType, msg.Meta("mime_type"), name),
@@ -185,6 +187,43 @@ func tipoDoConteudo(doMedia, doMetadata, nome string) string {
 		}
 	}
 	return "application/octet-stream"
+}
+
+// sanitizarNomeAnexo aplica media.SafeFilename (limite de 120 runas), mas se o
+// truncamento cortar a extensão do nome bruto, recorta a base
+// sanitizada para re-anexá-la dentro do limite. Nomes curtos saem inalterados;
+// sem nome utilizável cai em "file" (sem extensão).
+func sanitizarNomeAnexo(bruto string) string {
+	nome := mediafetch.SafeFilename(bruto)
+	if nome == "" {
+		return "file"
+	}
+	bruto = strings.Trim(strings.TrimSpace(bruto), " .")
+	i := strings.LastIndexByte(bruto, '.')
+	if i <= 0 {
+		return nome
+	}
+	limite := 120 - len([]rune(bruto[i:]))
+	if limite <= 0 {
+		return nome
+	}
+
+	// As bordas artificiais mantêm os caracteres internos da extensão ao sanitizá-la.
+	sufixo := mediafetch.SafeFilename("x" + bruto[i+1:] + "x")
+	ext := "." + sufixo[1:len(sufixo)-1]
+	if strings.HasSuffix(nome, ext) {
+		return nome
+	}
+
+	base := []rune(nome)
+	if len(base) > limite {
+		base = base[:limite]
+	}
+	base = []rune(strings.TrimRight(string(base), " ."))
+	if len(base) == 0 {
+		return nome
+	}
+	return string(base) + ext
 }
 
 // emailSubjectBody derives the subject (from the "subject"/"email_subject"

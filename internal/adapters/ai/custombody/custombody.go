@@ -32,13 +32,20 @@ const maxCustomScanDepth = 128
 // an in-band error from the final decode. Field names are keys, never values.
 // Requires one complete JSON value. Keys use encoding/json Unicode folding.
 func ScanJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, true)
+	return scanJSON(respBody, apiKey, true, 0, false)
 }
 
 // ScanLegacyJSON preserves literal duplicate-key checks for authenticated
 // custom Chat Completions and Embeddings.
 func ScanLegacyJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, false)
+	return scanJSON(respBody, apiKey, false, 0, false)
+}
+
+// ScanCompletionJSON is the custom completion scanner: it keeps the duplicate
+// key/credential checks and caps the token count so a body near the wire limit
+// cannot amplify into millions of tiny tokens/parts.
+func ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error {
+	return scanJSON(respBody, apiKey, strict, 32768, true)
 }
 
 // foldJSONKey picks the smallest rune in each fold cycle, as encoding/json does.
@@ -54,7 +61,7 @@ func foldJSONKey(key string) string {
 	}, key)
 }
 
-func scanJSON(respBody []byte, apiKey string, strict bool) error {
+func scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int, conditionalDup bool) error {
 	type frame struct {
 		object    bool
 		keys      map[string]bool
@@ -65,7 +72,7 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 	dec := json.NewDecoder(bytes.NewReader(respBody))
 	// Keep out-of-range numeric literals from failing the token scan.
 	dec.UseNumber()
-	for {
+	for count := 0; ; count++ {
 		tok, err := dec.Token()
 		if err == io.EOF {
 			if strict && (!seenRoot || len(stack) != 0) {
@@ -74,6 +81,10 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 			return nil
 		}
 		if err != nil {
+			return ErrInvalidResponse
+		}
+		// Checked after EOF so a body with exactly maxTokens tokens is accepted.
+		if maxTokens > 0 && count >= maxTokens {
 			return ErrInvalidResponse
 		}
 		if strict && len(stack) == 0 {
@@ -115,7 +126,7 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 				if strict {
 					key = foldJSONKey(key)
 				}
-				if stack[len(stack)-1].keys[key] {
+				if (!conditionalDup || strict || apiKey != "") && stack[len(stack)-1].keys[key] {
 					return ErrInvalidResponse
 				}
 				stack[len(stack)-1].keys[key] = true
@@ -147,18 +158,72 @@ type ResponsesResponse struct {
 	Usage      ResponsesUsage        `json:"usage"`
 }
 
-// ResponsesOutputItem is one entry of output[].
+// ResponsesOutputItem is one entry of output[]. Status/Result carry
+// image_generation_call output; Content carries message parts.
 type ResponsesOutputItem struct {
 	Type    string                 `json:"type"`
+	Status  string                 `json:"status,omitempty"`
+	Result  *string                `json:"result,omitempty"`
 	Content []ResponsesContentItem `json:"content"`
 }
 
-// ResponsesContentItem is one entry of output[].content[]. Text is a pointer
-// so a missing key or explicit null is distinguishable from an explicit empty
-// string (explicit "" is valid; missing/null is not).
+// URLValue decodes a media URL field that may be a JSON string or an object
+// carrying "url" (e.g. {"url": "https://..."}). Unknown shapes are ignored
+// instead of failing the whole response decode.
+type URLValue string
+
+func (v *URLValue) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*v = URLValue(s)
+		return nil
+	}
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*v = URLValue(obj.URL)
+		return nil
+	}
+	*v = ""
+	return nil
+}
+
+// ResponsesContentItem is one entry of output[].content[]. Text is a pointer so
+// a missing key or explicit null is distinguishable from an explicit empty
+// string (explicit "" is valid; missing/null is not). Media fields mirror the
+// known Responses media parts; citations/annotations are never read.
 type ResponsesContentItem struct {
-	Type string  `json:"type"`
-	Text *string `json:"text"`
+	Type     string          `json:"type"`
+	Text     *string         `json:"text"`
+	ImageURL URLValue        `json:"image_url,omitempty"`
+	AudioURL URLValue        `json:"audio_url,omitempty"`
+	FileURL  URLValue        `json:"file_url,omitempty"`
+	VideoURL URLValue        `json:"video_url,omitempty"`
+	URL      URLValue        `json:"url,omitempty"`
+	FileData string          `json:"file_data,omitempty"`
+	Data     string          `json:"data,omitempty"`
+	Format   json.RawMessage `json:"format,omitempty"`
+	MimeType string          `json:"mime_type,omitempty"`
+	Filename string          `json:"filename,omitempty"`
+}
+
+// FormatMIME extracts a MIME from format when it is a string or {"type":...}.
+func (c ResponsesContentItem) FormatMIME() string {
+	if len(c.Format) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(c.Format, &s); err == nil {
+		return s
+	}
+	var obj struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(c.Format, &obj); err == nil {
+		return obj.Type
+	}
+	return ""
 }
 
 // ResponsesUsage is the Responses API token usage block.
@@ -166,6 +231,160 @@ type ResponsesUsage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 	TotalTokens  int `json:"total_tokens"`
+}
+
+// UnmarshalJSON isolates malformed media in output[] without weakening the
+// envelope or strict decoding of message content.
+func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
+	type responseAlias ResponsesResponse
+	var decoded responseAlias
+	wire := struct {
+		*responseAlias
+		Output []json.RawMessage `json:"output"`
+	}{responseAlias: &decoded}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	for _, raw := range wire.Output {
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			continue
+		}
+		var item ResponsesOutputItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			switch probe.Type {
+			case "image_generation_call":
+				// Keep its type for the extractor's invalid_media issue even
+				// when content decoding failed (e.g. malformed output_text).
+				item = ResponsesOutputItem{Type: probe.Type}
+			case "message":
+				return err
+			default:
+				if errors.Is(err, ErrInvalidResponse) {
+					return err
+				}
+				continue
+			}
+		}
+		decoded.Output = append(decoded.Output, item)
+	}
+	*r = ResponsesResponse(decoded)
+	return nil
+}
+
+// UnmarshalJSON decodes type and status before interpreting content. Content
+// is parsed part by part: a media part with a wrong-typed field is reduced to
+// its type with no payload (so validation discards only that part) instead of
+// failing the whole response. Parts with neither output_text nor media type
+// carry no validation, extraction or Text() meaning and are not stored.
+// output_text decodes only text (strict: a malformed text value fails the
+// response) and ignores media fields, matching the previous decoder.
+// Non-terminal image_generation_call items (failed or in_progress) return
+// before content is parsed, so malformed content cannot turn an ignored state
+// into a malformed item.
+func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type    string          `json:"type"`
+		Status  json.RawMessage `json:"status,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*o = ResponsesOutputItem{Type: wire.Type}
+	if wire.Type == "image_generation_call" && len(wire.Status) > 0 {
+		if err := json.Unmarshal(wire.Status, &o.Status); err != nil {
+			return err
+		}
+		if o.Status == "failed" || o.Status == "in_progress" {
+			return nil
+		}
+	}
+	if len(wire.Result) > 0 && string(wire.Result) != "null" {
+		var result string
+		if err := json.Unmarshal(wire.Result, &result); err == nil {
+			o.Result = &result
+		}
+	}
+	if len(wire.Content) > 0 && string(wire.Content) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(wire.Content))
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '[' {
+			var parts []json.RawMessage
+			return json.Unmarshal(wire.Content, &parts)
+		}
+		var part contentPart
+		for dec.More() {
+			part = contentPart{}
+			if err := dec.Decode(&part); err != nil {
+				return err
+			}
+			if part.keep {
+				o.Content = append(o.Content, part.item)
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// contentPart decodes one output[].content[] element, materializing only the
+// parts that carry validation, extraction or Text() meaning.
+type contentPart struct {
+	item  ResponsesContentItem
+	probe struct {
+		Type string `json:"type"`
+	}
+	keep bool
+}
+
+func (p *contentPart) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &p.probe); err != nil {
+		return nil
+	}
+	if p.probe.Type == "output_text" {
+		var text struct {
+			Text *string `json:"text"`
+		}
+		if err := json.Unmarshal(data, &text); err != nil {
+			return ErrInvalidResponse
+		}
+		p.item = ResponsesContentItem{Type: "output_text", Text: text.Text}
+		p.keep = true
+		return nil
+	}
+	if !isResponsesMediaPartType(p.probe.Type) {
+		// Parts with no text or media semantics (empty objects, unknown
+		// types) affect neither validation, extraction nor Text(); dropping
+		// them keeps a body packed with tiny parts from amplifying memory.
+		return nil
+	}
+	if err := json.Unmarshal(data, &p.item); err != nil {
+		p.item = ResponsesContentItem{Type: p.probe.Type}
+	}
+	p.keep = true
+	return nil
+}
+
+// isResponsesMediaPartType reports the content part types handled by
+// ValidateResponsesAndMedia.
+func isResponsesMediaPartType(typ string) bool {
+	switch typ {
+	case "output_image", "input_image", "image_url",
+		"input_audio", "output_audio", "audio_url",
+		"input_file", "output_file", "file_url",
+		"input_video", "output_video", "video_url":
+		return true
+	}
+	return false
 }
 
 // Text returns every output[].content[] part with type "output_text"
@@ -189,38 +408,9 @@ func (r *ResponsesResponse) Text() string {
 	return ""
 }
 
-// ValidateResponses enforces the Responses contract on an already-decoded body:
-// failed status or in-band error in HTTP 200 is an error; every output_text
-// content part must carry a string text key (explicit "" is valid, missing or
-// null is invalid); some text must exist in an output_text part or in the
-// top-level output_text field (absence/null does not equal ""); a valid partial
-// response (status "incomplete" with output_text) is accepted; and the FINAL
-// concatenated text is checked against the credential (a token split across
-// output_text parts only appears after concatenation).
+// ValidateResponses enforces the Responses contract on an already-decoded body
+// using the same media validation/extraction decision as the adapter.
 func ValidateResponses(resp *ResponsesResponse, apiKey string) error {
-	if resp.Error != nil || resp.Status == "failed" {
-		return ErrResponseFailed
-	}
-	hasOutputText := false
-	for _, item := range resp.Output {
-		for _, part := range item.Content {
-			if part.Type != "output_text" {
-				continue
-			}
-			if part.Text == nil {
-				return ErrInvalidResponse
-			}
-			hasOutputText = true
-		}
-	}
-	if resp.OutputText != nil {
-		hasOutputText = true
-	}
-	if !hasOutputText {
-		return ErrInvalidResponse
-	}
-	if apiKey != "" && strings.Contains(resp.Text(), apiKey) {
-		return ErrCredentialLeak
-	}
-	return nil
+	_, _, err := ValidateResponsesAndMedia(resp, apiKey)
+	return err
 }
