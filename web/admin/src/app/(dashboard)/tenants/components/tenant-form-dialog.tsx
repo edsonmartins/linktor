@@ -179,7 +179,7 @@ export function TenantFormDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[560px]">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[560px] grid-cols-1">
         <form id="tenant-form" onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>{tenant ? t('editTenant') : t('newTenant')}</DialogTitle>
