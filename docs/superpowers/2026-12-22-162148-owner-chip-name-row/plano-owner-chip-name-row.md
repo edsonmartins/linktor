@@ -24,43 +24,46 @@ o chip existente** para a mesma linha do nome, alinhado à direita — não cria
      `t('statusActive')`/`t('statusInactive')`);
    - o e-mail permanece logo abaixo do nome; os botões de ação (Editar, Redefinir senha,
      Desativar/Reativar) formam o grupo inferior existente.
-   - Nenhum handler, texto, chave i18n, variante, dialog, rota ou outro elemento do modal/página é
-     alterado.
-2. **`web/admin/e2e/tenants-owner.spec.ts`** — cobertura por bounding boxes:
-   - teste já presente no branch: posicionamento do chip na linha do nome nos estados ativo e
+   - Nenhum handler, texto, chave i18n, variante ou rota é alterado neste arquivo; a única
+     alteração de dialog é a descrita no item 2.
+2. **`web/admin/src/app/(dashboard)/tenants/components/tenant-form-dialog.tsx`** (+1/−1) —
+   `grid-cols-1` no `DialogContent` de `TenantFormDialog`, necessário para o truncamento do
+   nome na linha do chip. Efeito colateral aceito: o modal Nova organização também passa a
+   usar coluna única de 512px de conteúdo.
+3. **`web/admin/e2e/tenants-owner.spec.ts`** (+119/−1) — cobertura por bounding boxes:
+   - teste novo na linha 219: posicionamento do chip na linha do nome nos estados ativo e
      inativo;
-   - teste a adicionar na F3a (Task 1): nome longo trunca com ellipsis sem empurrar o chip
+   - teste novo na linha 240: nome longo trunca com ellipsis sem empurrar o chip
      (`min-w-0 truncate` + `shrink-0`);
    - os 5 testes existentes permanecem inalterados.
 
 ## Critérios de aceite da issue #171 (mapeamento explícito)
-Legenda: `[x]` = conferido estaticamente no diff do branch; `[ ]` = pendente de execução local/CI
-(F3a/F4).
-- [ ] **Chip de status na linha do nome, alinhado à direita, nos estados ativo e inativo.**
+Legenda: `[x]` = conferido no diff do branch e/ou no CI do PR #187; `[ ]` = pendente de execução
+local/CI (F3a/F4).
+- [x] **Chip de status na linha do nome, alinhado à direita, nos estados ativo e inativo.**
       Implementado no diff do branch em `owner-section.tsx` (linha `flex items-center
       justify-between gap-3`: nome à esquerda, badge `shrink-0` à direita; `isActive` define variante
-      e texto). E2E `places the status chip on the owner name row in active and inactive states` já
-      presente no branch (bounding boxes: mesmo centro vertical, chip à direita do nome e alinhado à
-      direita da linha, nos dois estados). Execução local do E2E pendente (Verificação).
-- [ ] **Nome longo trunca sem empurrar o chip (`min-w-0 truncate` + `shrink-0`).**
+      e texto). E2E `places the status chip on the owner name row in active and inactive states`
+      (linha 219 de `tenants-owner.spec.ts`) — bounding boxes: mesmo centro vertical, chip à direita
+      do nome e alinhado à direita da linha, nos dois estados. Conferido no CI do PR #187
+      (job `admin` verde).
+- [x] **Nome longo trunca sem empurrar o chip (`min-w-0 truncate` + `shrink-0`).**
       Classes no `<p>` (`min-w-0 truncate`) e no `<Badge>` (`shrink-0`) presentes no diff do branch.
-      Comportamento verificado pelo E2E de nome longo a adicionar na F3a (Task 1): `overflow: hidden`,
-      `text-overflow: ellipsis`, `white-space: nowrap`, `scrollWidth > clientWidth`, chip na mesma
-      linha e dentro da largura da linha.
-- [x] **Handlers/textos/dialogs inalterados (só layout).**
-      Diff do branch restrito a classes Tailwind/estrutura do card em `owner-section.tsx` (+7/−5) e
-      às adições de teste em `tenants-owner.spec.ts` (+72/−1: import +1/−1, helpers +50, teste
-      +21); nenhum arquivo de i18n,
-      backend ou rotas tocado; os 5 testes E2E existentes (criar owner, conflitos, reset de senha,
-      desativar/reativar) inalterados.
-- [ ] **`npx tsc --noEmit` limpo; e2e completo do admin passa.**
-      Pendente de execução local antes da F4: `npx tsc --noEmit` em `web/admin` sem erros; `npm run
-      build` em `web/admin` local limpo (o job `admin` do CI não roda build); `npx playwright test
-      e2e/tenants-owner.spec.ts` verde (7 testes após a Task 1); suíte completa do admin (`npx
-      playwright test` em `web/admin`) verde localmente. O job `admin` do CI
-      (`.github/workflows/ci.yml:71-106`: `npx tsc --noEmit` + `npx playwright test`) só roda
-      **após** a abertura do PR (gatilho `pull_request` para `main`, `ci.yml:7-8`) e é conferido em
-      seguida, antes do merge.
+      Comportamento verificado pelo E2E de nome longo (linha 240 de `tenants-owner.spec.ts`):
+      `overflow: hidden`, `text-overflow: ellipsis`, `white-space: nowrap`,
+      `scrollWidth > clientWidth`, chip na mesma linha e dentro da largura da linha. Conferido no
+      CI do PR #187 (job `admin` verde).
+- [x] **Handlers/textos/i18n inalterados; dialogs: só layout.**
+      Diff real do branch restrito a `owner-section.tsx` (+7/−5), `tenant-form-dialog.tsx`
+      (+1/−1: `grid-cols-1` no `DialogContent`, necessário para o truncamento do nome; efeito
+      colateral aceito: o modal Nova organização também usa coluna única de 512px de conteúdo) e
+      `tenants-owner.spec.ts` (+119/−1: import + helpers + dois testes novos, nas linhas 219 e 240);
+      nenhum arquivo de i18n, backend ou rotas tocado; os 5 testes E2E existentes (criar owner,
+      conflitos, reset de senha, desativar/reativar) inalterados.
+- [x] **`npx tsc --noEmit` limpo; e2e completo do admin passa; `npm run build` local verde.**
+      Concluído: `npm run build` local verde em `web/admin` (o job `admin` do CI não roda build) e
+      CI do PR #187 verde — jobs `backend`, `admin` (`.github/workflows/ci.yml:71-106`:
+      `npx tsc --noEmit` + `npx playwright test`), `docs`, `migrations` e DCO.
 - [ ] **Mudança visual documentada com print no PR.**
       Pendente na F3a: print em `docs/screenshots/owner-chip-name-row.png`, referenciado no body
       `pr-bodies/pr-14.md` no lugar do placeholder; renderização conferida na página do PR (F4).
@@ -76,15 +79,16 @@ plano do port será adicionado como `plano-owner-chip-name-row.md` na mesma past
 sobrescrever os originais. O protótipo HTML aprovado
 (`E:\projetos\linktor\prototipo-owner-chip.html`) está fora do repositório e não é commitado.
 Higiene: `git diff --name-only feat/platform-header-polish-upstream...HEAD` contém somente
-`owner-section.tsx`, `e2e/tenants-owner.spec.ts` e `docs/superpowers/.../{spec.md,plano.md}` (após
-a F3a incluirá também `plano-owner-chip-name-row.md` e `docs/screenshots/owner-chip-name-row.png`).
+`owner-section.tsx`, `tenant-form-dialog.tsx`, `e2e/tenants-owner.spec.ts` e
+`docs/superpowers/.../{spec.md,plano.md}` (após a F3a incluirá também
+`plano-owner-chip-name-row.md` e `docs/screenshots/owner-chip-name-row.png`).
 
 ## Verificação (específica)
 Comandos a partir de `web/admin`:
 - `npx tsc --noEmit` — sem saída/erros (TypeScript do admin).
-- `npm run build` — build **local** limpo na branch antes da F4; o job `admin` do CI
+- `npm run build` — **concluído: build local verde em `web/admin`**; o job `admin` do CI
   (`.github/workflows/ci.yml:71-106`) não roda build (apenas `npx tsc --noEmit` + `npx playwright
-  test`).
+  test`). CI do PR #187 verde: jobs `backend`, `admin`, `docs`, `migrations` e DCO.
 - `npx playwright test e2e/tenants-owner.spec.ts` — esperado `7 passed`:
   - `places the status chip on the owner name row in active and inactive states` — bounding boxes
     do chip, nome, e-mail e botões nos estados ativo e inativo (chip na linha do nome à direita;
