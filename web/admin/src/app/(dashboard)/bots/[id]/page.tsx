@@ -586,6 +586,7 @@ export default function BotDetailPage() {
   // Test bot mutation
   const testMutation = useMutation({
     mutationFn: (input: BotTestInput) => api.post<BotTestResult>(`/bots/${botId}/test`, input),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => {
       setTestResult(result)
     },
@@ -729,6 +730,7 @@ export default function BotDetailPage() {
   }
 
   const handleTest = () => {
+    if (testMutation.isPending) return
     if (testMessage.trim()) {
       testMutation.mutate({ message: testMessage })
     }
@@ -1388,23 +1390,7 @@ export default function BotDetailPage() {
                 <CardContent className="pt-4 space-y-3">
                   <div>
                     <Label className="text-xs text-muted-foreground">{t('response')}</Label>
-                    <p className="mt-1">{testResult.response}</p>
-                  </div>
-                  <div className="flex gap-4 text-sm">
-                    <div>
-                      <Label className="text-xs text-muted-foreground">{t('confidence')}</Label>
-                      <p className="font-mono">{(testResult.confidence * 100).toFixed(1)}%</p>
-                    </div>
-                    {testResult.intent && (
-                      <div>
-                        <Label className="text-xs text-muted-foreground">{t('intent')}</Label>
-                        <p>{testResult.intent}</p>
-                      </div>
-                    )}
-                    <div>
-                      <Label className="text-xs text-muted-foreground">{t('shouldEscalate')}</Label>
-                      <p>{testResult.should_escalate ? tCommon('yes') : tCommon('no')}</p>
-                    </div>
+                    <p className="mt-1">{testResult.content}</p>
                   </div>
                 </CardContent>
               </Card>

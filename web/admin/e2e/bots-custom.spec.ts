@@ -1540,7 +1540,7 @@ test.describe('Bots — custom provider', () => {
 
       await saveChangesButton(page).click()
       await expect(
-        page.getByText('Model settings saved. Retry saving the remaining settings.'),
+        page.getByText('Model settings saved. Retry saving the remaining settings.').first(),
       ).toBeVisible()
       await expect(saveChangesButton(page)).toBeEnabled()
       await expect.poll(() => caps.botPuts).toEqual([

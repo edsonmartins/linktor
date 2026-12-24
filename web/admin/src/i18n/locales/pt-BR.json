@@ -1345,9 +1345,6 @@
       "testBotDesc": "Envie uma mensagem de teste para ver como o bot responde",
       "typeMessage": "Digite uma mensagem...",
       "response": "Resposta",
-      "confidence": "Confiança",
-      "intent": "Intenção",
-      "shouldEscalate": "Escalar?",
       "items": "itens",
       "escalationTypes": {
         "low_confidence": "Baixa Confiança",

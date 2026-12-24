@@ -130,7 +130,7 @@ uma resposta por IA. Veja [Fluxos](./fluxos.md).
 
 1. Na tela de configuração, clique em **Testar Bot**.
 2. Digite uma mensagem como um cliente escreveria e envie.
-3. O resultado mostra a **Resposta**, a **Confiança**, a **Intenção** detectada e **Escalar?**.
+3. O resultado mostra a **Resposta**.
 
 O teste não envia nada a clientes e não cria conversa.
 
