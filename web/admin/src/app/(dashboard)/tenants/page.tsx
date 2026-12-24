@@ -118,21 +118,22 @@ export default function TenantsPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <Header title={t('title')}>
-        <Button
-          size="sm"
-          onClick={() => {
-            setEditing(undefined)
-            setFormOpen(true)
-          }}
-        >
-          <Plus className="mr-2 h-4 w-4" />
-          {t('newTenant')}
-        </Button>
-      </Header>
+      <Header title={t('title')} />
 
       <div className="flex-1 space-y-4 overflow-auto p-6">
-        <p className="text-sm text-muted-foreground">{t('subtitle')}</p>
+        <div className="flex items-center justify-between gap-4">
+          <p className="text-sm text-muted-foreground">{t('subtitle')}</p>
+          <Button
+            size="sm"
+            onClick={() => {
+              setEditing(undefined)
+              setFormOpen(true)
+            }}
+          >
+            <Plus className="mr-2 h-4 w-4" />
+            {t('newTenant')}
+          </Button>
+        </div>
 
         {forbidden ? (
           <div className="flex flex-col items-center justify-center rounded-lg border border-dashed py-16 text-center">

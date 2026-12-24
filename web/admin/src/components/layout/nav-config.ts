@@ -50,7 +50,7 @@ export interface NavGroup {
 export const navGroups: NavGroup[] = [
   {
     key: 'platform',
-    accent: 'blue',
+    accent: 'lime',
     items: [
       { labelKey: 'tenants', href: '/tenants', icon: Building2 },
       { labelKey: 'observability', href: '/observability', icon: Activity },
