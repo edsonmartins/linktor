@@ -6,7 +6,8 @@ ALTER TABLE message_attachments
     ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending',
     ADD COLUMN IF NOT EXISTS delivery_external_id TEXT,
-    ADD COLUMN IF NOT EXISTS delivery_error TEXT;
+    ADD COLUMN IF NOT EXISTS delivery_error TEXT,
+    ADD COLUMN IF NOT EXISTS delivery_blocked_reason TEXT;
 
 -- Backfill determinístico dos legados: mesma message_id ordena por
 -- (created_at, id) e recebe position 0-based.
@@ -27,6 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_message_attachments_message_position
 ALTER TABLE messages DROP COLUMN IF EXISTS outbound_prelude;
 DROP INDEX IF EXISTS idx_message_attachments_message_position;
 ALTER TABLE message_attachments
+    DROP COLUMN IF EXISTS delivery_blocked_reason,
     DROP COLUMN IF EXISTS delivery_error,
     DROP COLUMN IF EXISTS delivery_external_id,
     DROP COLUMN IF EXISTS delivery_status,

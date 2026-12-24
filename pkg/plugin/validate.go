@@ -59,16 +59,14 @@ func AttachmentWireSize(channelType string, size int64) int64 {
 	return size
 }
 
-// DeliveryBodyBytes bounds the encoded body and reserves top-level SMTP
-// headers, separators and customary routing headers for every email batch.
+// DeliveryBodyBytes bounds the encoded body (text and HTML together when
+// both are present) and reserves top-level SMTP headers, separators and
+// customary routing headers for every email batch.
 func DeliveryBodyBytes(channelType, text, html string) int64 {
 	if channelType != "email" {
 		return int64(len(text))
 	}
-	if html != "" {
-		text = html
-	}
-	return 32<<10 + 4*int64(len(text))
+	return 32<<10 + 4*int64(len(text)+len(html))
 }
 
 // AttachmentBudgetBytes includes part framing and encoded filename headers.

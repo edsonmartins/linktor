@@ -98,7 +98,7 @@ func TestAttachmentWireSizeAndBudgetBoundaries(t *testing.T) {
 	}
 	assert.NoError(t, ValidateAttachment(emailCaps, "email", att))
 	att.BodyBytes = DeliveryBodyBytes("email", "curto", strings.Repeat("=", int(mib/4)))
-	assert.Equal(t, DeliveryBodyBytes("email", "", "")+mib, att.BodyBytes)
+	assert.Equal(t, DeliveryBodyBytes("email", "", "")+mib+4*int64(len("curto")), att.BodyBytes)
 	require.ErrorContains(t, ValidateAttachment(emailCaps, "email", att), "limite total")
 	bridge := DeliveryCapabilitiesFor("whatsapp_remote")
 	require.Same(t, BridgeCapabilities(), bridge)
@@ -126,6 +126,27 @@ func TestAttachmentWireSizeAndBudgetBoundaries(t *testing.T) {
 
 func TestValidateAttachment_NilCapabilitiesSkips(t *testing.T) {
 	assert.NoError(t, ValidateAttachment(nil, "whatsapp_remote", AttachmentInput{URL: "https://cdn/a", Type: "image", SizeBytes: 99 << 20}))
+}
+
+func TestDeliveryBodyBytes_EmailBudgetsTextAndHTMLTogether(t *testing.T) {
+	const mib = int64(1 << 20)
+	html := "<p>ok</p>"
+	text := strings.Repeat("a", int(mib)) // texto muito maior que o HTML
+	got := DeliveryBodyBytes("email", text, html)
+	assert.Equal(t, int64(32<<10)+4*(int64(len(text))+int64(len(html))), got)
+	assert.Equal(t, int64(32<<10)+4*int64(len(html)), DeliveryBodyBytes("email", "", html))
+
+	// O orçamento combinado precisa cortar o envio no teto de 25 MiB.
+	att := AttachmentInput{
+		URL: "https://cdn/a.pdf", Type: "document", Filename: "a.pdf",
+		MimeType: "application/pdf", SizeBytes: 17 * mib, BodyBytes: got,
+	}
+	err := ValidateAttachment(CapabilitiesFor("email"), "email", att)
+	require.Error(t, err)
+	attErr, ok := err.(*AttachmentError)
+	require.True(t, ok)
+	assert.True(t, attErr.TooLarge)
+	assert.Contains(t, attErr.Message, "limite total")
 }
 
 func TestNormalizeAttachmentType(t *testing.T) {

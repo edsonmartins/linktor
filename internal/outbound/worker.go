@@ -42,7 +42,7 @@ type ChannelLogger interface {
 // the original caption owner and accumulated message outcome.
 type DeliveryTracker interface {
 	MarkAttachmentsDelivered(ctx context.Context, messageID string, attachmentIDs []string, externalID string) error
-	MarkAttachmentsFailed(ctx context.Context, messageID string, attachmentIDs []string, errMsg string) error
+	MarkAttachmentsFailed(ctx context.Context, messageID string, attachmentIDs []string, errMsg, blockedReason string) error
 	AttachmentDeliveryProgress(ctx context.Context, messageID string) ([]entity.AttachmentDeliveryProgress, error)
 }
 
@@ -232,15 +232,18 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 		if trackable {
 			for _, u := range units {
 				ids := u.progressIDs()
-				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error()); merr != nil {
+				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error(), ""); merr != nil {
 					return merr
 				}
-				progress = markProgress(progress, ids, "failed", "", err.Error())
+				progress = markProgress(progress, ids, "failed", "", err.Error(), "")
 			}
 			return w.finalizeFromProgress(ctx, raw, msg, progress, "", start)
 		}
 		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
-		return w.recordFailure(ctx, raw, msg, err.Error(), "", "")
+		if rerr := w.recordFailure(ctx, raw, msg, err.Error(), "", ""); rerr != nil {
+			logger.Warn("outbound: falha ao publicar status failed de " + msg.ID + ": " + rerr.Error())
+		}
+		return nil
 	}
 
 	var failures []unitFailure
@@ -251,11 +254,11 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 		ids := unit.progressIDs()
 		if unit.Err != nil {
 			if trackable {
-				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, unit.Err.Error()); merr != nil {
+				if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, unit.Err.Error(), ""); merr != nil {
 					logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + merr.Error())
 					return merr
 				}
-				progress = markProgress(progress, ids, "failed", "", unit.Err.Error())
+				progress = markProgress(progress, ids, "failed", "", unit.Err.Error(), "")
 			}
 			failures = append(failures, unitFailure{index: i, unit: unit, err: unit.Err})
 			w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou (permanente): "+unit.Err.Error())
@@ -274,19 +277,20 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 		receipt, err := sender.Send(ctx, &unitMsg)
 		if err != nil {
 			if IsPermanent(err) {
+				blockReason, blocked := BlockedReason(err)
 				if trackable {
-					if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error()); merr != nil {
+					if merr := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, ids, err.Error(), blockReason); merr != nil {
 						logger.Warn("outbound: falha ao marcar anexos falhos de " + msg.ID + ": " + merr.Error())
 						return merr
 					}
-					progress = markProgress(progress, ids, "failed", "", err.Error())
+					progress = markProgress(progress, ids, "failed", "", err.Error(), blockReason)
 				}
 				failures = append(failures, unitFailure{index: i, unit: unit, err: err})
-				if reason, blocked := BlockedReason(err); blocked {
+				if blocked {
 					if blockedReason == "" {
-						blockedReason = reason
+						blockedReason = blockReason
 					}
-					w.logBlocked(ctx, raw, msg, reason, err.Error())
+					w.logBlocked(ctx, raw, msg, blockReason, err.Error())
 				} else {
 					w.logActivity(ctx, entity.LogLevelError, raw, msg, "Envio falhou (permanente): "+err.Error())
 				}
@@ -306,7 +310,7 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 				logger.Warn("outbound: falha ao marcar anexos entregues de " + msg.ID + ": " + merr.Error())
 				return merr
 			}
-			progress = markProgress(progress, ids, "sent", receipt.ProviderMessageID, "")
+			progress = markProgress(progress, ids, "sent", receipt.ProviderMessageID, "", "")
 		}
 	}
 
@@ -318,7 +322,7 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 		reason := aggregateFailures(failures, len(units))
 		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
 		if rerr := w.recordFailure(ctx, raw, msg, reason, firstExternalID, blockedReason); rerr != nil {
-			return rerr
+			logger.Warn("outbound: falha ao publicar status failed de " + msg.ID + ": " + rerr.Error())
 		}
 		logger.Error("outbound: message " + msg.ID + " failed: " + reason)
 		return nil
@@ -326,7 +330,7 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 
 	metrics.RecordOutbound(raw.ChannelType, metrics.ResultSent, start)
 	if rerr := w.recordSuccess(ctx, raw, msg, &Receipt{ProviderMessageID: firstExternalID}); rerr != nil {
-		return rerr
+		logger.Warn("outbound: falha ao registrar sucesso de " + msg.ID + ": " + rerr.Error())
 	}
 	if msg.CampaignRecipientID == "" {
 		w.logActivity(ctx, entity.LogLevelInfo, raw, msg, "Mensagem entregue ao canal")
@@ -354,6 +358,25 @@ func (w *Worker) HandleDeadLetter(ctx context.Context, dead *nats.DLQMessage) er
 	if msg.CampaignRecipientID != "" {
 		return w.recordFailure(ctx, &raw, msg, reason, "", "")
 	}
+	if w.tracker != nil && len(raw.Attachments) > 0 {
+		progress, err := w.tracker.AttachmentDeliveryProgress(ctx, raw.ID)
+		if err != nil {
+			logger.Warn("outbound: falha ao ler progresso dos anexos do DLQ " + raw.ID + ": " + err.Error())
+			return err
+		}
+		var pending []string
+		for _, p := range progress {
+			if p.Status == "" || p.Status == "pending" {
+				pending = append(pending, p.ID)
+			}
+		}
+		if len(pending) > 0 {
+			if err := w.tracker.MarkAttachmentsFailed(ctx, raw.ID, pending, reason, ""); err != nil {
+				logger.Warn("outbound: falha ao marcar anexos pendentes do DLQ " + raw.ID + ": " + err.Error())
+				return err
+			}
+		}
+	}
 	if w.publisher == nil {
 		return nil
 	}
@@ -367,6 +390,9 @@ func (w *Worker) HandleDeadLetter(ctx context.Context, dead *nats.DLQMessage) er
 }
 
 func (w *Worker) finalizeFromProgress(ctx context.Context, raw *nats.OutboundMessage, msg *Message, progress []entity.AttachmentDeliveryProgress, blockedReason string, start time.Time) error {
+	if blockedReason == "" {
+		blockedReason = progressBlockedReason(progress)
+	}
 	if reason, failed := progressFailures(raw, progress); failed {
 		metrics.RecordOutbound(raw.ChannelType, metrics.ResultFailed, start)
 		if rerr := w.recordFailure(ctx, raw, msg, reason, firstUnitExternalID(progress), blockedReason); rerr != nil {
@@ -383,6 +409,15 @@ func (w *Worker) finalizeFromProgress(ctx context.Context, raw *nats.OutboundMes
 		w.logActivity(ctx, entity.LogLevelInfo, raw, msg, "Mensagem entregue ao canal")
 	}
 	return nil
+}
+
+func progressBlockedReason(progress []entity.AttachmentDeliveryProgress) string {
+	for _, p := range progress {
+		if p.BlockedReason != "" {
+			return p.BlockedReason
+		}
+	}
+	return ""
 }
 
 func orderedProgress(raw *nats.OutboundMessage, caps *plugin.ChannelCapabilities, loaded []entity.AttachmentDeliveryProgress) []entity.AttachmentDeliveryProgress {
@@ -411,7 +446,7 @@ func orderedProgress(raw *nats.OutboundMessage, caps *plugin.ChannelCapabilities
 	return out
 }
 
-func markProgress(progress []entity.AttachmentDeliveryProgress, ids []string, status, externalID, errMsg string) []entity.AttachmentDeliveryProgress {
+func markProgress(progress []entity.AttachmentDeliveryProgress, ids []string, status, externalID, errMsg, blockedReason string) []entity.AttachmentDeliveryProgress {
 	set := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		set[id] = true
@@ -421,6 +456,7 @@ func markProgress(progress []entity.AttachmentDeliveryProgress, ids []string, st
 			progress[i].Status = status
 			progress[i].ExternalID = externalID
 			progress[i].Error = errMsg
+			progress[i].BlockedReason = blockedReason
 		}
 	}
 	return progress

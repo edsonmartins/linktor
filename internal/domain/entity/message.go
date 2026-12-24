@@ -77,10 +77,11 @@ type MessageAttachment struct {
 // AttachmentDeliveryProgress is the durable progress of one attachment in
 // persisted order (position, created_at, id).
 type AttachmentDeliveryProgress struct {
-	ID         string
-	Status     string // pending | sent | failed
-	ExternalID string
-	Error      string
+	ID            string
+	Status        string // pending | sent | failed
+	ExternalID    string
+	Error         string
+	BlockedReason string // machine-readable guard/policy reason when failed by a block
 }
 
 // OutboundPreludeID identifies the optional original leading unit without

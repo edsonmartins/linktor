@@ -259,7 +259,7 @@ func TestAttachments_PreludeProgressRoundTrip(t *testing.T) {
 	convID := seedConversation(t, ctx, db)
 	for _, want := range []entity.AttachmentDeliveryProgress{
 		{ID: entity.OutboundPreludeID, Status: "sent", ExternalID: "corpo-1"},
-		{ID: entity.OutboundPreludeID, Status: "failed", Error: "corpo rejeitado"},
+		{ID: entity.OutboundPreludeID, Status: "failed", Error: "corpo rejeitado", BlockedReason: "allowlist"},
 	} {
 		t.Run(want.Status, func(t *testing.T) {
 			msg := insertMessage(t, ctx, repo, convID, entity.SenderTypeUser, entity.MessageStatusPending, time.Now())
@@ -274,7 +274,7 @@ func TestAttachments_PreludeProgressRoundTrip(t *testing.T) {
 			if want.Status == "sent" {
 				err = repo.MarkAttachmentsDelivered(ctx, msg.ID, ids, want.ExternalID)
 			} else {
-				err = repo.MarkAttachmentsFailed(ctx, msg.ID, ids, want.Error)
+				err = repo.MarkAttachmentsFailed(ctx, msg.ID, ids, want.Error, want.BlockedReason)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -347,7 +347,7 @@ func TestAttachments_PositionAndDeliveryRoundTrip(t *testing.T) {
 	if err := repo.MarkAttachmentsDelivered(ctx, m.ID, []string{ids[0]}, "ext-0"); err != nil {
 		t.Fatalf("mark delivered: %v", err)
 	}
-	if err := repo.MarkAttachmentsFailed(ctx, m.ID, []string{ids[1]}, "falha 1"); err != nil {
+	if err := repo.MarkAttachmentsFailed(ctx, m.ID, []string{ids[1]}, "falha 1", "allowlist"); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 	progress, err := repo.AttachmentDeliveryProgress(ctx, m.ID)
@@ -360,7 +360,7 @@ func TestAttachments_PositionAndDeliveryRoundTrip(t *testing.T) {
 	if progress[0].ID != ids[0] || progress[0].Status != "sent" || progress[0].ExternalID != "ext-0" {
 		t.Fatalf("progress[0] = %+v", progress[0])
 	}
-	if progress[1].ID != ids[1] || progress[1].Status != "failed" || progress[1].Error != "falha 1" {
+	if progress[1].ID != ids[1] || progress[1].Status != "failed" || progress[1].Error != "falha 1" || progress[1].BlockedReason != "allowlist" {
 		t.Fatalf("progress[1] = %+v", progress[1])
 	}
 	if progress[2].ID != ids[2] || progress[2].Status != "pending" {

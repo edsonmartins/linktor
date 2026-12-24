@@ -53,12 +53,13 @@ func (f *fakeAttachmentTracker) MarkAttachmentsDelivered(_ context.Context, _ st
 			r.Status = "sent"
 			r.ExternalID = externalID
 			r.Error = ""
+			r.BlockedReason = ""
 		}
 	}
 	return nil
 }
 
-func (f *fakeAttachmentTracker) MarkAttachmentsFailed(_ context.Context, _ string, ids []string, errMsg string) error {
+func (f *fakeAttachmentTracker) MarkAttachmentsFailed(_ context.Context, _ string, ids []string, errMsg, blockedReason string) error {
 	if f.failFailedErr != nil {
 		return f.failFailedErr
 	}
@@ -67,6 +68,7 @@ func (f *fakeAttachmentTracker) MarkAttachmentsFailed(_ context.Context, _ strin
 		if r, ok := f.records[id]; ok && r.Status == "pending" {
 			r.Status = "failed"
 			r.Error = errMsg
+			r.BlockedReason = blockedReason
 		}
 	}
 	return nil
@@ -97,7 +99,7 @@ func (p *flakyStatusPublisher) PublishStatusUpdate(_ context.Context, s *nats.St
 	return nil
 }
 
-func workerForTest(t *testing.T, channelType string, sender Sender, pub StatusPublisher, campaignRepo *testutil.MockCampaignRepository) *Worker {
+func workerForTest(t *testing.T, channelType string, sender Sender, pub StatusPublisher, campaignRepo repository.CampaignRepository) *Worker {
 	t.Helper()
 	repo := testutil.NewMockChannelRepository()
 	ch := entity.NewChannel("tenant-1", entity.ChannelType(channelType), "ch", "")
@@ -105,11 +107,7 @@ func workerForTest(t *testing.T, channelType string, sender Sender, pub StatusPu
 	repo.Channels[ch.ID] = ch
 	r := NewResolver(repo)
 	r.Register(factoryFunc{t: channelType, s: sender})
-	var campaigns repository.CampaignRepository
-	if campaignRepo != nil {
-		campaigns = campaignRepo
-	}
-	return NewWorker(nil, pub, r, campaigns, 0)
+	return NewWorker(nil, pub, r, campaignRepo, 0)
 }
 
 func attachmentRaw(channelType string, ids ...string) *nats.OutboundMessage {
@@ -588,4 +586,105 @@ func TestWorker_CampaignWithoutTrackerSendsAllUnits(t *testing.T) {
 	assert.Equal(t, entity.RecipientSent, rcpt.Status)
 	assert.Equal(t, "p-1", rcpt.MessageID)
 	assert.Empty(t, pub.updates)
+}
+
+type failingCampaignUpdateRepo struct {
+	*testutil.MockCampaignRepository
+	err error
+}
+
+func (r *failingCampaignUpdateRepo) UpdateRecipientStatus(_ context.Context, _ string, _ entity.RecipientStatus, _, _ string) error {
+	return r.err
+}
+
+func TestWorker_TextStatusPublishFailureAcksWithoutResend(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		senderErr error
+	}{
+		{"sent path", nil},
+		{"permanent failure path", Permanentf("invalid recipient")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []*Message
+			sender := senderFunc(func(_ context.Context, m *Message) (*Receipt, error) {
+				calls = append(calls, m)
+				if tc.senderErr != nil {
+					return nil, tc.senderErr
+				}
+				return &Receipt{ProviderMessageID: "p-1"}, nil
+			})
+			pub := &flakyStatusPublisher{failNext: true}
+			w := workerForTest(t, "whatsapp", sender, pub, nil)
+			raw := attachmentRaw("whatsapp")
+
+			require.NoError(t, w.handle(context.Background(), raw), "falha ao publicar status em texto puro deve ACK")
+			require.Len(t, calls, 1)
+			assert.Empty(t, pub.updates)
+		})
+	}
+}
+
+func TestWorker_CampaignRecipientUpdateFailureAcksWithoutResend(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		senderErr error
+	}{
+		{"sent path", nil},
+		{"permanent failure path", Permanentf("invalid recipient")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []*Message
+			sender := senderFunc(func(_ context.Context, m *Message) (*Receipt, error) {
+				calls = append(calls, m)
+				if tc.senderErr != nil {
+					return nil, tc.senderErr
+				}
+				return &Receipt{ProviderMessageID: "p-1"}, nil
+			})
+			base := testutil.NewMockCampaignRepository()
+			base.Recipients["rcpt1"] = &entity.CampaignRecipient{ID: "rcpt1", CampaignID: "camp1"}
+			campaigns := &failingCampaignUpdateRepo{MockCampaignRepository: base, err: errors.New("db down")}
+			w := workerForTest(t, "whatsapp", sender, &captureStatusPublisher{}, campaigns)
+			raw := attachmentRaw("whatsapp")
+			raw.Metadata = map[string]string{"campaign_id": "camp1", "campaign_recipient_id": "rcpt1"}
+
+			require.NoError(t, w.handle(context.Background(), raw), "falha ao atualizar destinatário da campanha deve ACK")
+			require.Len(t, calls, 1)
+		})
+	}
+}
+
+func TestWorker_MixedRetryPreservesBlockedReason(t *testing.T) {
+	var calls []*Message
+	attempt := 1
+	sender := senderFunc(func(_ context.Context, m *Message) (*Receipt, error) {
+		calls = append(calls, m)
+		if attempt == 1 {
+			if len(calls) == 1 {
+				return nil, Blocked(metrics.BlockReasonAllowlist, "sandbox guard: %s", "not allowed")
+			}
+			return nil, errors.New("timeout")
+		}
+		return &Receipt{ProviderMessageID: "p-b"}, nil
+	})
+	pub := &captureStatusPublisher{}
+	w := workerForTest(t, "whatsapp", sender, pub, nil)
+	tracker := newFakeAttachmentTracker("a", "b")
+	w.SetDeliveryTracker(tracker)
+	raw := attachmentRaw("whatsapp", "a", "b")
+
+	require.Error(t, w.handle(context.Background(), raw))
+	require.Len(t, calls, 2)
+	require.Empty(t, pub.updates)
+	require.Equal(t, "failed", tracker.records["a"].Status)
+	assert.Equal(t, metrics.BlockReasonAllowlist, tracker.records["a"].BlockedReason)
+
+	attempt = 2
+	calls = nil
+	require.NoError(t, w.handle(context.Background(), raw))
+	require.Len(t, calls, 1)
+	require.Len(t, pub.updates, 1)
+	assert.Equal(t, "failed", pub.updates[0].Status)
+	assert.Equal(t, metrics.BlockReasonAllowlist, pub.updates[0].BlockedReason, "retry misto deve preservar blocked_by do progresso persistido")
 }
