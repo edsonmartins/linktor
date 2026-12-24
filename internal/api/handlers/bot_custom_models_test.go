@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/egress"
@@ -116,10 +118,322 @@ func TestBotHandler_CustomModels_UpstreamErrorDoesNotReflectToken(t *testing.T) 
 		} `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Equal(t, "custom endpoint returned an unexpected response", resp.Error.Message)
+	require.Equal(t, "custom endpoint returned HTTP 401: bad key [redacted]", resp.Error.Message)
 	assert.NotContains(t, w.Body.String(), secret)
-	assert.NotContains(t, w.Body.String(), "401")
-	assert.NotContains(t, w.Body.String(), "bad key")
+}
+
+func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
+	const secret = "sk-secret-token"
+	overLimitBody := `{"reason":"\u0073k-secret-token","padding":"` + strings.Repeat("x", upstreamerr.MaxErrorBodyBytes) + `"}`
+	atLimitBody := `{"reason":"` + strings.Repeat("x", upstreamerr.MaxErrorBodyBytes-len(`{"reason":""}`)) + `"}`
+	cases := []struct {
+		name        string
+		status      int
+		body        string
+		wantMessage string
+		notContains []string
+	}{
+		{
+			name:        "upstream invalid API key message",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"Invalid API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}`,
+			wantMessage: "custom endpoint returned HTTP 401: Invalid API key provided.",
+		},
+		{
+			name:        "trims trailing token prefix only once",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"Access"}}`,
+			wantMessage: "custom endpoint returned HTTP 401: Acces",
+		},
+		{
+			name:        "error string",
+			status:      http.StatusBadRequest,
+			body:        `{"error":"model not found"}`,
+			wantMessage: "custom endpoint returned HTTP 400: model not found",
+		},
+		{
+			name:        "top-level message",
+			status:      http.StatusNotFound,
+			body:        `{"message":"no such endpoint"}`,
+			wantMessage: "custom endpoint returned HTTP 404: no such endpoint",
+		},
+		{
+			name:        "top-level detail",
+			status:      http.StatusForbidden,
+			body:        `{"detail":"forbidden"}`,
+			wantMessage: "custom endpoint returned HTTP 403: forbidden",
+		},
+		{
+			name:        "incompatible sibling field does not discard error message",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"Unauthorized"},"detail":[]}`,
+			wantMessage: "custom endpoint returned HTTP 401: Unauthorized",
+		},
+		{
+			name:        "json without message fields uses raw body",
+			status:      http.StatusServiceUnavailable,
+			body:        `{"status":"down"}`,
+			wantMessage: `custom endpoint returned HTTP 503: {"status":"down"}`,
+		},
+		{
+			name:        "empty body shows only status",
+			status:      http.StatusInternalServerError,
+			body:        "",
+			wantMessage: "custom endpoint returned HTTP 500",
+		},
+		{
+			name:        "blank body shows only status",
+			status:      http.StatusBadGateway,
+			body:        " \n\t ",
+			wantMessage: "custom endpoint returned HTTP 502",
+		},
+		{
+			name:        "non-JSON body is redacted and truncated",
+			status:      http.StatusInternalServerError,
+			body:        "token " + secret + " " + strings.Repeat("x", 600),
+			wantMessage: "custom endpoint returned HTTP 500: token [redacted] " + strings.Repeat("x", 495),
+		},
+		{
+			name:        "URL-encoded token in message omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"bad key %73k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%73k-secret-token"},
+		},
+		{
+			name:        "URL-encoded token after truncation point omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"` + strings.Repeat("x", 496) + `%73k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%73k-secret-toke"},
+		},
+		{
+			name:        "percent-u encoded token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"bad %u0073k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%u0073k-secret-token"},
+		},
+		{
+			name:        "HTML entity encoded token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"bad &#115;k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "&#115;k-secret-token"},
+		},
+		{
+			name:        "URL-encoded JSON unicode escape omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"%5Cu0073k-secret-token"}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%5Cu0073k-secret-token"},
+		},
+		{
+			name:        "double URL-encoded JSON unicode escape omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"%255Cu0073k-secret-token"}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%255Cu0073k-secret-token", "%5Cu0073k-secret-token"},
+		},
+		{
+			name:        "invalid percent sign with URL-encoded JSON unicode escape omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"100% %5Cu0073k-secret-token"}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%5Cu0073k-secret-token"},
+		},
+		{
+			name:        "escaped token in complete JSON fallback omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"\u0073k-secret-token"}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, `\u0073k-secret-token`},
+		},
+		{
+			name:        "escaped token in invalid JSON fallback omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"\u0073k-secret-token"`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, `\u0073k-secret-token`},
+		},
+		{
+			name:        "invalid high surrogate before escaped token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"reason":"\uD800\u0073k-secret-token"}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, `\u0073k-secret-token`},
+		},
+		{
+			name:        "body over 8 KiB with escaped token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        overLimitBody,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, `\u0073k-secret-token`},
+		},
+		{
+			name:        "body over 8 KiB without token omits detail",
+			status:      http.StatusInternalServerError,
+			body:        `{"padding":"` + strings.Repeat("x", upstreamerr.MaxErrorBodyBytes) + `"}`,
+			wantMessage: "custom endpoint returned HTTP 500",
+		},
+		{
+			name:        "body exactly 8 KiB without token omits detail",
+			status:      http.StatusInternalServerError,
+			body:        atLimitBody,
+			wantMessage: "custom endpoint returned HTTP 500",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			handler, _ := setupCustomModelsTest(t)
+			w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+				BaseURL: srv.URL,
+				APIKey:  secret,
+			})
+			c.Set("tenant_id", "tenant-1")
+
+			handler.CustomModels(c)
+
+			assert.Equal(t, http.StatusBadGateway, w.Code)
+			var resp struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.wantMessage, resp.Error.Message)
+			assert.NotContains(t, w.Body.String(), secret)
+			for _, forbidden := range tc.notContains {
+				assert.NotContains(t, w.Body.String(), forbidden)
+			}
+		})
+	}
+}
+
+func TestBotHandler_CustomModels_ErrorDetailTokenAfterTruncation(t *testing.T) {
+	body := strings.Repeat("x", 12) + " sk-\x80-token " + strings.Repeat("y", 500)
+	assertInvalidUTF8TokenWithheld(t, body)
+}
+
+func TestBotHandler_CustomModels_ErrorDetailInvalidUTF8WithoutTruncation(t *testing.T) {
+	assertInvalidUTF8TokenWithheld(t, "bad sk-\x80-token")
+}
+
+func assertInvalidUTF8TokenWithheld(t *testing.T, body string) {
+	t.Helper()
+	const apiKey = "sk-\uFFFD-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  apiKey,
+	})
+	c.Set("tenant_id", "tenant-1")
+
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.True(t, utf8.Valid(w.Body.Bytes()))
+	assert.NotContains(t, w.Body.String(), apiKey)
+	assert.NotContains(t, w.Body.String(), "sk-\x80-token")
+	assert.NotContains(t, w.Body.String(), `sk-\ufffd-token`)
+	var resp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "custom endpoint returned HTTP 401", resp.Error.Message)
+}
+
+func TestLenientPercentDecode_UnicodeEscapes(t *testing.T) {
+	cases := map[string]string{
+		"%73k":             "sk",
+		"%u0073k":          "sk",
+		"%U0073k":          "sk",
+		"sk-%uD83D%uDE00x": "sk-😀x",
+		"bad %u00zz %73":   "bad %u00zz s",
+		"lone %uD83D %73":  "lone %uD83D s",
+	}
+	for input, want := range cases {
+		assert.Equal(t, want, lenientPercentDecode(input), input)
+	}
+}
+
+func TestBotHandler_CustomModels_ErrorDetailSurrogatePair(t *testing.T) {
+	// "sk-😀" is 7 bytes and would be rejected by ValidateCustomAPIKeyInput
+	// (minimum 8 bytes) before reaching upstream; "sk-😀x" keeps the UTF-16
+	// surrogate pair while using the APIKey path.
+	const secret = "sk-😀x"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"reason":"sk-\uD83D\uDE00x"}`))
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  secret,
+	})
+	c.Set("tenant_id", "tenant-1")
+
+	handler.CustomModels(c)
+
+	assert.Equal(t, http.StatusBadGateway, w.Code)
+	var resp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "custom endpoint returned HTTP 401", resp.Error.Message)
+	assert.NotContains(t, w.Body.String(), secret)
+	assert.NotContains(t, w.Body.String(), `\uD83D\uDE00`)
+}
+
+func TestBotHandler_CustomModels_ErrorDetailPartiallyEscapedSlash(t *testing.T) {
+	const secret = "sk-ab/cd/ef"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"reason":"sk-ab\/cd/ef"}`))
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  secret,
+	})
+	c.Set("tenant_id", "tenant-1")
+
+	handler.CustomModels(c)
+
+	assert.Equal(t, http.StatusBadGateway, w.Code)
+	var resp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "custom endpoint returned HTTP 401", resp.Error.Message)
+	assert.NotContains(t, w.Body.String(), secret)
+	assert.NotContains(t, w.Body.String(), `sk-ab\/cd/ef`)
 }
 
 func TestBotHandler_CustomModels_FiltersTokenFromModelIDs(t *testing.T) {

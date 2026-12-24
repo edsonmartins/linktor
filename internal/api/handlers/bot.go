@@ -5,15 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"html"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/openai"
+	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -985,7 +989,11 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+		message := "custom endpoint returned HTTP " + strconv.Itoa(resp.StatusCode)
+		if detail := customEndpointErrorDetail(resp, apiKey); detail != "" {
+			message += ": " + detail
+		}
+		return nil, errors.New(errors.ErrCodeBadGateway, message)
 	}
 
 	body, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
@@ -1015,6 +1023,243 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 		models = append(models, m)
 	}
 	return models, nil
+}
+
+// customEndpointErrorDetail extracts the upstream error message from a non-200
+// /models response and sanitizes it: the effective token is redacted and the
+// text is capped at upstreamerr.MaxDiagnosticRunes. An empty, blank,
+// unreadable body, a body reaching upstreamerr.MaxErrorBodyBytes (possibly
+// truncated), or a sanitized detail with invalid UTF-8 or the key (including
+// URL/JSON-escape composed encodings in the raw fallback) yields "".
+func customEndpointErrorDetail(resp *http.Response, apiKey string) string {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, upstreamerr.MaxErrorBodyBytes))
+	if err != nil || len(raw) >= upstreamerr.MaxErrorBodyBytes {
+		return ""
+	}
+	detail := jsonErrorDetail(raw, strings.TrimSpace(string(raw)))
+	if detail == "" {
+		return ""
+	}
+	redacted := upstreamerr.Redact(detail, apiKey)
+	if redacted == "" || containsTokenVariant(redacted, apiKey) {
+		return ""
+	}
+	sanitized := upstreamerr.New(resp.StatusCode, detail, apiKey).Body
+	if sanitized == "" || !utf8.ValidString(sanitized) || containsTokenVariant(sanitized, apiKey) {
+		return ""
+	}
+	return sanitized
+}
+
+// decodeJSONEscapes decodes JSON string escapes (\" \\ \/ \b \f \n \r \t and
+// \uXXXX including surrogate pairs) and keeps unknown/incomplete escapes
+// literal, so token detection covers partially escaped tokens.
+func decodeJSONEscapes(text string) string {
+	if !strings.Contains(text, `\`) {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\\' || i+1 >= len(text) {
+			b.WriteByte(text[i])
+			continue
+		}
+		switch text[i+1] {
+		case '"', '\\', '/':
+			b.WriteByte(text[i+1])
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'u':
+			if i+5 < len(text) {
+				if code, err := strconv.ParseUint(text[i+2:i+6], 16, 16); err == nil {
+					switch {
+					case code >= 0xD800 && code <= 0xDBFF:
+						if i+11 < len(text) && text[i+6] == '\\' && text[i+7] == 'u' {
+							if low, err := strconv.ParseUint(text[i+8:i+12], 16, 16); err == nil && low >= 0xDC00 && low <= 0xDFFF {
+								b.WriteRune(utf16.DecodeRune(rune(code), rune(low)))
+								i += 11
+								continue
+							}
+						}
+						b.WriteString(text[i : i+6])
+						i += 5
+						continue
+					case code >= 0xDC00 && code <= 0xDFFF:
+						b.WriteString(text[i : i+6])
+						i += 5
+						continue
+					default:
+						b.WriteRune(rune(code))
+						i += 5
+						continue
+					}
+				}
+			}
+			b.WriteByte(text[i])
+		default:
+			b.WriteByte(text[i])
+		}
+	}
+	return b.String()
+}
+
+// lenientPercentDecode decodes every valid %XX and %uXXXX sequence (including
+// UTF-16 surrogate pairs) and keeps an invalid percent sign literal, so one
+// malformed escape cannot hide another encoded key fragment.
+func lenientPercentDecode(text string) string {
+	if !strings.Contains(text, "%") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '%' {
+			if i+2 < len(text) {
+				if hi, ok := hexNibble(text[i+1]); ok {
+					if lo, ok := hexNibble(text[i+2]); ok {
+						b.WriteByte(hi<<4 | lo)
+						i += 2
+						continue
+					}
+				}
+			}
+			if code, ok := parsePercentUnicode(text[i:]); ok {
+				switch {
+				case code >= 0xD800 && code <= 0xDBFF:
+					if low, ok := parsePercentUnicode(text[i+6:]); ok && low >= 0xDC00 && low <= 0xDFFF {
+						b.WriteRune(utf16.DecodeRune(rune(code), rune(low)))
+						i += 11
+						continue
+					}
+					b.WriteString(text[i : i+6])
+					i += 5
+					continue
+				case code >= 0xDC00 && code <= 0xDFFF:
+					b.WriteString(text[i : i+6])
+					i += 5
+					continue
+				default:
+					b.WriteRune(rune(code))
+					i += 5
+					continue
+				}
+			}
+		}
+		b.WriteByte(text[i])
+	}
+	return b.String()
+}
+
+// parsePercentUnicode parses a %uXXXX escape (4 hex digits, %u or %U) at the
+// start of text and returns its 16-bit value.
+func parsePercentUnicode(text string) (uint64, bool) {
+	if len(text) < 6 || text[0] != '%' || (text[1] != 'u' && text[1] != 'U') {
+		return 0, false
+	}
+	code, err := strconv.ParseUint(text[2:6], 16, 16)
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// containsTokenVariant reports whether text or a bounded composition of
+// lenient percent decoding, HTML entity decoding and JSON escape decoding
+// still contains the effective key (fail-closed).
+func containsTokenVariant(text, apiKey string) bool {
+	if apiKey == "" {
+		return false
+	}
+	seen := map[string]struct{}{text: {}}
+	queue := []string{text}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if upstreamerr.ContainsKey(current, apiKey) {
+			return true
+		}
+		next := []string{decodeJSONEscapes(current), lenientPercentDecode(current), html.UnescapeString(current)}
+		for _, candidate := range next {
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			if len(seen) >= 64 {
+				return true
+			}
+			seen[candidate] = struct{}{}
+			queue = append(queue, candidate)
+		}
+	}
+	return false
+}
+
+// jsonErrorDetail picks the message carried by a JSON error body: error.message
+// (OpenAI envelope), error when it is a string, then top-level message or
+// detail. Each field is decoded independently so an incompatible sibling field
+// never discards a valid message. Any other body falls back to the trimmed raw
+// text.
+func jsonErrorDetail(raw []byte, fallback string) string {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fallback
+	}
+	if rawError, ok := payload["error"]; ok {
+		if message := jsonStringValue(rawError); message != "" {
+			return message
+		}
+		var envelope map[string]json.RawMessage
+		if json.Unmarshal(rawError, &envelope) == nil {
+			if message := jsonStringValue(envelope["message"]); message != "" {
+				return message
+			}
+		}
+	}
+	for _, key := range []string{"message", "detail"} {
+		if message := jsonStringValue(payload[key]); message != "" {
+			return message
+		}
+	}
+	return fallback
+}
+
+// jsonStringValue returns the trimmed JSON string value in raw, or "" when raw
+// is absent or not a JSON string.
+func jsonStringValue(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 // probeCustomEndpoint sends a minimal request to the chosen custom endpoint

@@ -40,6 +40,17 @@ func TestUpstreamError_New_TruncatesBody(t *testing.T) {
 	assert.Equal(t, 512, utf8.RuneCountInString(e.Body))
 }
 
+func TestUpstreamError_Redact_DoesNotTruncate(t *testing.T) {
+	text := "token sk-test-123 " + strings.Repeat("x", 600)
+
+	redacted := Redact(text, "sk-test-123")
+
+	assert.Equal(t, "token [redacted] "+strings.Repeat("x", 600), redacted)
+	assert.Equal(t, 617, utf8.RuneCountInString(redacted))
+	// New still truncates after redaction.
+	assert.Equal(t, "token [redacted] "+strings.Repeat("x", 495), New(500, text, "sk-test-123").Body)
+}
+
 func TestUpstreamError_New_TruncatesMultibyteByRunes(t *testing.T) {
 	e := New(402, strings.Repeat("é", 600), "")
 
