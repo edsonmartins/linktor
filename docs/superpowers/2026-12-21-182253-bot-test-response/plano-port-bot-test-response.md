@@ -151,6 +151,14 @@ Comportamento (spec do fork, `docs/superpowers/2026-12-21-182253-bot-test-respon
   confirmar o CI verde (todos os jobs: `backend`, `admin`, `docs`, `migrations`) e os 4 E2E de `bots-test-modal.spec.ts`
   no job `admin`, antes do merge/aprovação.
 
+## Nota de CI (pós-abertura)
+
+Run de CI do head `fa6d57d3` (job `admin`): 1 falha transitória em
+`changing the API style clears models and validates the chosen style` (retry 1 também falhou;
+`created` vazio após o clique em Create Bot). O mesmo teste passa localmente 3/3
+(`--repeat-each=3`, dev server :3100) e passou nos runs anteriores do PR; tratado como flake de
+timing. Commit docs-only para disparar novo run do CI no head corrigido.
+
 ## PR
 Body: `pr-bodies/pr-08.md` (checklist honesto — checks locais `[x]`; suíte integral no CI, `npm run build`
 local, E2E local+CI e print pendentes `[ ]`; dependência #167) · Spec do fork:
