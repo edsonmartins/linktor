@@ -176,7 +176,12 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 				uc.logOutputSkipped(input, channelType, idx, logType, logMime, "invalid_url")
 				continue
 			}
-			fetched, _, err := media.FetchMediaWithPolicy(ctx, att.URL, att.Filename, uc.egressPolicy)
+			if remaining <= 0 {
+				notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "tamanho acima do limite", channelName))
+				uc.logOutputSkipped(input, channelType, idx, logType, logMime, "too_large")
+				continue
+			}
+			fetched, _, err := media.FetchMediaWithPolicyLimit(ctx, att.URL, att.Filename, uc.egressPolicy, min(remaining, media.MaxMediaBytes))
 			if err != nil {
 				reason, text := "download_failed", "falha ao obter o arquivo"
 				if stderrors.Is(err, media.ErrTooLarge) {

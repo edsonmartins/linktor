@@ -96,7 +96,7 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 						continue
 					}
 					base := service.MediaAttachment{
-						ID: att.ID, Type: att.Type, MimeType: att.MimeType, Filename: att.Filename,
+						ID: att.ID, Type: att.Type, MimeType: att.MimeType, Filename: media.SafeFilename(att.Filename),
 						SizeBytes: att.SizeBytes,
 					}
 					durable, allowed := media.ScopedInputURL(att.URL, uc.mediaBase, input.TenantID, string(channel.Type), channel.ID)

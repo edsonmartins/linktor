@@ -2,11 +2,15 @@ package usecase_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/media"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -94,4 +98,32 @@ func TestGenerateAIResponse_OutputChannelBudget(t *testing.T) {
 		assert.Contains(t, out.Response, `[Anexo "second.png" não enviado: tamanho acima do limite no canal Teams.]`)
 		assert.Len(t, store.snap().objects, 1)
 	})
+}
+
+func TestGenerateAIResponse_OutputURLFetchRespectsRemainingBudget(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	big := make([]byte, media.MaxMediaBytes-len(png))
+	copy(big, png)
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(append(append([]byte(nil), png...), 'x'))
+	}))
+	defer srv.Close()
+	p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+		{Type: "image", MimeType: "image/png", Filename: "big.png", Data: big, SizeBytes: int64(len(big))},
+		{Type: "image", MimeType: "image/png", Filename: "remote.png", URL: srv.URL + "/a.png", SizeBytes: int64(len(png))},
+		{Type: "image", MimeType: "image/png", Filename: "small.png", Data: png, SizeBytes: int64(len(png))},
+		{Type: "image", MimeType: "image/png", Filename: "remote2.png", URL: srv.URL + "/b.png", SizeBytes: int64(len(png))},
+	}}}
+	uc, _ := mmSetup(t, "teams", &mmMessageRepo{}, p, newMMStore(), nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	out, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.Len(t, out.Attachments, 2)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&hits), "sem orçamento restante a URL não é buscada")
+	assert.Contains(t, out.Response, `[Anexo "remote.png" não enviado: tamanho acima do limite no canal Teams.]`)
+	assert.Contains(t, out.Response, `[Anexo "remote2.png" não enviado: tamanho acima do limite no canal Teams.]`)
 }

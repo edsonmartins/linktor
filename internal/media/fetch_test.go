@@ -15,6 +15,45 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type countingReader struct {
+	remaining int
+	read      int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := 0; i < n; i++ {
+		p[i] = 'x'
+	}
+	r.remaining -= n
+	r.read += n
+	return n, nil
+}
+
+func TestFetchMediaWithPolicyLimit_BoundsRead(t *testing.T) {
+	cr := &countingReader{remaining: 1 << 20}
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(cr)}
+	_, _, err := readMediaResponse(resp, "https://cdn.example/a.png", "", 10)
+	require.ErrorIs(t, err, ErrTooLarge)
+	assert.Equal(t, 11, cr.read, "a leitura para no limite mais um byte")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+	data, _, err := FetchMediaWithPolicyLimit(context.Background(), srv.URL, "", egress.Policy{AllowLocal: true}, 10)
+	require.NoError(t, err)
+	assert.Equal(t, "0123456789", string(data))
+	_, _, err = FetchMediaWithPolicyLimit(context.Background(), srv.URL, "", egress.Policy{AllowLocal: true}, 9)
+	require.ErrorIs(t, err, ErrTooLarge)
+}
+
 func TestFetchMediaWithPolicy_ActualLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		block := strings.Repeat("x", 1<<20)

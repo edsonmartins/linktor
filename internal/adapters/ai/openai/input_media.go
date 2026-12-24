@@ -18,13 +18,12 @@ import (
 // from logs and described generically in notes, so a hostile type/MIME/reason
 // can never leak (R9).
 const (
-	degradeUnsupportedType  = "unsupported_type"
-	degradeUnsupportedMIME  = "unsupported_mime"
-	degradeInvalidURL       = "invalid_url"
-	degradeTooLarge         = "too_large"
-	degradeEmptyDownload    = "empty_download"
-	degradeFetchFailed      = "fetch_failed"
-	degradeProviderRejected = "provider_rejected"
+	degradeUnsupportedType = "unsupported_type"
+	degradeUnsupportedMIME = "unsupported_mime"
+	degradeInvalidURL      = "invalid_url"
+	degradeTooLarge        = "too_large"
+	degradeEmptyDownload   = "empty_download"
+	degradeFetchFailed     = "fetch_failed"
 )
 
 // validMediaURL reports whether raw is syntactically fetchable as media: no
@@ -65,7 +64,7 @@ func (p *Provider) fetchAttachmentMedia(ctx context.Context, att service.MediaAt
 	if att.SizeBytes > 0 && (att.SizeBytes > media.MaxMediaBytes || att.SizeBytes > int64(remaining)) {
 		return nil, degradeTooLarge
 	}
-	data, _, err := media.FetchMediaWithPolicy(ctx, att.URL, att.Filename, egress.Policy{AllowLocal: p.client.allowLocal})
+	data, _, err := media.FetchMediaWithPolicyLimit(ctx, att.URL, att.Filename, egress.Policy{AllowLocal: p.client.allowLocal}, min(remaining, media.MaxMediaBytes))
 	if err != nil {
 		return nil, media.ErrorReason(err)
 	}
@@ -110,8 +109,6 @@ func degradeReasonDetail(reason string) string {
 		return "arquivo vazio"
 	case degradeFetchFailed:
 		return "falha ao obter o arquivo"
-	case degradeProviderRejected:
-		return "o provedor rejeitou a solicitação com mídia"
 	default:
 		return "anexo não suportado"
 	}
@@ -154,8 +151,7 @@ func logAttachmentDegraded(req *service.CompletionRequest, att service.MediaAtta
 func isClosedDegradeReason(reason string) bool {
 	switch reason {
 	case degradeUnsupportedType, degradeUnsupportedMIME, degradeInvalidURL,
-		degradeTooLarge, degradeEmptyDownload, degradeFetchFailed,
-		degradeProviderRejected:
+		degradeTooLarge, degradeEmptyDownload, degradeFetchFailed:
 		return true
 	default:
 		return false

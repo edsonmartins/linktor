@@ -9,6 +9,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/msgfy/linktor/internal/media"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -41,4 +42,27 @@ func TestGenerateAIResponse_MultimodalInput_OwnershipAndSigning(t *testing.T) {
 	assert.NotContains(t, string(promptJSON), "exp=")
 	assert.NotContains(t, string(promptJSON), "sig=")
 	assert.Contains(t, string(promptJSON), "https://api.test/api/v1/media/attachments/tenant-1/a.png")
+}
+
+func TestGenerateAIResponse_MultimodalInput_SanitizesFilename(t *testing.T) {
+	hostile := "../evil\r\nX-Injected: 1\".png"
+	repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", MimeType: "image/png", Filename: hostile, URL: "https://api.test/api/v1/media/attachments/tenant-1/a.png"}}}}}
+	p := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	uc, audit := mmSetup(t, "webchat", repo, p, newMMStore(), storage.NewMediaSigner("secret", "https://api.test", time.Hour))
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+
+	want := media.SafeFilename(hostile)
+	require.NotEmpty(t, want)
+	require.NotNil(t, p.lastReq)
+	last := p.lastReq.Messages[len(p.lastReq.Messages)-1]
+	require.Len(t, last.Attachments, 1)
+	assert.Equal(t, want, last.Attachments[0].Filename)
+	require.NotNil(t, audit.last)
+	promptJSON, err := json.Marshal(audit.last.Prompt["messages"])
+	require.NoError(t, err)
+	assert.Contains(t, string(promptJSON), `"filename":"`+want+`"`)
+	assert.NotContains(t, string(promptJSON), `evil\r\n`)
 }
