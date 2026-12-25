@@ -242,12 +242,31 @@ func TestPrepareGenericBuilderReason(t *testing.T) {
 }
 
 func TestRetryAttachmentNote(t *testing.T) {
+	signed := "https://api.test/api/v1/media/attachments/tenant-1/arquivo.pdf?exp=1700000000&sig=deadbeef"
 	assert.Equal(t,
 		`[Anexo image "a_b.png" retirado nesta tentativa somente texto.]`,
 		RetryAttachmentNote(service.MediaAttachment{Type: "image", Filename: "a/b.png"}))
 	assert.Equal(t,
 		`[Anexo desconhecido "anexo" retirado nesta tentativa somente texto.]`,
 		RetryAttachmentNote(service.MediaAttachment{Type: "sticker", Filename: ""}))
+	assert.Equal(t,
+		`[Anexo document "arquivo.pdf" retirado nesta tentativa somente texto. Disponível para download em: `+signed+`]`,
+		RetryAttachmentNote(service.MediaAttachment{Type: "document", Filename: "arquivo.pdf", URL: signed}))
+	assert.NotContains(t,
+		RetryAttachmentNote(service.MediaAttachment{Type: "document", Filename: "arquivo.pdf", URL: signed}), "\n",
+		"nota continua em uma linha")
+	for _, raw := range []string{
+		"",
+		"https://api.test/api/v1/media/attachments/tenant-1/arquivo.pdf",
+		"https://api.test/api/v1/media/attachments/tenant-1/arquivo.pdf?exp=1700000000",
+		"https://api.test/api/v1/media/attachments/tenant-1/arquivo.pdf?sig=deadbeef",
+		"https://cdn.example/arquivo.pdf?exp=1700000000&sig=deadbeef",
+		"data:application/pdf;base64,AAAA",
+	} {
+		assert.Equal(t,
+			`[Anexo document "arquivo.pdf" retirado nesta tentativa somente texto.]`,
+			RetryAttachmentNote(service.MediaAttachment{Type: "document", Filename: "arquivo.pdf", URL: raw}), raw)
+	}
 }
 
 // TestPrepareChatMessagePartSelection pins the Chat part matrix through

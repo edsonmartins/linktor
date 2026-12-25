@@ -735,3 +735,45 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 	_, err = requestBody(msgs, v6rbModel, 7, 0.4, false, true)
 	require.NoError(t, err)
 }
+
+// TestRetryAttachmentNoteSignedProxyURL pins the retry note of both custom
+// styles: a signed media-proxy URL is appended to the note, while an unsigned
+// proxy URL of another sent attachment stays out of the retry text.
+func TestRetryAttachmentNoteSignedProxyURL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	t.Cleanup(cancel)
+
+	for _, style := range v6rbStyles {
+		t.Run(style.name, func(t *testing.T) {
+			srv := newV6RBServer(t, map[string][]byte{
+				"/api/v1/media/attachments/t/foto.png": v6rbPNGPayload,
+				"/api/v1/media/attachments/t/doc.pdf":  []byte("%PDF-1.4\nv6rb-pdf\n"),
+			})
+			signed := srv.url("/api/v1/media/attachments/t/foto.png?exp=1700000000&sig=deadbeef")
+			durable := srv.url("/api/v1/media/attachments/t/doc.pdf")
+			p := v6rbProvider(srv.baseURL())
+			req := &service.CompletionRequest{Messages: []service.Message{{
+				Role: "user", Content: v6rbQuestion,
+				Attachments: []service.MediaAttachment{
+					{Type: "image", MimeType: "image/png", Filename: "foto.png", URL: signed},
+					{Type: "document", MimeType: "application/pdf", Filename: "doc.pdf", URL: durable},
+				},
+			}}}
+
+			msgs, count, err := p.mapMessages(ctx, req, style.responses)
+			require.NoError(t, err)
+			assert.Equal(t, 2, count)
+
+			retry, err := requestBody(msgs, v6rbModel, 7, 0.4, style.responses, true)
+			require.NoError(t, err)
+			retryText := v6rbContentText(t, v6rbDecode(t, retry).contents[0])
+			assert.Equal(t, 3, v6rbLineCount(retryText), "texto + duas notas, cada uma numa linha")
+			assert.Contains(t, retryText,
+				`[Anexo image "foto.png" retirado nesta tentativa somente texto. Disponível para download em: `+signed+`]`)
+			assert.Contains(t, retryText,
+				`[Anexo document "doc.pdf" retirado nesta tentativa somente texto.]`)
+			assert.NotContains(t, retryText, durable, "URL durável sem assinatura fica fora da nota")
+			assert.NotContains(t, string(retry), "data:", "retry texto-only não leva mídia inline")
+		})
+	}
+}

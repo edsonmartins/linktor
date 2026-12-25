@@ -166,8 +166,10 @@ func ChatContentParts(text string, notes []string, media []ChatPart) []ChatPart 
 
 // RetryAttachmentNote builds the note appended for one sent attachment on the
 // text-only retry (R5): it identifies the attachment by safe kind and
-// sanitized filename only — no URL, id or byte count (R9) — and is a single
-// line so the retry text keeps one note per line.
+// sanitized filename and appends its signed media-proxy download URL when
+// present (R9 revision: the attachment's own signed URL is allowed; id and
+// byte count stay forbidden and logs never carry URLs). It is a single line so
+// the retry text keeps one note per line.
 func RetryAttachmentNote(att service.MediaAttachment) string {
 	name := media.SafeFilename(att.Filename)
 	if name == "" {
@@ -177,5 +179,9 @@ func RetryAttachmentNote(att service.MediaAttachment) string {
 	if kind == "" {
 		kind = "desconhecido"
 	}
-	return fmt.Sprintf("[Anexo %s %q retirado nesta tentativa somente texto.]", kind, name)
+	note := fmt.Sprintf("[Anexo %s %q retirado nesta tentativa somente texto.", kind, name)
+	if media.IsSignedProxyURL(att.URL) {
+		note += " Disponível para download em: " + att.URL
+	}
+	return note + "]"
 }
