@@ -284,8 +284,18 @@ func TestGenerateAIResponse_NonCustomIntegration(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal([]byte(posts[1]), &retry))
 		require.NotEmpty(t, retry.Messages)
-		assert.Contains(t, retry.Messages[len(retry.Messages)-1].Content, "retirado nesta tentativa somente texto")
-		assert.NotContains(t, posts[1], f.mediaURL)
+		retryContent := retry.Messages[len(retry.Messages)-1].Content
+		assert.Contains(t, retryContent, "retirado nesta tentativa somente texto")
+		var retryNote string
+		for _, line := range strings.Split(retryContent, "\n") {
+			if strings.HasPrefix(line, `[Anexo image "a.png" retirado nesta tentativa somente texto.`) {
+				retryNote = line
+			}
+		}
+		require.NotEmpty(t, retryNote, "nota de retirada numa única linha")
+		assert.Contains(t, retryNote, "Disponível para download em: "+f.mediaURL+"/api/v1/media/attachments/"+f.tenant+"/in.png?exp=")
+		assert.Contains(t, retryNote, "&sig=")
+		assert.True(t, strings.HasSuffix(retryNote, "]"), "URL assinada fecha a nota: %q", retryNote)
 		assert.NotContains(t, posts[1], "data:")
 		assert.NotContains(t, posts[1], base64.StdEncoding.EncodeToString(v7intPNG))
 		assert.Nil(t, f.respRepo.lastResponse(), "falha do adapter não persiste auditoria")
