@@ -540,44 +540,35 @@ func (suite *AdapterTestSuite) TestEnrichInboundMedia_NoDownloaderIsNoOp() {
 	assert.Equal(suite.T(), "https://x/y", inbound.Attachments[0].URL)
 }
 
-// convertToStatusCallback tests
-func (suite *AdapterTestSuite) TestConvertToStatusCallback_Delivered() {
+// convertToStatusCallbacks tests
+func (suite *AdapterTestSuite) TestConvertToStatusCallbacks_Delivered() {
 	receipt := suite.fixtures.SampleReceipt([]string{"msg-1"}, ReceiptTypeDelivered)
 
-	result := convertToStatusCallback(receipt)
+	result := convertToStatusCallbacks(receipt)
 
-	assert.NotNil(suite.T(), result)
-	assert.Equal(suite.T(), "msg-1", result.MessageID)
-	assert.Equal(suite.T(), "msg-1", result.ExternalID)
-	assert.Equal(suite.T(), plugin.MessageStatusDelivered, result.Status)
+	suite.Require().Len(result, 1)
+	assert.Equal(suite.T(), "msg-1", result[0].ExternalID)
+	assert.Equal(suite.T(), plugin.MessageStatusDelivered, result[0].Status)
 }
 
-func (suite *AdapterTestSuite) TestConvertToStatusCallback_Read() {
-	receipt := suite.fixtures.SampleReceipt([]string{"msg-2"}, ReceiptTypeRead)
+// O cliente abre a conversa e lê tudo de uma vez: um recibo, várias mensagens.
+func (suite *AdapterTestSuite) TestConvertToStatusCallbacks_MultipleMessages() {
+	receipt := suite.fixtures.SampleReceipt([]string{"msg-1", "", "msg-2", "msg-3"}, ReceiptTypeRead)
 
-	result := convertToStatusCallback(receipt)
+	result := convertToStatusCallbacks(receipt)
 
-	assert.NotNil(suite.T(), result)
-	assert.Equal(suite.T(), plugin.MessageStatusRead, result.Status)
+	suite.Require().Len(result, 3)
+	for i, id := range []string{"msg-1", "msg-2", "msg-3"} {
+		assert.Equal(suite.T(), id, result[i].ExternalID)
+		assert.Equal(suite.T(), plugin.MessageStatusRead, result[i].Status)
+		assert.Equal(suite.T(), receipt.Timestamp, result[i].Timestamp)
+	}
 }
 
-func (suite *AdapterTestSuite) TestConvertToStatusCallback_MultipleMessages() {
-	receipt := suite.fixtures.SampleReceipt([]string{"msg-1", "msg-2", "msg-3"}, ReceiptTypeRead)
-
-	result := convertToStatusCallback(receipt)
-
-	assert.NotNil(suite.T(), result)
-	// Only first message ID is returned
-	assert.Equal(suite.T(), "msg-1", result.MessageID)
-}
-
-func (suite *AdapterTestSuite) TestConvertToStatusCallback_EmptyMessages() {
+func (suite *AdapterTestSuite) TestConvertToStatusCallbacks_EmptyMessages() {
 	receipt := suite.fixtures.SampleReceipt([]string{}, ReceiptTypeDelivered)
 
-	result := convertToStatusCallback(receipt)
-
-	assert.NotNil(suite.T(), result)
-	assert.Empty(suite.T(), result.MessageID)
+	assert.Empty(suite.T(), convertToStatusCallbacks(receipt))
 }
 
 // Utility function tests

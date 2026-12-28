@@ -1259,6 +1259,44 @@ func (s *ChannelService) handleWhatsAppCallSignal(ctx context.Context, adapter *
 	}
 }
 
+// publishWhatsAppStatus publishes a delivery receipt. The id in it is the
+// WhatsApp one, so it goes in ExternalID; MessageID is the Linktor UUID.
+func (s *ChannelService) publishWhatsAppStatus(ctx context.Context, channel *entity.Channel, status *plugin.StatusCallback) error {
+	logger.Debug("WhatsApp message status update",
+		zap.String("channel_id", channel.ID),
+		zap.String("message_id", status.MessageID),
+		zap.String("status", string(status.Status)))
+
+	if s.producer == nil {
+		return nil
+	}
+
+	// Build status update for NATS
+	statusUpdate := &nats.StatusUpdate{
+		ExternalID:  status.ExternalID,
+		ChannelType: string(channel.Type),
+		Status:      string(status.Status),
+		Timestamp:   status.Timestamp,
+	}
+
+	if status.ErrorMessage != "" {
+		statusUpdate.ErrorMessage = status.ErrorMessage
+		logger.Warn("WhatsApp message delivery failed",
+			zap.String("channel_id", channel.ID),
+			zap.String("message_id", status.MessageID),
+			zap.String("error", status.ErrorMessage))
+	}
+
+	if err := s.producer.PublishStatusUpdate(ctx, statusUpdate); err != nil {
+		logger.Error("Failed to publish status update to NATS",
+			zap.String("channel_id", channel.ID),
+			zap.String("message_id", status.MessageID),
+			zap.Error(err))
+		return err
+	}
+	return nil
+}
+
 // setupWhatsAppHandlers configures message and status handlers for WhatsApp adapter
 func (s *ChannelService) setupWhatsAppHandlers(adapter *whatsapp.Adapter, channel *entity.Channel) {
 	// Set message handler - called when a message is received from WhatsApp
@@ -1279,39 +1317,7 @@ func (s *ChannelService) setupWhatsAppHandlers(adapter *whatsapp.Adapter, channe
 
 	// Set status handler - called when message status updates (delivered, read, etc.)
 	adapter.SetStatusHandler(func(ctx context.Context, status *plugin.StatusCallback) error {
-		logger.Debug("WhatsApp message status update",
-			zap.String("channel_id", channel.ID),
-			zap.String("message_id", status.MessageID),
-			zap.String("status", string(status.Status)))
-
-		if s.producer == nil {
-			return nil
-		}
-
-		// Build status update for NATS
-		statusUpdate := &nats.StatusUpdate{
-			MessageID:   status.MessageID,
-			ChannelType: string(channel.Type),
-			Status:      string(status.Status),
-			Timestamp:   status.Timestamp,
-		}
-
-		if status.ErrorMessage != "" {
-			statusUpdate.ErrorMessage = status.ErrorMessage
-			logger.Warn("WhatsApp message delivery failed",
-				zap.String("channel_id", channel.ID),
-				zap.String("message_id", status.MessageID),
-				zap.String("error", status.ErrorMessage))
-		}
-
-		if err := s.producer.PublishStatusUpdate(ctx, statusUpdate); err != nil {
-			logger.Error("Failed to publish status update to NATS",
-				zap.String("channel_id", channel.ID),
-				zap.String("message_id", status.MessageID),
-				zap.Error(err))
-			return err
-		}
-		return nil
+		return s.publishWhatsAppStatus(ctx, channel, status)
 	})
 
 	// Set connection handler - called when connection state changes (login success, disconnect, etc.)
