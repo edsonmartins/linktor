@@ -190,7 +190,7 @@ func (c *Consumer) subscribe(ctx context.Context, cfg ConsumerConfig, handler fu
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}
 
-	consumer, err := stream.CreateOrUpdateConsumer(ctx, consumerCfg)
+	consumer, err := EnsureConsumer(ctx, stream, consumerCfg)
 	if err != nil {
 		return fmt.Errorf("failed to create consumer %s: %w", cfg.Name, err)
 	}

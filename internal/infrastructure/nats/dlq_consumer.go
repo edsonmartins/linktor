@@ -60,7 +60,7 @@ func (c *DLQConsumer) Subscribe(ctx context.Context, handler DLQHandler) error {
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}
 
-	consumer, err := stream.CreateOrUpdateConsumer(ctx, consumerCfg)
+	consumer, err := EnsureConsumer(ctx, stream, consumerCfg)
 	if err != nil {
 		return fmt.Errorf("failed to create consumer dlq-observer: %w", err)
 	}

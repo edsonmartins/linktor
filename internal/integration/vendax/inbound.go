@@ -21,7 +21,7 @@ func (b *Bridge) startInbound(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("stream %s: %w", linktornats.StreamEvents, err)
 	}
-	consumer, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+	consumer, err := linktornats.EnsureConsumer(ctx, stream, jetstream.ConsumerConfig{
 		Name:          durableInbound,
 		Durable:       durableInbound,
 		FilterSubject: linktornats.SubjectEvent(linktornats.EventMessageReceived),

@@ -235,7 +235,7 @@ func (c *AIConsumer) createConsumer(ctx context.Context, cfg ConsumerConfig) (je
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}
 
-	consumer, err := stream.CreateOrUpdateConsumer(ctx, consumerCfg)
+	consumer, err := EnsureConsumer(ctx, stream, consumerCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer %s: %w", cfg.Name, err)
 	}
