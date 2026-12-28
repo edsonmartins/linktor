@@ -91,6 +91,7 @@ func (m *Monitor) collectOnce(ctx context.Context) {
 		metrics.SetStreamGauge(s.Name, s.Messages)
 		for _, c := range s.Consumers {
 			metrics.SetConsumerGauges(s.Name, c.Name, c.Pending, c.AckPending, c.Redelivered)
+			metrics.SetConsumerStranded(s.Name, c.Name, c.Stranded)
 		}
 	}
 }
@@ -102,15 +103,18 @@ func (m *Monitor) getStreamInfo(ctx context.Context, js jetstream.JetStream, str
 		return nil, fmt.Errorf("failed to get stream %s: %w", streamName, err)
 	}
 
+	// Consumers first, stream second: see dropStrandedConsumer.
+	consumers, err := m.getConsumersForStream(ctx, stream)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get consumers for stream %s: %w", streamName, err)
+	}
+
 	info, err := stream.Info(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get stream info for %s: %w", streamName, err)
 	}
-
-	// Get consumer information
-	consumers, err := m.getConsumersForStream(ctx, stream)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get consumers for stream %s: %w", streamName, err)
+	for i := range consumers {
+		consumers[i].Stranded = consumerStranded(consumers[i].DeliveredSeq, info.State.LastSeq)
 	}
 
 	return &entity.StreamInfo{
@@ -140,6 +144,7 @@ func (m *Monitor) getConsumersForStream(ctx context.Context, stream jetstream.St
 			Pending:       int(consumerInfo.NumPending),
 			AckPending:    int(consumerInfo.NumAckPending),
 			Redelivered:   int(consumerInfo.NumRedelivered),
+			DeliveredSeq:  consumerInfo.Delivered.Stream,
 			LastDelivered: lastDelivered,
 		})
 	}

@@ -58,6 +58,17 @@ groups:
           summary: "Consumer lag is high"
           description: "Consumer {{ $labels.consumer }} on {{ $labels.stream }} has {{ $value }} pending messages for 10m."
 
+      # The consumer's position is past the end of the stream (the stream lost its
+      # state in an unclean shutdown). Pending reads 0, so the lag alert is blind.
+      - alert: LinktorConsumerStranded
+        expr: linktor_consumer_stranded == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Consumer is stranded and receives nothing"
+          description: "Consumer {{ $labels.consumer }} on {{ $labels.stream }} is positioned past the end of the stream: messages are accepted but never processed. Restart the backend — it recreates stranded consumers on startup."
+
       # Rising redeliveries indicate repeated processing failures (poison messages).
       - alert: LinktorConsumerRedeliveriesRising
         expr: delta(linktor_consumer_redelivered[10m]) > 20

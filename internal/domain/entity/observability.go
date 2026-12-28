@@ -72,6 +72,10 @@ type ConsumerInfo struct {
 	AckPending    int       `json:"ack_pending"`
 	Redelivered   int       `json:"redelivered"`
 	LastDelivered time.Time `json:"last_delivered,omitempty"`
+	DeliveredSeq  uint64    `json:"delivered_seq"`
+	// Stranded: position past the end of the stream, so nothing is delivered
+	// even though Pending reads 0.
+	Stranded bool `json:"stranded"`
 }
 
 // QueueStats represents the overall queue statistics

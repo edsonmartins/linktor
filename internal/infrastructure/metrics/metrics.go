@@ -134,6 +134,15 @@ var (
 		Name:      "redelivered",
 		Help:      "Messages redelivered to a consumer.",
 	}, []string{"stream", "consumer"})
+
+	// ConsumerStranded is 1 when a consumer's position is past the end of its
+	// stream: it receives nothing, while its pending count reads 0.
+	ConsumerStranded = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Subsystem: "consumer",
+		Name:      "stranded",
+		Help:      "1 when a consumer is positioned past the end of its stream and receives nothing.",
+	}, []string{"stream", "consumer"})
 )
 
 // SetStreamGauge records the current message count for a stream.
@@ -146,6 +155,15 @@ func SetConsumerGauges(stream, consumer string, pending, ackPending, redelivered
 	ConsumerPending.WithLabelValues(stream, consumer).Set(float64(pending))
 	ConsumerAckPending.WithLabelValues(stream, consumer).Set(float64(ackPending))
 	ConsumerRedelivered.WithLabelValues(stream, consumer).Set(float64(redelivered))
+}
+
+// SetConsumerStranded records whether a consumer is past the end of its stream.
+func SetConsumerStranded(stream, consumer string, stranded bool) {
+	value := 0.0
+	if stranded {
+		value = 1
+	}
+	ConsumerStranded.WithLabelValues(stream, consumer).Set(value)
 }
 
 // Result label values.

@@ -7,6 +7,17 @@ e o projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Fila volta a andar depois de uma queda do servidor
+
+- **Consumidor à frente do stream é recriado na inicialização.** Numa queda sem
+  desligamento, o NATS pode perder o estado do stream e recomeçar a numeração
+  do 1, enquanto os consumidores duráveis guardam a posição antiga. O Linktor
+  aceitava as mensagens e não processava nenhuma, na entrada e na saída, e
+  reiniciar não resolvia.
+- Métrica `linktor_consumer_stranded` e alerta `LinktorConsumerStranded`: nesse
+  estado o consumidor informa zero pendentes, e nenhum alerta existente disparava.
+- A API de filas informa `delivered_seq` e `stranded` em cada consumidor.
+
 ### Botões no WhatsApp não-oficial
 
 - **Opções de resposta chegam ao cliente** nos canais `whatsapp` /

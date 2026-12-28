@@ -85,6 +85,7 @@ do processo (`go_*`, `process_*`).
 | `linktor_consumer_pending` | gauge | `stream`, `consumer` | Mensagens ainda não entregues ao consumidor (atraso). |
 | `linktor_consumer_ack_pending` | gauge | `stream`, `consumer` | Mensagens em processamento, aguardando confirmação. |
 | `linktor_consumer_redelivered` | gauge | `stream`, `consumer` | Mensagens reentregues. Crescimento contínuo indica uma mensagem que falha sempre. |
+| `linktor_consumer_stranded` | gauge | `stream`, `consumer` | `1` quando o consumidor está à frente do fim do stream e não recebe nada. Nesse estado `linktor_consumer_pending` fica em `0`. |
 
 As gauges de stream e consumidor são amostradas a cada 15 segundos.
 
@@ -153,6 +154,7 @@ instância única; ajuste ao seu volume.
 | `LinktorDLQBacklog` | Há mensagem em `LINKTOR_DLQ` por 5 minutos | aviso | Log do backend, linhas do observador da DLQ. |
 | `LinktorDLQBacklogCritical` | Mais de 50 mensagens em `LINKTOR_DLQ` por 5 minutos | crítica | Um estágio do pipeline está falhando de forma sistemática. |
 | `LinktorConsumerLagHigh` | Mais de 1000 pendentes em um consumidor por 10 minutos | aviso | Processamento não acompanha a entrada. |
+| `LinktorConsumerStranded` | Consumidor à frente do fim do stream por 1 minuto | crítica | O NATS perdeu o estado do stream (queda sem desligamento). Reinicie o backend: ele recria o consumidor na inicialização. |
 | `LinktorConsumerRedeliveriesRising` | Mais de 20 reentregas em 10 minutos | aviso | Mensagem que falha repetidamente. |
 | `LinktorPublishFailures` | Há falhas de publicação no NATS por 5 minutos | aviso | Conectividade com o NATS, espaço em disco do stream. |
 | `LinktorInboundFailureRatioHigh` | Mais de 5% das mensagens recebidas falham, por 10 minutos | aviso | **Observabilidade → Logs**, origem **Webhook**. |

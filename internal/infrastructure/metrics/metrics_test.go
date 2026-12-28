@@ -79,4 +79,10 @@ func TestQueueGauges(t *testing.T) {
 	if got := testutil.ToFloat64(ConsumerRedelivered.WithLabelValues("LINKTOR_MESSAGES", "inbound")); got != 5 {
 		t.Fatalf("redelivered gauge: want 5, got %v", got)
 	}
+	for stranded, want := range map[bool]float64{true: 1, false: 0} {
+		SetConsumerStranded("LINKTOR_MESSAGES", "inbound", stranded)
+		if got := testutil.ToFloat64(ConsumerStranded.WithLabelValues("LINKTOR_MESSAGES", "inbound")); got != want {
+			t.Fatalf("stranded gauge: want %v, got %v", want, got)
+		}
+	}
 }

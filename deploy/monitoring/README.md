@@ -22,6 +22,7 @@ LINKTOR exposes Prometheus metrics at `GET /metrics` (unauthenticated, like
 | `linktor_consumer_pending{stream,consumer}` | Delivery backlog (lag) |
 | `linktor_consumer_ack_pending{stream,consumer}` | In-flight awaiting ack |
 | `linktor_consumer_redelivered{stream,consumer}` | Redeliveries (poison-message signal) |
+| `linktor_consumer_stranded{stream,consumer}` | 1 when the consumer is past the end of the stream and receives nothing |
 | `linktor_http_requests_total{method,route,status}` | HTTP request counts |
 | `linktor_http_request_seconds_bucket` | HTTP latency histogram |
 | `linktor_inbound_processing_seconds` / `linktor_outbound_send_seconds` | Pipeline latency histograms |
