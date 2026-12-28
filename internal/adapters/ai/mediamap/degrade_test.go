@@ -84,6 +84,16 @@ func TestAttachmentNote(t *testing.T) {
 	assert.NotContains(t, note, "v6im_hostile_type")
 	assert.NotContains(t, note, "x_v6im_evil")
 	assert.NotContains(t, note, "v6im_signed_query")
+
+	signedProxy := service.MediaAttachment{
+		Type:     "image",
+		MimeType: "image/png",
+		Filename: "foto.png",
+		URL:      "https://api.test/api/v1/media/attachments/tenant-1/foto.png?exp=1700000000&sig=deadbeef",
+	}
+	proxyNote := AttachmentNote(signedProxy, ReasonFetchFailed)
+	assert.Equal(t, `[Anexo image "foto.png" não enviado ao modelo: falha ao obter o arquivo.]`, proxyNote,
+		"nota de degradação local continua sem URL mesmo com URL assinada do proxy")
 }
 
 func TestCombineTextNotes(t *testing.T) {

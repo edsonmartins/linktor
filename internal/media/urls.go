@@ -52,3 +52,18 @@ func ScopedInputURL(raw, base, tenant, channelType, channelID string) (string, b
 	}
 	return "", false
 }
+
+// IsSignedProxyURL reports whether raw is a media-proxy URL carrying a signed
+// query (non-empty exp and sig). Unsigned durable URLs, foreign URLs, data
+// URLs and partial-query URLs are rejected.
+func IsSignedProxyURL(raw string) bool {
+	if _, ok := storage.MediaKeyFromURL(raw); !ok {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	q := u.Query()
+	return q.Get("exp") != "" && q.Get("sig") != ""
+}

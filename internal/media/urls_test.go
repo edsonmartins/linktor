@@ -75,3 +75,22 @@ func TestScopedInputURLRejectsFragmentAndEmptyScope(t *testing.T) {
 	_, ok = ScopedInputURL("https://api.test/api/v1/media/inbound/webchat/ch-1/a.png", base, "tenant-1", "webchat", "")
 	assert.False(t, ok, "empty channel rejected")
 }
+
+func TestIsSignedProxyURL(t *testing.T) {
+	signed := "https://api.test/api/v1/media/attachments/tenant-1/a.png?exp=1700000000&sig=deadbeef"
+	assert.True(t, IsSignedProxyURL(signed))
+	assert.True(t, IsSignedProxyURL("/api/v1/media/attachments/tenant-1/a.png?exp=1&sig=x"), "path-only signed URL")
+	for _, raw := range []string{
+		"",
+		"https://api.test/api/v1/media/attachments/tenant-1/a.png",
+		"https://api.test/api/v1/media/attachments/tenant-1/a.png?exp=1700000000",
+		"https://api.test/api/v1/media/attachments/tenant-1/a.png?sig=deadbeef",
+		"https://api.test/api/v1/media/attachments/tenant-1/a.png?exp=&sig=deadbeef",
+		"https://api.test/api/v1/media/attachments/tenant-1/a.png?exp=1700000000&sig=",
+		"https://api.test/api/v1/media/../etc/passwd?exp=1&sig=deadbeef",
+		"https://cdn.example/a.png?exp=1&sig=deadbeef",
+		"data:image/png;base64,AAAA",
+	} {
+		assert.False(t, IsSignedProxyURL(raw), raw)
+	}
+}

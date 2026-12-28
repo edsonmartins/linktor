@@ -436,6 +436,33 @@ func TestNativeMultimodalMappingParts(t *testing.T) {
 	})
 }
 
+// TestNativeRetryAttachmentNoteSignedProxyURL pins the native Chat retry note:
+// a signed media-proxy URL is appended to the note and the retry stays a single
+// line per note.
+func TestNativeRetryAttachmentNoteSignedProxyURL(t *testing.T) {
+	mediaSrv := newNtvServer(t, map[string][]byte{"/api/v1/media/attachments/t/foto.png": ntvPNG})
+	p := ntvProvider(t, mediaSrv.srv.URL, true)
+	signed := mediaSrv.url("/api/v1/media/attachments/t/foto.png?exp=1700000000&sig=deadbeef")
+	req := &service.CompletionRequest{Messages: []service.Message{{
+		Role: "user", Content: "olha",
+		Attachments: []service.MediaAttachment{{
+			Type: "image", MimeType: "image/png", Filename: "foto.png", URL: signed,
+		}},
+	}}}
+
+	first, retry, sent, err := p.nativeMessages(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, sent)
+	require.Len(t, first, 1)
+	require.Len(t, retry, 1)
+	retryText, ok := retry[0].Content.(string)
+	require.True(t, ok, "retry é content string: %T", retry[0].Content)
+	assert.Equal(t,
+		"olha\n[Anexo image \"foto.png\" retirado nesta tentativa somente texto. Disponível para download em: "+signed+"]",
+		retryText)
+	assert.Equal(t, 1, mediaSrv.getsTotal(), "um GET no total, nenhum no retry")
+}
+
 func TestNativeMultimodalMappingDegradation(t *testing.T) {
 	mediaSrv := newNtvServer(t, map[string][]byte{
 		"/ok.png":    ntvPNG,
