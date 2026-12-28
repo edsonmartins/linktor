@@ -492,20 +492,27 @@ func (suite *EventsTestSuite) TestConvertReceipt_Played() {
 	assert.Equal(suite.T(), ReceiptTypePlayed, result.Type)
 }
 
-func (suite *EventsTestSuite) TestConvertReceipt_UnknownType() {
+// Só entregue, lido e reproduzido falam da entrega. "retry", por exemplo, é o
+// aparelho avisando que não conseguiu abrir a mensagem.
+func (suite *EventsTestSuite) TestConvertReceipt_IgnoresOtherTypes() {
+	for _, tipo := range []types.ReceiptType{
+		types.ReceiptTypeRetry, types.ReceiptTypeSender, types.ReceiptTypeReadSelf,
+		types.ReceiptTypeServerError, "unknown",
+	} {
+		evt := &events.Receipt{MessageIDs: []string{"msg-1"}, Type: tipo, Timestamp: time.Now()}
+
+		assert.Nil(suite.T(), convertReceipt(evt), string(tipo))
+	}
+}
+
+// Recibo do próprio número: outro aparelho nosso leu a mensagem do contato.
+func (suite *EventsTestSuite) TestConvertReceipt_IgnoresOwnDevices() {
 	evt := &events.Receipt{
-		MessageIDs: []string{"msg-1"},
-		MessageSource: types.MessageSource{
-			Sender: types.NewJID("5511999999999", types.DefaultUserServer),
-			Chat:   types.NewJID("5511999999999", types.DefaultUserServer),
-		},
-		Type:      "unknown",
-		Timestamp: time.Now(),
+		MessageIDs:    []string{"msg-1"},
+		MessageSource: types.MessageSource{IsFromMe: true},
+		Type:          types.ReceiptTypeRead,
+		Timestamp:     time.Now(),
 	}
 
-	result := convertReceipt(evt)
-
-	assert.NotNil(suite.T(), result)
-	// Unknown types default to delivered
-	assert.Equal(suite.T(), ReceiptTypeDelivered, result.Type)
+	assert.Nil(suite.T(), convertReceipt(evt))
 }

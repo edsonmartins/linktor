@@ -399,9 +399,12 @@ func handleContextInfo(msg *IncomingMessage, ctx interface {
 	msg.IsForwarded = ctx.GetIsForwarded()
 }
 
-// convertReceipt converts a whatsmeow receipt event to Receipt
+// convertReceipt converts a whatsmeow receipt event to Receipt. It returns nil
+// for receipts that say nothing about the contact getting our message: the ones
+// from our own devices (reading the contact's message on the phone) and types
+// such as "retry", which means the device could not decrypt it.
 func convertReceipt(evt *events.Receipt) *Receipt {
-	if evt == nil {
+	if evt == nil || evt.IsFromMe {
 		return nil
 	}
 
@@ -420,7 +423,7 @@ func convertReceipt(evt *events.Receipt) *Receipt {
 	case events.ReceiptTypePlayed:
 		receipt.Type = ReceiptTypePlayed
 	default:
-		receipt.Type = ReceiptTypeDelivered
+		return nil
 	}
 
 	return receipt

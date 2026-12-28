@@ -824,9 +824,10 @@ func (a *Adapter) eventLoop() {
 
 			case *Receipt:
 				if statusHandler != nil {
-					status := convertToStatusCallback(v)
-					if err := statusHandler(ctx, status); err != nil {
-						// Log error but continue
+					for _, status := range convertToStatusCallbacks(v) {
+						if err := statusHandler(ctx, status); err != nil {
+							// Log error but continue
+						}
 					}
 				}
 
@@ -1158,8 +1159,9 @@ func enrichInboundMedia(ctx context.Context, src *IncomingMessage, inbound *plug
 	}
 }
 
-// convertToStatusCallback converts a Receipt to plugin.StatusCallback
-func convertToStatusCallback(receipt *Receipt) *plugin.StatusCallback {
+// convertToStatusCallbacks converts a Receipt to one plugin.StatusCallback per
+// message: reading a chat acknowledges everything unread in a single receipt.
+func convertToStatusCallbacks(receipt *Receipt) []*plugin.StatusCallback {
 	var status plugin.MessageStatus
 
 	switch receipt.Type {
@@ -1171,18 +1173,19 @@ func convertToStatusCallback(receipt *Receipt) *plugin.StatusCallback {
 		status = plugin.MessageStatusDelivered
 	}
 
-	// Return callback for first message ID
-	messageID := ""
-	if len(receipt.MessageIDs) > 0 {
-		messageID = receipt.MessageIDs[0]
+	callbacks := make([]*plugin.StatusCallback, 0, len(receipt.MessageIDs))
+	for _, messageID := range receipt.MessageIDs {
+		if messageID == "" {
+			continue
+		}
+		callbacks = append(callbacks, &plugin.StatusCallback{
+			MessageID:  messageID,
+			ExternalID: messageID,
+			Status:     status,
+			Timestamp:  receipt.Timestamp,
+		})
 	}
-
-	return &plugin.StatusCallback{
-		MessageID:  messageID,
-		ExternalID: messageID,
-		Status:     status,
-		Timestamp:  receipt.Timestamp,
-	}
+	return callbacks
 }
 
 // getMediaData extracts media data from an attachment

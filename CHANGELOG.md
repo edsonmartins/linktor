@@ -18,6 +18,15 @@ e o projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
   estado o consumidor informa zero pendentes, e nenhum alerta existente disparava.
 - A API de filas informa `delivered_seq` e `stranded` em cada consumidor.
 
+### "Entregue" e "lido" no WhatsApp não-oficial (sessão embutida)
+
+- **Os recibos voltam a atualizar a mensagem.** O id do WhatsApp ia no campo do
+  id do Linktor, a gravação falhava e o recibo terminava na DLQ: a mensagem
+  parava em "enviada".
+- **Ler a conversa marca todas as mensagens do recibo**, não só a primeira.
+- Recibo dos próprios aparelhos e aviso de falha ao abrir a mensagem (`retry`)
+  não contam mais como entrega.
+
 ### Botões no WhatsApp não-oficial
 
 - **Opções de resposta chegam ao cliente** nos canais `whatsapp` /
