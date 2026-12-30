@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -380,7 +381,7 @@ func (c *Client) doRequest(ctx context.Context, method, url string, body []byte,
 			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, interruptedRetryError(lastErr, ctx.Err())
 			case <-time.After(backoff):
 			}
 		}
@@ -388,6 +389,11 @@ func (c *Client) doRequest(ctx context.Context, method, url string, body []byte,
 		respBody, err := c.executeRequest(ctx, method, url, body, headers)
 		if err == nil {
 			return respBody, nil
+		}
+
+		// The context ended mid-retry: keep what the API had already answered.
+		if ctxErr := ctx.Err(); lastErr != nil && ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, interruptedRetryError(lastErr, ctxErr)
 		}
 
 		lastErr = err
@@ -399,6 +405,13 @@ func (c *Client) doRequest(ctx context.Context, method, url string, body []byte,
 	}
 
 	return nil, fmt.Errorf("max retries exceeded: %w", lastErr)
+}
+
+// interruptedRetryError reports the last API error along with the context error
+// that stopped the retries; the context error alone would look like a network
+// timeout and hide the API's answer.
+func interruptedRetryError(apiErr, ctxErr error) error {
+	return fmt.Errorf("%w (retries interrupted: %w)", apiErr, ctxErr)
 }
 
 // executeRequest executes a single HTTP request
