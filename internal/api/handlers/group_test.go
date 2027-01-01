@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -228,4 +229,39 @@ func TestGroupHandler_Leave(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "Left group successfully", data["message"])
 	assert.Equal(t, "group-1", data["group_id"])
+}
+
+type fakeGroupLister struct{ plugin.ChannelAdapter }
+
+func (fakeGroupLister) ListJoinedGroups(context.Context) ([]plugin.JoinedGroup, error) {
+	return []plugin.JoinedGroup{{ID: "120363000000000000@g.us", Name: "Equipe Norte", CanSend: true}}, nil
+}
+
+func listJoined(t *testing.T, adapter plugin.ChannelAdapter) *httptest.ResponseRecorder {
+	t.Helper()
+	channelRepo := testutil.NewMockChannelRepository()
+	channelRepo.Channels["ch-1"] = &entity.Channel{ID: "ch-1", TenantID: "tenant-1", Type: entity.ChannelTypeWhatsApp}
+	registry := plugin.NewRegistry()
+	if adapter != nil {
+		registry.RegisterChannelAdapter("ch-1", adapter)
+	}
+	h := NewGroupHandler(nil, service.NewChannelService(channelRepo, registry, testutil.NewMockProducer()))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "ch-1"}}
+	c.Request = httptest.NewRequest(http.MethodGet, "/channels/ch-1/groups", nil)
+	h.ListJoined(c)
+	return w
+}
+
+func TestGroupHandler_ListJoined(t *testing.T) {
+	w := listJoined(t, fakeGroupLister{})
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"success":true,"data":{"groups":[{"id":"120363000000000000@g.us","name":"Equipe Norte","can_send":true}],"total":1}}`, w.Body.String())
+}
+
+// Sem sessão não é "nenhum grupo": quem lê precisa saber que não leu.
+func TestGroupHandler_ListJoined_SemSessao(t *testing.T) {
+	assert.Equal(t, http.StatusConflict, listJoined(t, nil).Code)
 }

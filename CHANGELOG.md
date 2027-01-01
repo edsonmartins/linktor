@@ -7,6 +7,12 @@ e o projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Grupos do WhatsApp não-oficial
+
+- **`GET /channels/:id/groups`** lista os grupos de que o número do canal
+  participa, com o id que a rota de envio a grupo aceita e se dá para escrever
+  neles.
+
 ### Fila volta a andar depois de uma queda do servidor
 
 - **Consumidor à frente do stream é recriado na inicialização.** Numa queda sem

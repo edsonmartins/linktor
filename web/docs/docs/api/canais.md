@@ -32,6 +32,7 @@ página do canal, em [Canais → Visão geral](../canais/visao-geral.md).
 | `POST` | `/channels/:id/disconnect` | `channels:write` | Encerra a conexão |
 | `GET` | `/channels/:id/contacts` | `channels:read` | Agenda do aparelho pareado (WhatsApp não oficial) |
 | `GET` | `/channels/:id/contacts/:contact/avatar` | `channels:read` + `contacts:read` | Foto de um contato |
+| `GET` | `/channels/:id/groups` | `channels:read` | Grupos de que o número participa (WhatsApp não oficial) |
 | `GET` | `/channels/:id/bridge-health` | `channels:read` | Saúde do Linktor Bridge do canal |
 | `POST` | `/channels/:id/bridge-token` | papel `admin`/`owner` | Gera o token do Linktor Bridge |
 | `POST` | `/channels/reencrypt` | papel `admin`/`owner` | Regrava as credenciais com a chave de criptografia atual |
@@ -1316,6 +1317,35 @@ curl "$LINKTOR_URL/api/v1/channels/$CHANNEL_ID/contacts" \
   conhecido — é diferente de "contato não encontrado". `withoutPhone` conta esses casos.
 - Canal sem sessão ativa, ou que não é WhatsApp não oficial: `409 CONFLICT`.
 
+### Grupos {#grupos}
+
+`GET /channels/:id/groups` lista os grupos de que o número do canal participa, por nome. Exige sessão
+ativa, e a consulta vai ao WhatsApp a cada chamada.
+
+```bash
+curl "$LINKTOR_URL/api/v1/channels/$CHANNEL_ID/groups" \
+  -H "X-API-Key: $LINKTOR_API_KEY"
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "groups": [
+      { "id": "120363041234567890@g.us", "name": "Equipe Norte", "can_send": true },
+      { "id": "120363049876543210@g.us", "name": "Avisos da empresa", "can_send": false }
+    ],
+    "total": 2
+  }
+}
+```
+
+- `id` é o valor de `:groupId` em [Enviar para um grupo](./enviar-mensagens.md#grupo).
+- `can_send` é `false` quando só administradores escrevem e o número não é um deles, quando o grupo está
+  suspenso e quando é uma comunidade, que só agrupa outros grupos.
+- Lista vazia quer dizer que o número não está em grupo nenhum. Canal sem sessão ativa, de outro tipo, ou
+  ligado pelo Linktor Bridge: `409 CONFLICT`. WhatsApp sem resposta: `502 BAD_GATEWAY`.
+
 ### Foto do contato
 
 `GET /channels/:id/contacts/:contact/avatar` devolve **os bytes da imagem** (não JSON). `:contact` é
@@ -1357,7 +1387,7 @@ imagem de novo.
 | Conectar (QR) | `POST /channels/:id/connect` | Idem |
 | Código de pareamento | `POST /channels/:id/pair` | Idem |
 | Desconectar | `POST /channels/:id/disconnect` | Existe, mas o tipo de retorno não bate com a API (ver aviso acima) |
-| Testar credenciais, habilitar/desabilitar, passkey, agenda, foto | — | Não coberto: use HTTP |
+| Testar credenciais, habilitar/desabilitar, passkey, agenda, grupos, foto | — | Não coberto: use HTTP |
 
 :::note
 O SDK TypeScript expõe `channels.getCapabilities(id)`, que chama `/channels/:id/capabilities`. Essa
