@@ -111,6 +111,31 @@ func (h *GroupHandler) SendMessage(c *gin.Context) {
 	})
 }
 
+// ListJoined godoc
+// @Summary      List the groups of a channel's number
+// @Description  Returns the WhatsApp groups the channel's number takes part in. The id is the one accepted by the send-to-group route; can_send is false when WhatsApp would refuse the message.
+// @Tags         channels
+// @Produce      json
+// @Security     BearerAuth
+// @Param        id path string true "Channel ID"
+// @Success      200 {object} Response
+// @Failure      404 {object} Response
+// @Failure      409 {object} Response
+// @Failure      502 {object} Response
+// @Router       /channels/{id}/groups [get]
+func (h *GroupHandler) ListJoined(c *gin.Context) {
+	tenantID := middleware.MustGetTenantID(c)
+	if tenantID == "" {
+		return
+	}
+	groups, err := h.channels.ListJoinedGroups(c.Request.Context(), tenantID, c.Param("id"))
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+	RespondSuccess(c, gin.H{"groups": groups, "total": len(groups)})
+}
+
 // List returns all groups - GET /api/v1/groups
 func (h *GroupHandler) List(c *gin.Context) {
 	RespondSuccess(c, []Group{})

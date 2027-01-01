@@ -1709,6 +1709,8 @@ func registerTenantRoutes(protected *gin.RouterGroup, deps tenantRouteDeps) {
 		channels.GET("/:id/contacts/:contact/avatar",
 			deps.authMiddleware.RequireScope(middleware.ScopeContactsRead),
 			deps.channelHandler.GetContactAvatar)
+		// Os grupos do número do canal: os destinos da rota de envio a grupo.
+		channels.GET("/:id/groups", deps.groupHandler.ListJoined)
 		// A rota de envio a grupo (POST /:id/groups/:groupId/messages) é
 		// registrada fora deste grupo, com messages:send — ver acima.
 		// WhatsApp Coexistence routes

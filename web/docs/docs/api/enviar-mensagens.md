@@ -1453,7 +1453,8 @@ Resposta (`202`):
   depois.
 :::
 
-O id do grupo aparece nos eventos de mensagens recebidas em grupo — veja
+Os grupos do número do canal, com o id de cada um, vêm de
+[`GET /channels/:id/groups`](./canais.md#grupos). O id também aparece nos eventos de mensagens recebidas em grupo — veja
 [WhatsApp não oficial](../canais/whatsapp-nao-oficial.md).
 
 ## Acompanhar o status {#status}
