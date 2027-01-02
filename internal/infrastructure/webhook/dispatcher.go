@@ -575,6 +575,14 @@ func inboundMetadata(p eventPayload) map[string]string {
 	if ext := p.str("external_id"); ext != "" {
 		meta["externalId"] = ext
 	}
+	// Presentes só no WhatsApp oficial. waUserId identifica a pessoa mesmo quando
+	// o telefone não vem; nunca é um número, e não deve ser normalizado como um.
+	if id := p.str("wa_user_id"); id != "" {
+		meta["waUserId"] = id
+	}
+	if username := p.str("wa_username"); username != "" {
+		meta["waUsername"] = username
+	}
 	if len(meta) == 0 {
 		return nil
 	}

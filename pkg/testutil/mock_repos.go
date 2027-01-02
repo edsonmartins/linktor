@@ -240,6 +240,25 @@ func (m *MockContactRepository) CreateIdentityIfAbsentWithOutboxEvent(ctx contex
 	return inserted, nil
 }
 
+func (m *MockContactRepository) MarkPhoneShared(ctx context.Context, contactID, channelType, phone string, at time.Time) error {
+	if m.ReturnError != nil {
+		return m.ReturnError
+	}
+	for _, identity := range m.Identities[contactID] {
+		if identity.ChannelType == channelType && identity.Identifier == phone &&
+			identity.Metadata[entity.PhoneSharedKey] < entity.FormatPhoneSharedAt(at) {
+			// Cópia: identidades criadas pela mesma mensagem dividem o mapa.
+			metadata := make(map[string]string, len(identity.Metadata)+1)
+			for k, v := range identity.Metadata {
+				metadata[k] = v
+			}
+			metadata[entity.PhoneSharedKey] = entity.FormatPhoneSharedAt(at)
+			identity.Metadata = metadata
+		}
+	}
+	return nil
+}
+
 func (m *MockContactRepository) RemoveIdentity(ctx context.Context, contactID, identityID string) error {
 	if m.ReturnError != nil {
 		return m.ReturnError

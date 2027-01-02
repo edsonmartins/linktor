@@ -42,9 +42,9 @@ Páginas, em `https://developers.facebook.com/documentation/business-messaging/w
 - **R3** — O banco recusa identidade vazia nova e não altera nem apaga as que já existem.
 - **R4** — Com BSUID, a pessoa é reconhecida por ele. `Contact.Phone` nunca recebe um BSUID.
 - **R5** — Telefone e BSUID da mesma mensagem ficam no mesmo contato, salvo a R7.
-- **R6** — O aviso de troca leva ao contato que já existe, por `previous_user_id` ou, sem ele, pelo número antigo (`from`), nunca pelo número novo. O número antigo nunca vira endereço de resposta, com ou sem `system.user_id` no aviso.
+- **R6** — O aviso de troca leva ao contato que já existe, por `previous_user_id` ou, sem ele, pelo número antigo (`from`), nunca pelo número novo. O número antigo nunca vira endereço de resposta, com ou sem `system.user_id` no aviso. Exceção: sem `user_id`, e com o número antigo desconhecido ou em disputa, o aviso fica no contato que já tem o número novo, por falta de outra chave, e esse número entra em disputa.
 - **R7** — BSUID que já tem contato leva sempre a ele, mesmo que o telefone seja de outro. Contatos não são unidos; o log avisa só com ids de contato (INV-002). BSUID novo entra no contato do telefone, menos se esse contato tem outro BSUID ou se o telefone está em disputa: aí nasce um contato só com o BSUID. Telefone em disputa é o que chegou com o BSUID de outro contato ou o que um aviso de troca disse que a pessoa deixou; ele não leva mais ninguém sem BSUID conhecido ao contato antigo.
-- **R8** — A resposta sai para o endereço da última mensagem recebida na conversa, salvo: (a) se o contato tem BSUID mais novo que o da mensagem, mesmo que ela seja um aviso de troca, vale a identidade atual; (b) se o telefone está em disputa, a resposta sai pelo BSUID. Sem BSUID nesse caso, o envio é recusado por falta de endereço seguro.
+- **R8** — A resposta sai para o endereço da última mensagem recebida na conversa, salvo: (a) se o contato tem BSUID mais novo que o da mensagem, mesmo que ela seja um aviso de troca, vale a identidade atual; (b) se o telefone está em disputa, a resposta sai pelo BSUID. Sem BSUID nesse caso, o telefone só serve se a mensagem chegou por ele desde a disputa; senão o envio é recusado por falta de endereço seguro.
 - **R9** — No envio, BSUID vai em `recipient`, sem `to`.
 - **R10** — `message.received` leva `metadata.waUserId` e `metadata.waUsername`. Sem telefone, `senderId` é o BSUID, nunca vazio. Mudança aditiva no `linktor-channel-v1`.
 - **R11** — Canais que não mandam BSUID seguem exatamente como hoje, fora a R1. `wa_user_id` só vale no canal oficial: o webhook genérico repassa metadata de quem chama.
@@ -57,7 +57,9 @@ A R1 vale para todos, porque a chave é decidida num lugar só. Pela leitura, es
 
 - Conta sem BSUID habilitado na Meta: quem herda o número antigo de um cliente ainda cai no contato dele, porque não há chave que separe os dois. A resposta ao cliente que trocou sai para o número novo.
 - Quem escreve primeiro com o telefone escondido fica num contato separado do histórico que já tinha pelo telefone.
-- Dois avisos de troca entregues em ordem invertida.
+- Dois avisos de troca entregues em ordem invertida e, em conta sem BSUID, mensagem antiga reentregue depois do aviso: o webhook grava a hora da chegada, não a da Meta.
+- Em conta sem BSUID, mensagem do número novo processada antes do aviso de troca, ou conversa parada de quem foi e voltou de número: a resposta ali é recusada até a pessoa escrever de novo.
+- `POST /contacts/{id}/identities` grava a identidade sem `tenant_id`, fora da regra única: o mesmo telefone posto à mão em dois contatos continua possível. Já era assim.
 - Unir ou separar contatos já gravados.
 - Número que passou para outra pessoa, quando nem o contato antigo tem BSUID gravado nem a pessoa nova já era conhecida por outro endereço: nada mostra a troca, e o telefone continua levando ao contato antigo.
 - Número que mudou de dono sem aviso e cujo dono novo ainda não escreveu: nada mostra a troca.

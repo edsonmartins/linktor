@@ -129,21 +129,25 @@ type WebhookError struct {
 	ErrorData *ErrorData `json:"error_data,omitempty"`
 }
 
-// ContactInfo represents contact information in webhooks
+// ContactInfo represents contact information in webhooks. A Meta omite WaID
+// quando a pessoa usa nome de usuário; UserID (BSUID) vem sempre.
 type ContactInfo struct {
 	WaID    string         `json:"wa_id"`
+	UserID  string         `json:"user_id,omitempty"`
 	Profile ContactProfile `json:"profile"`
 }
 
 // ContactProfile represents the contact profile
 type ContactProfile struct {
-	Name string `json:"name"`
+	Name     string `json:"name"`
+	Username string `json:"username,omitempty"`
 }
 
 // IncomingMessage represents an incoming message from WhatsApp
 type IncomingMessage struct {
 	ID          string               `json:"id"`
 	From        string               `json:"from"`
+	FromUserID  string               `json:"from_user_id,omitempty"`
 	Timestamp   string               `json:"timestamp"`
 	Type        MessageType          `json:"type"`
 	Text        *TextContent         `json:"text,omitempty"`
@@ -160,7 +164,17 @@ type IncomingMessage struct {
 	Reaction    *ReactionContent     `json:"reaction,omitempty"`
 	Referral    *ReferralContent     `json:"referral,omitempty"`
 	Order       *OrderContent        `json:"order,omitempty"` // Commerce order message
+	System      *SystemContent       `json:"system,omitempty"`
 	Errors      []WebhookError       `json:"errors,omitempty"`
+}
+
+// SystemContent é o aviso de que a pessoa trocou de número ou de BSUID.
+type SystemContent struct {
+	Body           string `json:"body"`
+	Type           string `json:"type"`            // user_changed_number, user_changed_user_id
+	WaID           string `json:"wa_id,omitempty"` // número novo, se a Meta puder mostrar
+	UserID         string `json:"user_id,omitempty"`
+	PreviousUserID string `json:"previous_user_id,omitempty"`
 }
 
 // MessageType represents the type of WhatsApp message
@@ -395,7 +409,8 @@ type PricingInfo struct {
 type SendMessageRequest struct {
 	MessagingProduct string             `json:"messaging_product"`
 	RecipientType    string             `json:"recipient_type,omitempty"`
-	To               string             `json:"to"`
+	To               string             `json:"to,omitempty"`
+	Recipient        string             `json:"recipient,omitempty"` // BSUID, no lugar de To
 	Type             MessageType        `json:"type"`
 	Text             *TextContent       `json:"text,omitempty"`
 	Image            *MediaObject       `json:"image,omitempty"`

@@ -203,6 +203,11 @@ type ContactRepository interface {
 	// caller that loses the race (inserted=false) enqueues nothing. event may be nil.
 	CreateIdentityIfAbsentWithOutboxEvent(ctx context.Context, identity *entity.ContactIdentity, event *entity.OutboxEvent) (inserted bool, err error)
 
+	// MarkPhoneShared flags a phone identity whose number may belong to someone
+	// else now, so it stops leading to this contact and being replied to. at is the
+	// time of the message that showed it; an older one never replaces a newer mark.
+	MarkPhoneShared(ctx context.Context, contactID, channelType, phone string, at time.Time) error
+
 	// RemoveIdentity removes a channel identity from a contact
 	RemoveIdentity(ctx context.Context, contactID, identityID string) error
 

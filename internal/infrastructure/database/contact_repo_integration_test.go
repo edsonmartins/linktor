@@ -141,3 +141,67 @@ func TestCreateIdentityIfAbsent_DifferentTenants(t *testing.T) {
 		t.Fatalf("tenant B insert should succeed (different tenant): ins=%v err=%v", ins, err)
 	}
 }
+
+// MarkPhoneShared marca só a identidade pedida, guarda o resto da metadata e
+// aceita a metadata nula que um envio direto grava.
+func TestMarkPhoneShared(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now()
+	mark := entity.FormatPhoneSharedAt(at)
+	db := platformDB(t, 25)
+	repo := NewContactRepository(db)
+	tenantID, contacts := seedTenantWithContacts(t, ctx, db, 2)
+	for i, metadata := range []map[string]string{{"sender_name": "Ana"}, nil} {
+		if err := repo.AddIdentity(ctx, &entity.ContactIdentity{ID: uuid.NewString(), ContactID: contacts[i], TenantID: tenantID,
+			ChannelType: "whatsapp_official", Identifier: []string{"5511999990000", "5511988880000"}[i],
+			Metadata: metadata, CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared := func(i int) map[string]string {
+		identities, err := repo.FindIdentitiesByContact(ctx, contacts[i])
+		if err != nil || len(identities) != 1 {
+			t.Fatalf("identidades: %v %v", identities, err)
+		}
+		return identities[0].Metadata
+	}
+
+	if err := repo.MarkPhoneShared(ctx, contacts[0], "whatsapp_official", "5511999990000", at); err != nil {
+		t.Fatal(err)
+	}
+	if m := shared(0); m[entity.PhoneSharedKey] != mark || m["sender_name"] != "Ana" {
+		t.Fatalf("metadata = %v", m)
+	}
+	if m := shared(1); m[entity.PhoneSharedKey] != "" {
+		t.Fatalf("marcou a identidade errada: %v", m)
+	}
+	if err := repo.MarkPhoneShared(ctx, contacts[1], "whatsapp_official", "5511988880000", at); err != nil {
+		t.Fatal(err)
+	}
+	if m := shared(1); m[entity.PhoneSharedKey] != mark {
+		t.Fatalf("metadata nula: %v", m)
+	}
+
+	// Regravar a identidade troca a metadata, mas não apaga a marca.
+	for i, metadata := range []map[string]string{{"sender_name": "Ana B"}, nil} {
+		if err := repo.AddIdentity(ctx, &entity.ContactIdentity{ID: uuid.NewString(), ContactID: contacts[i], TenantID: tenantID,
+			ChannelType: "whatsapp_official", Identifier: []string{"5511999990000", "5511988880000"}[i],
+			Metadata: metadata, CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if m := shared(i); m[entity.PhoneSharedKey] != mark || m["sender_name"] != metadata["sender_name"] {
+			t.Fatalf("regravada: %v", m)
+		}
+	}
+
+	// Uma mensagem mais antiga não recua a marca; uma mais nova a avança.
+	later := at.Add(time.Minute)
+	for _, when := range []time.Time{later, at.Add(-time.Hour)} {
+		if err := repo.MarkPhoneShared(ctx, contacts[0], "whatsapp_official", "5511999990000", when); err != nil {
+			t.Fatal(err)
+		}
+		if m := shared(0); m[entity.PhoneSharedKey] != entity.FormatPhoneSharedAt(later) {
+			t.Fatalf("marca = %v", m)
+		}
+	}
+}

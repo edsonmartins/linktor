@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	whatsappofficial "github.com/msgfy/linktor/internal/adapters/whatsapp_official"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
@@ -228,10 +229,8 @@ func TestWebhookWhatsAppPost_TextMessage(t *testing.T) {
 		},
 		[]WhatsAppContact{
 			{
-				WaID: "5511999990000",
-				Profile: struct {
-					Name string `json:"name"`
-				}{Name: "John Doe"},
+				WaID:    "5511999990000",
+				Profile: whatsappofficial.ContactProfile{Name: "John Doe"},
 			},
 		},
 		nil,
@@ -284,10 +283,8 @@ func TestWebhookWhatsAppPost_ImageMessage(t *testing.T) {
 		},
 		[]WhatsAppContact{
 			{
-				WaID: "5511999990000",
-				Profile: struct {
-					Name string `json:"name"`
-				}{Name: "Jane"},
+				WaID:    "5511999990000",
+				Profile: whatsappofficial.ContactProfile{Name: "Jane"},
 			},
 		},
 		nil,
