@@ -282,7 +282,12 @@ func (r *ContactRepository) AddIdentity(ctx context.Context, identity *entity.Co
 			id, contact_id, tenant_id, channel_type, identifier, metadata, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (contact_id, channel_type, identifier) DO UPDATE SET
-			metadata = EXCLUDED.metadata
+			metadata = CASE
+				WHEN contact_identities.metadata->>$8::text <> '' THEN
+					CASE WHEN jsonb_typeof(EXCLUDED.metadata) = 'object' THEN EXCLUDED.metadata ELSE '{}'::jsonb END
+						|| jsonb_build_object($8::text, contact_identities.metadata->>$8::text)
+				ELSE EXCLUDED.metadata
+			END
 	`
 
 	_, err = r.db.Pool.Exec(ctx, query,
@@ -293,6 +298,7 @@ func (r *ContactRepository) AddIdentity(ctx context.Context, identity *entity.Co
 		identity.Identifier,
 		metadata,
 		identity.CreatedAt,
+		entity.PhoneSharedKey,
 	)
 
 	if err != nil {
@@ -383,6 +389,21 @@ func (r *ContactRepository) CreateIdentityIfAbsentWithOutboxEvent(ctx context.Co
 		return false, errors.Wrap(err, errors.ErrCodeInternal, "failed to commit identity transaction")
 	}
 	return inserted, nil
+}
+
+// MarkPhoneShared flags the phone identity in its metadata (entity.PhoneSharedKey).
+func (r *ContactRepository) MarkPhoneShared(ctx context.Context, contactID, channelType, phone string, at time.Time) error {
+	_, err := r.db.Pool.Exec(ctx, `
+		UPDATE contact_identities
+		SET metadata = CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END
+			|| jsonb_build_object($4::text, $5::text)
+		WHERE contact_id = $1 AND channel_type = $2 AND identifier = $3
+		  AND COALESCE(metadata->>$4::text, '') COLLATE "C" < $5::text`,
+		contactID, channelType, phone, entity.PhoneSharedKey, entity.FormatPhoneSharedAt(at))
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to mark shared phone")
+	}
+	return nil
 }
 
 // RemoveIdentity removes a channel identity from a contact

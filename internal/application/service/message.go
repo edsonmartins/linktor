@@ -286,7 +286,7 @@ func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*en
 	// the check and the delivery can never disagree about the destination.
 	recipientID := input.RecipientID
 	if recipientID == "" {
-		recipientID = findRecipientForChannel(contact, string(channel.Type))
+		recipientID = ReplyRecipient(ctx, s.messageRepo, contact, string(channel.Type), conversation.ID)
 	}
 
 	// Sandbox fail-fast (UX only): give the API caller a synchronous error
@@ -489,7 +489,7 @@ func (s *MessageService) SendReaction(ctx context.Context, conversationID, messa
 			contact.Identities = identities
 		}
 
-		recipient := findRecipientForChannel(contact, string(channel.Type))
+		recipient := ReplyRecipient(ctx, s.messageRepo, contact, string(channel.Type), conversation.ID)
 		if recipient == "" {
 			return errors.Validation("contato sem endereço para o canal " + string(channel.Type))
 		}

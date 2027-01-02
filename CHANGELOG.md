@@ -12,6 +12,16 @@ e o projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - **Duas pessoas sem telefone deixam de cair na mesma conversa.** A Meta omite o
   telefone de quem usa nome de usuário; o contato era gravado com identificador
   vazio, e a pessoa seguinte entrava nele.
+- **A pessoa é reconhecida pelo id de usuário da Meta (BSUID)**, que vence o
+  telefone. Quando o telefone aparece, entra no mesmo contato. A resposta sai para
+  o endereço da última mensagem recebida.
+- **Número que passou para outra pessoa não leva à conversa de quem o tinha**
+  quando um BSUID ou o aviso de troca da Meta mostra a mudança. Esse telefone
+  também deixa de ser usado para responder: a resposta sai pelo BSUID. Sem BSUID,
+  só é respondido ali quem escreveu por ele desde a mudança; senão é recusada.
+- `message.received` leva `metadata.waUserId` e `metadata.waUsername`. Sem
+  telefone, `senderId` é o BSUID (por exemplo `BR.1349...`): não é um número e
+  não deve ser normalizado como um.
 - Migração `00025` recusa identidade vazia nova. As antigas não são alteradas.
 
 ### Grupos do WhatsApp não-oficial

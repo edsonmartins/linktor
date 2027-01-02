@@ -78,7 +78,11 @@ func (p *WebhookProcessor) ExtractMessages(payload *WebhookPayload) []*ParsedMes
 			// Build contact map for quick lookup
 			contactMap := make(map[string]ContactInfo)
 			for _, contact := range change.Value.Contacts {
-				contactMap[contact.WaID] = contact
+				for _, key := range []string{contact.WaID, contact.UserID} {
+					if key != "" {
+						contactMap[key] = contact
+					}
+				}
 			}
 
 			// Process messages
@@ -139,6 +143,53 @@ type ParsedStatus struct {
 	Timestamp    time.Time
 }
 
+// Sender é quem escreveu, como a Meta identifica. Phone falta quando a pessoa usa
+// nome de usuário; UserID (BSUID) vem sempre. Os campos Previous só vêm no aviso
+// de troca, e ligam o id novo ao contato que já existe.
+type Sender struct {
+	Phone          string
+	UserID         string
+	PreviousPhone  string
+	PreviousUserID string
+	Username       string
+}
+
+// ID é o endereço da pessoa: o telefone quando a Meta mandou, senão o BSUID.
+func (s Sender) ID() string {
+	if s.Phone != "" {
+		return s.Phone
+	}
+	return s.UserID
+}
+
+// ApplyChange aplica o aviso de que a pessoa trocou de número ou de BSUID. Nele o
+// "from" é o número antigo, que pode já ser de outra pessoa: serve para achar o
+// contato, nunca como endereço de resposta.
+func (s *Sender) ApplyChange(system *SystemContent) {
+	if system == nil || (system.UserID == "" && system.WaID == "") {
+		return
+	}
+	s.PreviousPhone, s.Phone = s.Phone, system.WaID
+	s.PreviousUserID, s.UserID = system.PreviousUserID, system.UserID
+}
+
+// AddTo grava na metadata só o que veio. Chave ausente é diferente de chave
+// vazia: a vazia já fez duas pessoas caírem no mesmo contato.
+func (s Sender) AddTo(metadata map[string]string) {
+	for key, value := range map[string]string{
+		"phone":               s.Phone,
+		"sender_id":           s.ID(),
+		"wa_user_id":          s.UserID,
+		"wa_previous_phone":   s.PreviousPhone,
+		"wa_previous_user_id": s.PreviousUserID,
+		"wa_username":         s.Username,
+	} {
+		if value != "" {
+			metadata[key] = value
+		}
+	}
+}
+
 // parseMessage parses a single incoming message
 func (p *WebhookProcessor) parseMessage(msg *IncomingMessage, contacts map[string]ContactInfo, metadata *WebhookMetadata) *ParsedMessage {
 	if msg == nil {
@@ -147,15 +198,21 @@ func (p *WebhookProcessor) parseMessage(msg *IncomingMessage, contacts map[strin
 
 	parsed := &ParsedMessage{
 		ExternalID:    msg.ID,
-		From:          msg.From,
 		Metadata:      make(map[string]string),
 		PhoneNumberID: metadata.PhoneNumberID,
 	}
 
 	// Get sender name from contacts
-	if contact, ok := contacts[msg.From]; ok {
-		parsed.SenderName = contact.Profile.Name
+	sender := Sender{Phone: msg.From, UserID: msg.FromUserID}
+	for _, key := range []string{msg.From, msg.FromUserID} {
+		if contact, ok := contacts[key]; ok {
+			parsed.SenderName = contact.Profile.Name
+			sender.Username = contact.Profile.Username
+			break
+		}
 	}
+	sender.ApplyChange(msg.System)
+	parsed.From = sender.ID()
 
 	// Parse timestamp
 	if ts, err := strconv.ParseInt(msg.Timestamp, 10, 64); err == nil {
@@ -343,14 +400,20 @@ func (p *WebhookProcessor) parseMessage(msg *IncomingMessage, contacts map[strin
 			parsed.Metadata["reaction_emoji"] = msg.Reaction.Emoji
 		}
 
+	case MessageTypeSystem:
+		parsed.ContentType = plugin.ContentTypeText
+		parsed.Metadata["original_type"] = string(msg.Type)
+		if msg.System != nil {
+			parsed.Content = msg.System.Body
+		}
+
 	default:
 		parsed.ContentType = plugin.ContentTypeText
 		parsed.Metadata["original_type"] = string(msg.Type)
 	}
 
-	// Store phone number in metadata
-	parsed.Metadata["phone"] = msg.From
-	parsed.Metadata["sender_id"] = msg.From
+	// Store who wrote it in metadata
+	sender.AddTo(parsed.Metadata)
 	parsed.Metadata["sender_name"] = parsed.SenderName
 	parsed.Metadata["phone_number_id"] = metadata.PhoneNumberID
 	parsed.Metadata["display_phone_number"] = metadata.DisplayPhoneNumber

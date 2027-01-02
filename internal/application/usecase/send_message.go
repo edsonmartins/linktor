@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
@@ -129,7 +130,7 @@ func (uc *SendMessageUseCase) Execute(ctx context.Context, input *SendMessageInp
 	}
 
 	// Find recipient identifier for the channel
-	recipientID := uc.findRecipientID(ctx, contact, string(channel.Type))
+	recipientID := uc.findRecipientID(ctx, contact, string(channel.Type), conversation.ID)
 
 	// Create message entity
 	now := time.Now()
@@ -236,27 +237,12 @@ func (uc *SendMessageUseCase) Execute(ctx context.Context, input *SendMessageInp
 	}, nil
 }
 
-func (uc *SendMessageUseCase) findRecipientID(ctx context.Context, contact *entity.Contact, channelType string) string {
-	// Try to find identity for this channel type
-	// A mais recente vence: o webchat cria uma identidade por sessão e só a última
-	// está conectada (mesma regra de Contact.GetIdentityByChannel).
-	identities, err := uc.contactRepo.FindIdentitiesByContact(ctx, contact.ID)
-	if err == nil {
-		scratch := &entity.Contact{Identities: identities}
-		if identity := scratch.GetIdentityByChannel(channelType); identity != nil {
-			return identity.Identifier
-		}
+func (uc *SendMessageUseCase) findRecipientID(ctx context.Context, contact *entity.Contact, channelType, conversationID string) string {
+	withIdentities := *contact
+	if identities, err := uc.contactRepo.FindIdentitiesByContact(ctx, contact.ID); err == nil {
+		withIdentities.Identities = identities
 	}
-
-	// Fallback to phone or email
-	if contact.Phone != "" {
-		return contact.Phone
-	}
-	if contact.Email != "" {
-		return contact.Email
-	}
-
-	return ""
+	return service.ReplyRecipient(ctx, uc.messageRepo, &withIdentities, channelType, conversationID)
 }
 
 func (uc *SendMessageUseCase) toNATSAttachments(attachments []*entity.MessageAttachment) []nats.AttachmentData {

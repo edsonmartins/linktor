@@ -914,23 +914,23 @@ func (h *WebhookHandler) processWhatsAppTemplateWebhooks(ctx context.Context, pa
 func (h *WebhookHandler) processWhatsAppMessage(ctx context.Context, channel *entity.Channel, msg WhatsAppMessage, contacts []WhatsAppContact) error {
 	// Find sender info
 	senderName := ""
-	senderPhone := msg.From
+	sender := whatsappofficial.Sender{Phone: msg.From, UserID: msg.FromUserID}
 	for _, contact := range contacts {
-		if contact.WaID == msg.From {
+		if (msg.From != "" && contact.WaID == msg.From) ||
+			(msg.FromUserID != "" && contact.UserID == msg.FromUserID) {
 			senderName = contact.Profile.Name
+			sender.Username = contact.Profile.Username
 			break
 		}
 	}
+	sender.ApplyChange(msg.System)
 
 	// Determine content type and content
 	contentType := "text"
 	content := ""
 	var attachments []nats.AttachmentData
-	metadata := map[string]string{
-		"phone":       senderPhone,
-		"sender_name": senderName,
-		"sender_id":   msg.From,
-	}
+	metadata := map[string]string{"sender_name": senderName}
+	sender.AddTo(metadata)
 
 	switch msg.Type {
 	case "text":
@@ -1023,6 +1023,12 @@ func (h *WebhookHandler) processWhatsAppMessage(ctx context.Context, channel *en
 		if msg.Reaction != nil {
 			content = msg.Reaction.Emoji
 			metadata["reaction_message_id"] = msg.Reaction.MessageID
+		}
+	case "system":
+		contentType = "text"
+		metadata["original_type"] = msg.Type
+		if msg.System != nil {
+			content = msg.System.Body
 		}
 	default:
 		contentType = "text"
@@ -2342,18 +2348,18 @@ type WhatsAppWebhookPayload struct {
 }
 
 type WhatsAppContact struct {
-	WaID    string `json:"wa_id"`
-	Profile struct {
-		Name string `json:"name"`
-	} `json:"profile"`
+	WaID    string                          `json:"wa_id"`
+	UserID  string                          `json:"user_id,omitempty"`
+	Profile whatsappofficial.ContactProfile `json:"profile"`
 }
 
 type WhatsAppMessage struct {
-	ID        string `json:"id"`
-	From      string `json:"from"`
-	Timestamp string `json:"timestamp"`
-	Type      string `json:"type"`
-	Text      struct {
+	ID         string `json:"id"`
+	From       string `json:"from"`
+	FromUserID string `json:"from_user_id,omitempty"`
+	Timestamp  string `json:"timestamp"`
+	Type       string `json:"type"`
+	Text       struct {
 		Body string `json:"body"`
 	} `json:"text,omitempty"`
 	Image struct {
@@ -2410,6 +2416,7 @@ type WhatsAppMessage struct {
 		ID   string `json:"id"`
 		From string `json:"from"`
 	} `json:"context,omitempty"`
+	System *whatsappofficial.SystemContent `json:"system,omitempty"`
 }
 
 type WhatsAppStatus struct {

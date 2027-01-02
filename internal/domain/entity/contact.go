@@ -51,18 +51,31 @@ func (c *Contact) AddIdentity(identity *ContactIdentity) {
 
 // GetIdentityByChannel devolve a identidade mais recente do contato nesse canal.
 // Um contato pode acumular várias (ex.: cada sessão nova do webchat vira uma
-// identidade); a resposta tem de ir para a última, que é a que está viva.
+// identidade); a resposta tem de ir para a última, que é a que está viva. No
+// WhatsApp oficial o telefone vence o BSUID que chegou junto com ele. BSUID mais
+// novo, que chegou sem telefone ou com outro, vence: o número pode já não ser da
+// pessoa.
 func (c *Contact) GetIdentityByChannel(channelType string) *ContactIdentity {
-	var newest *ContactIdentity
+	var address, userID *ContactIdentity
 	for _, identity := range c.Identities {
 		if identity.ChannelType != channelType {
 			continue
 		}
-		if newest == nil || identity.CreatedAt.After(newest.CreatedAt) {
-			newest = identity
+		newest := &address
+		if channelType == string(ChannelTypeWhatsAppOfficial) && IsWhatsAppUserID(identity.Identifier) {
+			newest = &userID
+		}
+		if *newest == nil || identity.CreatedAt.After((*newest).CreatedAt) {
+			*newest = identity
 		}
 	}
-	return newest
+	if address == nil {
+		return userID
+	}
+	if userID != nil && userID.Metadata["phone"] != address.Identifier && userID.CreatedAt.After(address.CreatedAt) {
+		return userID
+	}
+	return address
 }
 
 // HasTag checks if the contact has a specific tag

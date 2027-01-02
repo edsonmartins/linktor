@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/pkg/graphapi"
 	"golang.org/x/time/rate"
 )
@@ -58,6 +59,10 @@ func (c *Client) SendMessage(ctx context.Context, req *SendMessageRequest) (*Sen
 	req.MessagingProduct = "whatsapp"
 	if req.RecipientType == "" {
 		req.RecipientType = "individual"
+	}
+	// BSUID vai em "recipient"; em "to" a Meta só aceita telefone.
+	if entity.IsWhatsAppUserID(req.To) {
+		req.Recipient, req.To = req.To, ""
 	}
 
 	endpoint := c.buildURL(fmt.Sprintf("/%s/messages", c.cfg().PhoneNumberID))
