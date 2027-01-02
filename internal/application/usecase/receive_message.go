@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -212,15 +213,30 @@ func (uc *ReceiveMessageUseCase) applyEdit(ctx context.Context, message *entity.
 	}, nil
 }
 
+// contactIdentifier devolve a chave que identifica quem escreveu: o telefone, o
+// sender_id do canal ou, sem nenhum dos dois, o id da própria mensagem. Nunca
+// devolve uma chave vazia enquanto houver outra: duas pessoas sem identificação
+// com a mesma chave vazia viravam um contato só, na mesma conversa. Com o id da
+// mensagem cada uma fica no seu contato e nenhuma mensagem se perde.
+func contactIdentifier(inbound *nats.InboundMessage) string {
+	for _, candidate := range []string{
+		inbound.Metadata["phone"],
+		inbound.Metadata["sender_id"],
+		inbound.ExternalID,
+		inbound.ID,
+	} {
+		if candidate = strings.TrimSpace(candidate); candidate != "" {
+			return candidate
+		}
+	}
+	return ""
+}
+
 // getOrCreateContact finds or creates a contact based on the inbound message
 func (uc *ReceiveMessageUseCase) getOrCreateContact(ctx context.Context, inbound *nats.InboundMessage) (*entity.Contact, bool, error) {
-	// Extract identifier from metadata or external ID
-	identifier := inbound.ExternalID
-	if id, ok := inbound.Metadata["sender_id"]; ok {
-		identifier = id
-	}
-	if phone, ok := inbound.Metadata["phone"]; ok {
-		identifier = phone
+	identifier := contactIdentifier(inbound)
+	if identifier == "" {
+		return nil, false, errors.Validation("inbound message has no sender identifier")
 	}
 
 	// Try to find existing contact by identity
@@ -234,7 +250,8 @@ func (uc *ReceiveMessageUseCase) getOrCreateContact(ctx context.Context, inbound
 	}
 
 	// Try to find by phone if available
-	if phone, ok := inbound.Metadata["phone"]; ok && phone != "" {
+	phone := strings.TrimSpace(inbound.Metadata["phone"])
+	if phone != "" {
 		contact, err = uc.contactRepo.FindByPhone(ctx, inbound.TenantID, phone)
 		if err == nil && contact != nil {
 			// Add identity for this channel
@@ -259,10 +276,6 @@ func (uc *ReceiveMessageUseCase) getOrCreateContact(ctx context.Context, inbound
 	now := time.Now()
 	name := inboundName(inbound)
 
-	phone := ""
-	if p, ok := inbound.Metadata["phone"]; ok {
-		phone = p
-	}
 	// Por email o identificador é o próprio endereço; gravá-lo no contato é o
 	// que faz o cabeçalho da conversa mostrar algo além do nome.
 	email := ""

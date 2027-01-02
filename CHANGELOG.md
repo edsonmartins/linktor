@@ -7,6 +7,13 @@ e o projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Cliente do WhatsApp oficial sem telefone
+
+- **Duas pessoas sem telefone deixam de cair na mesma conversa.** A Meta omite o
+  telefone de quem usa nome de usuário; o contato era gravado com identificador
+  vazio, e a pessoa seguinte entrava nele.
+- Migração `00025` recusa identidade vazia nova. As antigas não são alteradas.
+
 ### Grupos do WhatsApp não-oficial
 
 - **`GET /channels/:id/groups`** lista os grupos de que o número do canal
